@@ -2,6 +2,7 @@
 // Real QMUX endpoints and reader threads on simulated QRTR. Replace only the
 // host WDS and network operations so setup can be paused at a specific step.
 #define _GNU_SOURCE
+#include <sys/socket.h>
 #include <assert.h>
 #include <unistd.h>
 #include "../qmi/qmux_proxy.c"
@@ -13,6 +14,9 @@ static pthread_cond_t event = PTHREAD_COND_INITIALIZER;
 static unsigned starts, stops, applies, restores, closes, binds;
 static int subscription;
 static bool pause_start, fail_bind, fail_stop, fail_apply, fail_query, fail_proxy_open;
+static _Atomic bool in_call;
+static unsigned late_waits;
+static const char *start_apn_override;
 static unsigned queries;
 static qmi_transport transport;
 static qmi_client *const client_token = (qmi_client *)&transport;
@@ -60,7 +64,7 @@ static int fake_attach_apn(qmi_client *c, char *out, size_t size, uint16_t *err)
 
 static int fake_start(qmi_client *c, int profile, const char *apn, int family, qmi_wds_started *out, uint16_t *err) {
     assert(c == client_token && !profile && !family && err);
-    assert(!strcmp(apn, subscription ? "internet" : "broadband"));
+    assert(!strcmp(apn, start_apn_override ? start_apn_override : (subscription ? "internet" : "broadband")));
     pthread_mutex_lock(&lock);
     out->handle = ++starts;
     pthread_cond_broadcast(&event);
@@ -76,7 +80,13 @@ static int fake_settings(qmi_client *c, qmi_wds_settings *s, uint16_t *err) {
 static int fake_stop(qmi_client *c, uint32_t handle, uint16_t *err) {
     assert(c == client_token && handle == starts && err);
     signal_count(&stops);
-    return fail_stop ? -1 : 0;
+    return in_call ? -ETIMEDOUT : fail_stop ? -1 : 0;
+}
+static int fake_stop_late(qmi_client *c, int ms, uint16_t *err) {
+    assert(c == client_token && ms && err);
+    signal_count(&late_waits);
+    usleep(1000);
+    return in_call ? -ETIMEDOUT : 0;
 }
 
 int br_pdn_net_apply(struct br_pdn_net *net, const qmi_wds_settings *s, const char *scratch) {
@@ -105,6 +115,7 @@ void br_pdn_net_restore(struct br_pdn_net *net) {
 #define qmi_wds_get_lte_attach_apn fake_attach_apn
 #define qmi_wds_get_current_settings fake_settings
 #define qmi_wds_stop_network fake_stop
+#define qmi_wds_stop_network_late fake_stop_late
 #include "../baseband/pdn.c"
 
 static void discard(void *ctx, const uint8_t *f, size_t n) { (void)ctx; (void)f; (void)n; }
@@ -166,6 +177,38 @@ static void test_interfaces(void) {
     assert(!br_pdn_guest_start(p) && restores == 2);
     br_pdn_destroy(p);
     assert(stops == 1 && restores == 2);
+}
+
+static br_pdn *connecting(void);
+// A call that falls back to 2G: LTE goes away, StopNetwork is answered only after the call, then data comes back.
+static void test_call_suspends_data(void) {
+    unsigned start_base = starts, stop_base = stops, apply_base = applies, close_base = closes;
+    br_pdn *p = connecting();
+    wait_for(&applies, apply_base + 1);
+    pthread_mutex_lock(&p->mu);
+    int sub = p->active_sub;
+    unsigned slot = p->active_slot;
+    pthread_mutex_unlock(&p->mu);
+    for (unsigned i = 0; i < 2; i++) {
+        in_call = true;
+        unsigned waits = late_waits;
+        br_pdn_invalidate_attach(p, sub, slot);
+        wait_for(&late_waits, waits + 2);
+        assert(!br_pdn_guest_start(p));                     // returns at once, and does not take the session over
+        assert(stops == stop_base + i + 1 && starts == start_base + i + 1 && closes == close_base + i);
+        pthread_mutex_lock(&p->mu);
+        assert(!p->guest && !p->release_failed && p->release_pending);
+        pthread_mutex_unlock(&p->mu);
+        in_call = false;
+        wait_for(&applies, apply_base + i + 2);
+    }
+    in_call = true;                                         // the session may end during a call
+    unsigned waits = late_waits;
+    br_pdn_invalidate_attach(p, sub, slot);
+    wait_for(&late_waits, waits + 1);
+    br_pdn_destroy(p);
+    in_call = false;
+    assert(starts == start_base + 3 && stops == stop_base + 3 && closes == close_base + 3);
 }
 
 static void test_attach_invalidation(void) {
@@ -368,6 +411,21 @@ static void test_selection(void) {
     assert(!br_pdn_guest_start(p));
     br_pdn_destroy(p);
     assert(starts == 4 && stops == starts);
+}
+
+static void test_configured_apn_fallback(void) {
+    assert(!br_pdn_create_with_apn("/mock", "bad..apn", true, true, 1));
+    unsigned apply_base = applies, query_base = queries, start_base = starts;
+    fail_query = true;
+    start_apn_override = "internet.mts.ru";
+    br_pdn *p = br_pdn_create_with_apn("/mock", start_apn_override, true, true, 1);
+    assert(p);
+    br_pdn_update_slot_map(p, 0, 1, true);
+    wait_for(&applies, apply_base + 1);
+    assert(queries == query_base + 1 && starts == start_base + 1);
+    br_pdn_destroy(p);
+    start_apn_override = NULL;
+    fail_query = false;
 }
 
 static br_pdn *connecting(void) {
@@ -573,8 +631,352 @@ static void test_wds_metadata_privacy(void) {
     fclose(log);
 }
 
+static unsigned voice_requests, call_reports;
+static int voice_send(qmi_transport *t, uint32_t node, uint32_t port, const void *data, size_t n) {
+    (void)t; (void)node; (void)port;
+    qmi_msg m;
+    assert(qmi_parse(data, n, &m) && m.type == QMI_REQUEST);
+    if (m.txn == VOICE_REGISTER_TXN) {
+        voice_requests++;
+        size_t len;
+        const uint8_t *events = qmi_find(&m, 0x13, &len);
+        assert(m.msg == 3 && m.txn == VOICE_REGISTER_TXN && events && len == 1 && *events == 1);
+    } else assert(m.msg == 0x2f && m.txn < 0xfff0);
+    return 0;
+}
+static void voice_report(void *ctx, const qmux_calls *calls) {
+    (void)ctx;
+    assert(calls->subscription == 1);
+    if (!call_reports++) {
+        assert(calls->n == 1 && calls->call[0].state == 3 && calls->call[0].mode == 4);
+    } else assert(calls->n == 0);
+}
+static void voice_session(void) {
+    qmi_transport t = { .send = voice_send };
+    client c = { .service = QMI_SVC_VOICE, .cid = 1, .t = &t, .up = true, .bindval = 1 };
+    qmux_proxy p = { .clients = &c, .bind = -1, .cfg.calls = voice_report };
+    start_endpoint(&p, &c);
+    assert(!voice_requests);
+    p.cfg.register_voice = true;
+    start_endpoint(&p, &c);
+    assert(voice_requests == 1);
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_RESPONSE, VOICE_REGISTER_TXN, 3);
+    qmi_msg_end(&b);
+    modem_packet(&p, &c, b.data, b.size);
+    assert(!p.outn);
+    const uint8_t list[] = {1, 9, 3, 0, 1, 4, 0, 0};
+    for (unsigned i = 0; i < 4; i++) {
+        qmi_msg_begin(&b, QMI_REQUEST, 42, 0x2f);
+        qmi_msg_end(&b);
+        service_handle(&p, c.service, c.cid, b.data, b.size);
+        assert(c.voice_snapshot == i + 1);
+        if (i == 3) {
+            qmi_msg_begin(&b, QMI_INDICATION, 0, 0x2e);
+            qmi_tlv_u8(&b, 1, 0);
+            qmi_msg_end(&b);
+            modem_packet(&p, &c, b.data, b.size);
+        }
+        qmi_msg_begin(&b, QMI_RESPONSE, i + 1, 0x2f);
+        qmi_tlv_u32(&b, 2, i == 1 ? 1 : 0);
+        qmi_tlv(&b, 0x10, list, i == 2 ? 2 : sizeof list);
+        qmi_msg_end(&b);
+        modem_packet(&p, &c, b.data, b.size);
+        assert(call_reports == (i == 3 ? 2u : 1u));
+        assert(!c.nmap && !c.voice_snapshot && p.outn);
+    }
+    free(p.out);
+}
+
+static unsigned dials, ends;
+static int stall_send(qmi_transport *t, uint32_t node, uint32_t port, const void *data, size_t n) {
+    (void)t; (void)node; (void)port;
+    qmi_msg m;
+    assert(qmi_parse(data, n, &m) && m.type == QMI_REQUEST);
+    if (m.msg == VOICE_DIAL_CALL) dials++;
+    else {
+        size_t len;
+        const uint8_t *id = qmi_find(&m, 1, &len);
+        assert(m.msg == VOICE_END_CALL && m.txn == VOICE_END_TXN && id && len == 1 && *id == 7);
+        ends++;
+    }
+    return 0;
+}
+static void dial(qmux_proxy *p, client *c) {
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_REQUEST, 42, VOICE_DIAL_CALL);
+    qmi_msg_end(&b);
+    service_handle(p, c->service, c->cid, b.data, b.size);
+    assert(c->nmap == 1 && c->npending == 1);
+}
+static void dial_reply(qmux_proxy *p, client *c, uint32_t result) {
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_RESPONSE, c->next_txn, VOICE_DIAL_CALL);
+    qmi_tlv_u32(&b, 2, result);
+    qmi_tlv_u8(&b, 0x10, 7);
+    qmi_msg_end(&b);
+    modem_packet(p, c, b.data, b.size);
+    assert(!c->nmap && !c->npending);
+}
+// A quiet VOICE service fails one request for the guest; a call that starts later is ended.
+static void voice_stall(void) {
+    qmi_transport t = { .send = stall_send };
+    client c = { .service = QMI_SVC_VOICE, .cid = 1, .t = &t, .up = true, .bindval = 0 };
+    qmux_proxy p = { .clients = &c, .bind = 0, .name = "test" };
+    for (unsigned i = 0; i < 2; i++) {
+        dial(&p, &c);
+        uint64_t at = c.map[0].at;
+        expire_voice(&p, at + VOICE_REPLY_MS - 1);
+        assert(!p.outn && c.npending == 1);
+        expire_voice(&p, at + VOICE_REPLY_MS);
+        size_t once = p.outn;
+        assert(once > 10 && !c.npending && c.nmap == 1);
+        qmi_msg m;
+        uint16_t res, err;
+        assert(qmi_parse(p.out + 10, once - 10, &m) && m.type == QMI_RESPONSE && m.txn == 42 && m.msg == VOICE_DIAL_CALL);
+        assert(qmi_result(&m, &res, &err) && res == 1 && err == QMUX_ERR_INTERNAL);
+        expire_voice(&p, at + 10 * VOICE_REPLY_MS);
+        assert(p.outn == once);
+        dial_reply(&p, &c, i ? 1 : 0);          // the second late reply is a refusal: nothing to end
+        assert(p.outn == once && ends == 1);
+        p.outn = 0;
+    }
+    // An answer in time goes to the guest unchanged, also from a map slot that had expired before.
+    dial(&p, &c);
+    dial_reply(&p, &c, 0);
+    assert(p.outn && dials == 3 && ends == 1);
+    p.outn = 0;
+    // Other services keep waiting for the modem.
+    c.service = QMI_SVC_WMS;
+    dial(&p, &c);
+    expire_voice(&p, c.map[0].at + 10 * VOICE_REPLY_MS);
+    assert(!p.outn && c.npending == 1);
+    free(p.out);
+}
+
+struct voice_log {
+    unsigned reports[2], active[2];
+};
+
+static void record_calls(void *ctx, const qmux_calls *calls) {
+    struct voice_log *log = ctx;
+    int sub = calls->subscription;
+    assert(sub == 0 || sub == 1);
+    log->reports[sub]++;
+    log->active[sub] = calls->n;
+}
+
+static void request_calls(qmux_proxy *p, client *c) {
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_REQUEST, 42, VOICE_GET_ALL_CALL_INFO);
+    qmi_msg_end(&b);
+    service_handle(p, c->service, c->cid, b.data, b.size);
+    assert(c->nmap == 1 && c->npending == 1);
+}
+
+static void deliver_calls(qmux_proxy *p, client *c, uint8_t type, bool active) {
+    qmi_buf b;
+    bool reply = type == QMI_RESPONSE;
+    qmi_msg_begin(&b, type, reply ? c->next_txn : 0, reply ? VOICE_GET_ALL_CALL_INFO : QMUX_VOICE_ALL_CALL_STATUS);
+    if (reply) qmi_tlv_u32(&b, 2, 0);
+    const uint8_t list[] = {active, 9, 3, 0, 1, 4, 0, 0};
+    qmi_tlv(&b, reply ? 0x10 : 0x01, list, active ? sizeof list : 1);
+    qmi_msg_end(&b);
+    size_t offset = p->outn;
+    modem_packet(p, c, b.data, b.size);
+    // Even a stale snapshot must reach its own guest client with the original transaction.
+    assert(p->outn == offset + 4 + 6 + b.size);
+    const uint8_t *f = p->out + offset + 4;
+    assert(f[4] == QMI_SVC_VOICE && f[5] == c->cid);
+    qmi_msg m;
+    assert(qmi_parse(f + 6, b.size, &m) && m.type == type && m.txn == (reply ? 42 : 0));
+    if (reply) assert(!c->nmap && !c->npending);
+}
+
+static void voice_multiple_clients(void) {
+    qmi_transport t = { .send = voice_send };
+    struct voice_log log = {0};
+    client other = { .service = QMI_SVC_VOICE, .cid = 3, .t = &t, .up = true, .bindval = 1 };
+    client b = { .service = QMI_SVC_VOICE, .cid = 2, .t = &t, .up = true, .bindval = -1, .next = &other };
+    client a = { .service = QMI_SVC_VOICE, .cid = 1, .t = &t, .up = true, .bindval = 0, .next = &b };
+    qmux_proxy p = { .clients = &a, .bind = 0, .cfg = { .calls = record_calls, .calls_ctx = &log, .register_voice = true } };
+
+    // B's incoming call and hangup supersede A's earlier queries on the same SIM.
+    request_calls(&p, &a);
+    request_calls(&p, &other);
+    deliver_calls(&p, &b, QMI_INDICATION, true);
+    deliver_calls(&p, &a, QMI_RESPONSE, false);
+    assert(log.reports[0] == 1 && log.active[0] == 1);
+    request_calls(&p, &a);
+    deliver_calls(&p, &b, QMI_INDICATION, false);
+    deliver_calls(&p, &a, QMI_RESPONSE, true);
+    assert(log.reports[0] == 2 && !log.active[0]);
+    deliver_calls(&p, &other, QMI_RESPONSE, true);
+    assert(log.reports[1] == 1 && log.active[1] == 1);
+
+    // A stale response cannot cancel B's newer request, regardless of reply order.
+    request_calls(&p, &a);
+    request_calls(&p, &b);
+    deliver_calls(&p, &a, QMI_RESPONSE, false);
+    deliver_calls(&p, &b, QMI_RESPONSE, true);
+    assert(log.reports[0] == 3 && log.active[0] == 1);
+    request_calls(&p, &a);
+    request_calls(&p, &b);
+    deliver_calls(&p, &b, QMI_RESPONSE, false);
+    deliver_calls(&p, &a, QMI_RESPONSE, true);
+    assert(log.reports[0] == 4 && !log.active[0]);
+
+    // Do not attach an unbound query to a SIM that only became known after sending it.
+    p.bind = -1;
+    request_calls(&p, &b);
+    p.bind = 1;
+    deliver_calls(&p, &b, QMI_RESPONSE, false);
+    assert(log.reports[1] == 1 && log.active[1] == 1);
+    free(p.out);
+}
+
+// A modem with room for a few VOICE clients: the next one is refused, and anything more it sends hangs the service.
+#define MODEM_ROOM 6
+struct voice_modem { qmi_transport t; int fd[2]; bool used, refused, events; int sub; };
+static struct voice_modem modem_client[32];
+static unsigned modem_clients, modem_most;
+static bool modem_hung, modem_mute;
+static int modem_send(qmi_transport *t, uint32_t node, uint32_t port, const void *data, size_t n) {
+    (void)node; (void)port;
+    struct voice_modem *v = (struct voice_modem *)t;
+    qmi_msg m;
+    assert(qmi_parse(data, n, &m) && m.type == QMI_REQUEST);
+    if (v->refused) modem_hung = true;
+    if (modem_hung || modem_mute) return 0;
+    uint32_t result = 0;
+    if (!v->used) {
+        if (modem_clients == MODEM_ROOM) { v->refused = true; result = 1 | QMUX_ERR_CLIENT_IDS_EXHAUSTED << 16; }
+        else { v->used = true; if (++modem_clients > modem_most) modem_most = modem_clients; }
+    }
+    size_t len;
+    const uint8_t *x = qmi_find(&m, m.msg == 0x44 ? 1 : 0x13, &len);
+    if (!result && m.msg == 0x44) v->sub = x[0];
+    if (!result && m.msg == 3 && x) v->events = x[0];
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_RESPONSE, m.txn, m.msg);
+    qmi_tlv_u32(&b, 2, result);
+    qmi_msg_end(&b);
+    assert(write(v->fd[1], b.data, b.size) == (ssize_t)b.size);
+    return 0;
+}
+static int modem_recv(qmi_transport *t, void *buf, size_t cap, uint32_t *node, uint32_t *port, int ms) {
+    (void)ms;
+    *node = 0; *port = 88;
+    return (int)recv(((struct voice_modem *)t)->fd[0], buf, cap, MSG_DONTWAIT);
+}
+static int modem_fd(qmi_transport *t) { return ((struct voice_modem *)t)->fd[0]; }
+static void modem_close(qmi_transport *t) {
+    struct voice_modem *v = (struct voice_modem *)t;
+    if (v->used) modem_clients--;
+    close(v->fd[0]); close(v->fd[1]);
+    memset(v, 0, sizeof *v);
+}
+static qmi_transport *modem_open(void *ctx) {
+    (void)ctx;
+    for (unsigned i = 0; i < 32; i++) {
+        struct voice_modem *v = &modem_client[i];
+        if (v->t.send) continue;
+        assert(!socketpair(AF_UNIX, SOCK_DGRAM, 0, v->fd));
+        v->t = (qmi_transport){ .send = modem_send, .recv = modem_recv, .fd = modem_fd, .close = modem_close };
+        v->sub = -1;
+        return &v->t;
+    }
+    return NULL;
+}
+static client *voice_client(qmux_proxy *p) {
+    const uint8_t get[] = {0, 1, CTL_GET_CID, 0, 4, 0, 1, 1, 0, QMI_SVC_VOICE};
+    ctl_handle(p, get, sizeof get);
+    return p->clients;
+}
+static void voice_release(qmux_proxy *p, client *c) {
+    const uint8_t put[] = {0, 1, CTL_RELEASE_CID, 0, 5, 0, 1, 2, 0, QMI_SVC_VOICE, c->cid};
+    ctl_handle(p, put, sizeof put);
+}
+// Sends one request and returns the result the guest reads.
+static uint16_t voice_ask(qmux_proxy *p, client *c, uint16_t msg, uint8_t type, uint8_t value) {
+    qmi_buf b;
+    qmi_msg_begin(&b, QMI_REQUEST, 42, msg);
+    qmi_tlv_u8(&b, type, value);
+    qmi_msg_end(&b);
+    p->outn = 0;
+    service_handle(p, c->service, c->cid, b.data, b.size);
+    client *o = c->via ? c->via : c;
+    if (o->t) drain(p, o->t, o);
+    qmi_msg m;
+    uint16_t res = 9, err = 0;
+    assert(p->outn > 10 && p->out[4 + 5] == c->cid && qmi_parse(p->out + 10, p->outn - 10, &m));
+    assert(m.txn == 42 && m.msg == msg && qmi_result(&m, &res, &err));
+    return res;
+}
+static unsigned voice_sockets(qmux_proxy *p) {
+    unsigned n = 0;
+    for (client *c = p->clients; c; c = c->next) n += c->t != NULL;
+    return n;
+}
+static void voice_shared_clients(void) {
+    qmux_proxy p[2];
+    for (int i = 0; i < 2; i++) {
+        p[i] = (qmux_proxy){ .bind = i, .name = "test", .nservers = 1, .servers = {{ .service = QMI_SVC_VOICE, .port = 88 }},
+                             .cfg = { .open_transport = modem_open, .register_voice = true }, .wake = {-1, -1} };
+        client *c[12];
+        for (int k = 0; k < 12; k++) {
+            c[k] = voice_client(&p[i]);
+            assert(!voice_ask(&p[i], c[k], 0x44, 1, k % 2));       // half of them ask for the other subscription
+            assert(!voice_ask(&p[i], c[k], 3, 0x13, k < 6));       // "off" from some must not silence the rest
+            assert(voice_sockets(&p[i]) <= 2 && !modem_hung);
+        }
+        for (int k = 0; k < 12; k++) {
+            client *o = c[k]->via ? c[k]->via : c[k];
+            struct voice_modem *v = (struct voice_modem *)o->t;
+            assert(c[k]->bindval == k % 2 && o->bindval == k % 2 && v->sub == k % 2 && v->events);
+        }
+        // An event reaches every client of its subscription and no other.
+        qmi_buf b;
+        qmi_msg_begin(&b, QMI_INDICATION, 0, QMUX_VOICE_ALL_CALL_STATUS);
+        qmi_tlv_u8(&b, 1, 0);
+        qmi_msg_end(&b);
+        p[i].outn = 0;
+        modem_packet(&p[i], c[0]->via ? c[0]->via : c[0], b.data, b.size);
+        assert(p[i].outn == 6 * (4 + 6 + b.size));
+        // The socket's owner may leave; the others keep working, also after changing the subscription.
+        for (int k = 0; k < 10; k++) {
+            voice_release(&p[i], c[k]);
+            assert(!voice_ask(&p[i], c[10], 0x2f, 0x7f, 0) && !voice_ask(&p[i], c[11], 0x2f, 0x7f, 0));
+        }
+        assert(!voice_ask(&p[i], c[11], 0x44, 1, 0) && voice_sockets(&p[i]) == 1);
+        assert(!voice_ask(&p[i], c[11], 0x44, 1, 1) && voice_sockets(&p[i]) == 2);
+    }
+    assert(modem_most <= 4 && !modem_hung);
+    // Nothing follows a refused bind; the guest gets errors, and a later client works once there is room.
+    for (int i = 0; i < 2; i++) while (p[i].clients) voice_release(&p[i], p[i].clients);
+    assert(!modem_clients);
+    modem_clients = MODEM_ROOM;
+    client *c = voice_client(&p[0]);
+    assert(!c->up && voice_ask(&p[0], c, 0x2f, 0x7f, 0) == 1 && !modem_hung);
+    modem_clients = 0;
+    client *next = voice_client(&p[0]);
+    assert(!next->via && !voice_ask(&p[0], next, 0x2f, 0x7f, 0) && !modem_hung);
+    voice_release(&p[0], c);
+    voice_release(&p[0], next);
+    // A service that does not answer the bind gets nothing more either.
+    modem_mute = true;
+    c = voice_client(&p[0]);
+    assert(c->binding && voice_ask(&p[0], c, 0x2f, 0x7f, 0) == 1 && !c->nmap);
+    voice_release(&p[0], c);
+    for (int i = 0; i < 2; i++) free(p[i].out);
+}
+
 int main(void) {
     alarm(15);
+    voice_stall();
+    voice_session();
+    voice_multiple_clients();
+    voice_shared_clients();
     assert(qmi_wds_subscription_id(0) == 1 && qmi_wds_subscription_id(1) == 2);
     assert(qmi_wds_subscription_id(-1) < 0 && qmi_wds_subscription_id(2) < 0);
     char apn[APN_SIZE];
@@ -603,5 +1005,7 @@ int main(void) {
     test_radio_recovery_via_cached_proxy();
     test_radio_recovery_without_proxy();
     test_radio_recovery();
+    test_configured_apn_fallback();
+    test_call_suspends_data();
     puts("PDN session tests passed");
 }

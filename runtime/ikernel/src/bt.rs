@@ -23,9 +23,13 @@
 //! cleanly closes it on client disconnect so One UI always regains Bluetooth).
 //!
 //! The HCI shim mirrors `drivers/bluetooth/oneios_bt_h4.c`: Apple/Broadcom vendor-specific commands (`OGF 0x3f`)
-//! are answered locally with `Command Complete (status 0)` so they never reach Qualcomm WCN785x; Broadcom
-//! `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass) clears `Filter_Duplicates` on
-//! `0x200c`/`0x2042`; `0x0c6d` clears `Simultaneous_LE_Host`; `0x1002` / `0x0c6d` / `0x2007` events are normalized.
+//! are answered locally with `Command Complete (status 0)` so they never reach Qualcomm WCN785x; in BTVC/VM mode
+//! (`vsc_empty`, where `bluetoothd` runs as `APPLE_VIRTUAL` with no Broadcom VSCs and therefore never sends `0xfce2`
+//! sub-op `0x1e` or per-RPA duplicate-cache eviction VSCs) and in legacy mode while Broadcom `0xfce2` sub-op `0x1e`
+//! is active, `Filter_Duplicates` is cleared on `0x200c`/`0x2042` scan-enable commands so hardware address-only
+//! deduplication does not suppress AirDrop (`0x05`) wake beacons or Find My (`0x12`) updates; `0x0c6d` clears
+//! `Simultaneous_LE_Host`; `0x1002` / `0x0c6d` / `0x2007` events are normalized.
+//! Controllers without host buffer and flow-control commands can complete setup with flow control off.
 //! The guest can read back its erroneous-data reporting setting even on a controller that rejects the write.
 
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -349,6 +353,22 @@ pub struct UserQuantum {
     pub _pad: [u8; 4],
 }
 
+impl UserQuantum {
+    // Both Skywalk transports use one buffer per packet. Older clients
+    // supply only the quantum or slot length, so keep both fallbacks.
+    fn tx_payload(&self, slot_len: u16, num_pkts: u32, buf_size: u32) -> Option<(u32, usize, usize)> {
+        let (idx, off, len) = (self.qum_buf.bidx, self.qum_buf.doff, self.qum_buf.dlen);
+        let qlen = self.qum_len;
+        let len = match (len, qlen) {
+            (0, 0) => u32::from(slot_len),
+            (0, n) | (n, 0) => n,
+            (n, q) if n == q => n,
+            _ => return None,
+        };
+        (idx < num_pkts && len != 0 && off.checked_add(len)? <= buf_size).then_some((idx, off as usize, len as usize))
+    }
+}
+
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug)]
 pub struct UserPacket {
@@ -568,19 +588,23 @@ const LEGACY_OK_VSC: &[u16] = &[
     0xfd47,
 ];
 
+// Read Local Supported Commands, octet 10: Set Controller To Host Flow Control and Host Buffer Size.
+const HOST_FLOW_COMMANDS: u8 = 0x20 | 0x40;
+
 /// Per-connection HCI shim mirroring `drivers/bluetooth/oneios_bt_h4.c`.
 #[derive(Debug)]
 pub struct HciShim {
     /// Answer every OGF `0x3f` VSC with a 7-byte `Command Complete (status 0)` (BTVC/VM mode for iOS 27).
     pub vsc_empty: bool,
     reporting: ErrorReporting,
+    local_host_flow: bool,
     /// Set by Broadcom VSC `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass); cleared after a successful HCI Reset.
     pub dup_bypass: bool,
 }
 
 impl Default for HciShim {
     fn default() -> Self {
-        Self { vsc_empty: true, reporting: ErrorReporting::default(), dup_bypass: false }
+        Self { vsc_empty: true, reporting: ErrorReporting::default(), local_host_flow: false, dup_bypass: false }
     }
 }
 
@@ -621,6 +645,17 @@ impl HciShim {
             15usize
         } else if op == 0x204a {
             8usize
+        } else if self.local_host_flow && matches!(op, 0x0c33 | 0x0c31) {
+            // Host buffer sizes have no effect with controller-to-host flow control off.
+            // 24C69's flow-control callback accepts Unsupported Feature (OI status 717).
+            // Never promise ACL/SCO credits the controller cannot enforce.
+            status = match (op, &cmd[4..]) {
+                (0x0c33, params) if params.len() == 7 => 0,
+                (0x0c31, [0]) => 0,
+                (0x0c31, [1..=3]) => 0x11,
+                _ => 0x12, // Invalid HCI Command Parameters
+            };
+            7
         } else if op == 0x0c5a && self.reporting.read_local {
             if cmd[3] != 0 {
                 status = 0x12; // Invalid HCI Command Parameters
@@ -669,8 +704,21 @@ impl HciShim {
             cmd[5] = 0;
             return true;
         }
-        // Clear Filter_Duplicates on LE Set [Extended] Scan Enable while AirDrop dup-bypass is active.
-        if self.dup_bypass && (op == 0x200c || op == 0x2042) && cmd.len() >= 6 && cmd[3] >= 2 && cmd[5] != 0 {
+        // Clear Filter_Duplicates on LE Set [Extended] Scan Enable:
+        // - In BTVC/VM mode (vsc_empty), iOS 27 bluetoothd selects APPLE_VIRTUAL (chipset 6000) with
+        //   an empty VSC table, so it never sends Broadcom 0xfce2 sub-op 0x1e or duplicate-cache
+        //   eviction VSCs. Without clearing Filter_Duplicates, strict BT 5.x controllers (WCN785x)
+        //   deduplicate solely by (BD_ADDR, AdvEventType) and drop Continuity AirDrop (0x05) wake
+        //   beacons or Find My (0x12) updates whenever another advertisement arrived first on the
+        //   same RPA. bluetoothd performs payload-aware deduplication in software.
+        // - In legacy non-BTVC mode (!vsc_empty), clear only while 0xfce2 sub-op 0x1e dup_bypass is set.
+        if (self.vsc_empty || self.dup_bypass)
+            && (op == 0x200c || op == 0x2042)
+            && cmd.len() >= 6
+            && cmd[3] >= 2
+            && cmd[4] != 0
+            && cmd[5] != 0
+        {
             cmd[5] = 0;
             return true;
         }
@@ -686,11 +734,19 @@ impl HciShim {
         if reset_complete(ev) {
             self.dup_bypass = false;
             self.reporting = ErrorReporting::default();
+            self.local_host_flow = false;
             return false; // state changed; packet unchanged
         }
         let op = u16::from_le_bytes([ev[4], ev[5]]);
-        // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes): expose Erroneous Data Reporting bits (handled locally).
+        // 0x1002 Read_Local_Supported_Commands (7 + 64 bytes).
         if op == 0x1002 && ev.len() == 7 + 64 && ev[6] == 0 {
+            // After LE Set Default Subrate, 24C69 aborts before sending Host Buffer Size
+            // if the mask lacks it. Expose the local pair only when both commands are
+            // absent. Leave real commands and Host Number Of Completed Packets untouched.
+            self.local_host_flow = ev[7 + 10] & HOST_FLOW_COMMANDS == 0;
+            if self.local_host_flow {
+                ev[7 + 10] |= HOST_FLOW_COMMANDS;
+            }
             self.reporting.read_local |= ev[7 + 18] & 0x04 == 0;
             self.reporting.write_local |= ev[7 + 18] & 0x08 == 0;
             ev[7 + 18] |= 0x0c;
@@ -989,7 +1045,7 @@ pub fn stat_device(host_path: &CStr, st: &mut libc::stat) -> bool {
 }
 
 /// Connects to `sock_path` (`AF_UNIX`, `SOCK_STREAM`, same-UID verified) and returns the connected host fd.
-fn connect_bt_sock(sock_path: &CStr) -> Result<c_int, c_int> {
+fn connect_bt_sock(sock_path: &CStr, flags: c_int) -> Result<c_int, c_int> {
     // SAFETY: standard Unix socket connect + SO_PEERCRED UID verification.
     unsafe {
         let mut addr: libc::sockaddr_un = zeroed();
@@ -1001,7 +1057,7 @@ fn connect_bt_sock(sock_path: &CStr) -> Result<c_int, c_int> {
         for (dst, &src) in addr.sun_path.iter_mut().zip(bytes.iter()) {
             *dst = src as c_char;
         }
-        let host_fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        let host_fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC | flags, 0);
         if host_fd < 0 {
             return Err(d::err(errno()));
         }
@@ -1106,6 +1162,13 @@ fn format_h4_event_tag(frame: &[u8]) -> String {
     }
 }
 
+/// True for HCI LE Advertising / Direct Advertising / Extended Advertising Report events
+/// (`0x3e` subevents `0x02`, `0x0b`, `0x0d`), which may be dropped under RX backpressure to
+/// protect HCI command completions, connection events, and ACL/SCO/ISO traffic.
+fn is_le_adv_report(frame: &[u8]) -> bool {
+    frame.len() >= 4 && frame[0] == H4_EVENT && frame[1] == 0x3e && matches!(frame[3], 0x02 | 0x0b | 0x0d)
+}
+
 struct SkShared {
     shim: HciShim,
     tx_framer: H4Framer,
@@ -1121,6 +1184,7 @@ struct SkShared {
     sync_tx_calls: u64,
     sync_rx_calls: u64,
     diag_acl_dropped: u64,
+    rx_adv_dropped: u64,
     version_logged: bool,
     init_logged: bool,
     cmd_trace: Vec<String>,
@@ -1144,6 +1208,7 @@ impl SkShared {
             sync_tx_calls: 0,
             sync_rx_calls: 0,
             diag_acl_dropped: 0,
+            rx_adv_dropped: 0,
             version_logged: false,
             init_logged: false,
             cmd_trace: Vec::with_capacity(SK_INIT_TRACE_MAX),
@@ -1179,7 +1244,18 @@ impl SkShared {
             track_active_handles(&mut self.active_handles, &frame);
         }
         if self.rx_queue.len() >= SK_RX_QUEUE_MAX {
-            self.rx_queue.pop_front();
+            if is_le_adv_report(&frame) {
+                self.rx_adv_dropped += 1;
+                return;
+            }
+            if let Some(pos) = self.rx_queue.iter().position(|(f, first)| *first && is_le_adv_report(f)) {
+                self.rx_queue.remove(pos);
+                self.rx_adv_dropped += 1;
+            } else if let Some(pos) = self.rx_queue.iter().position(|(_, first)| *first) {
+                self.rx_queue.remove(pos);
+            } else {
+                self.rx_queue.pop_front();
+            }
         }
         self.rx_queue.push_back((frame, true));
     }
@@ -1210,9 +1286,17 @@ impl SkShared {
         let (cmds, evs) = self.format_summary_cstrs();
         logf!(
             "ikernel: bt: sk %s (tx=%llu local=%llu rx=%llu rx_slots=%llu pending=%zu sync_tx=%llu sync_rx=%llu diag_acl_dropped=%llu cmds=[%s] evs=[%s])",
-            phase.as_ptr(), self.tx_cmds, self.local_answers, self.rx_frames, self.rx_slots_published,
-            self.rx_queue.len(), self.sync_tx_calls, self.sync_rx_calls, self.diag_acl_dropped,
-            cmds.as_ptr(), evs.as_ptr(),
+            phase.as_ptr(),
+            self.tx_cmds,
+            self.local_answers,
+            self.rx_frames,
+            self.rx_slots_published,
+            self.rx_queue.len(),
+            self.sync_tx_calls,
+            self.sync_rx_calls,
+            self.diag_acl_dropped,
+            cmds.as_ptr(),
+            evs.as_ptr(),
         );
     }
 
@@ -1333,14 +1417,22 @@ fn sk_proxy_loop(args: SkProxyArgs) {
         }
     }
 
-    // Mark defunct and close host_fd immediately so bt_link.rs sends HCI_Reset and releases Android's BT HAL.
+    // Publish a lost HAL session before waking the UART reader with EOF. The
+    // channel may still be opening or may already have been removed by close.
     {
+        let hold = Hold::new(&SK_LOCK);
+        // SAFETY: SK_LOCK keeps the mapping live. A reused fd is not this proxy's channel.
+        let channels = unsafe { &*SK_CHANNELS.get() };
+        if let Some(ch) = channels.iter().find(|ch| Arc::ptr_eq(&ch.shared, &args.shared)) {
+            ch.clear_active();
+        }
         let mut st = args.shared.lock().unwrap_or_else(|e| e.into_inner());
         st.defunct = true;
+        drop(hold);
+        st.close_wake_wr_locked();
         if !st.init_logged {
             st.log_summary(c"closed");
         }
-        st.close_wake_wr_locked();
     }
     // SAFETY: closes proxy-owned descriptors.
     unsafe {
@@ -1500,19 +1592,21 @@ impl SkChannel {
         }
     }
 
-    fn mark_defunct(&self) {
+    fn clear_active(&self) {
         // SAFETY: schema_ptr points to mapped shared memory; atomic clear of CSM_ACTIVE.
         unsafe {
             let flags_ptr = ptr::addr_of_mut!((*self.schema_ptr()).csm_flags) as *const AtomicU32;
             (*flags_ptr).fetch_and(!CSM_ACTIVE, Ordering::Release);
         }
-        let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.defunct = true;
-        st.close_wake_wr_locked();
     }
 
     fn stop_proxy(&mut self) -> Option<libc::pthread_t> {
-        self.mark_defunct();
+        self.clear_active();
+        {
+            let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            st.defunct = true;
+            st.close_wake_wr_locked();
+        }
         self.stopped.store(true, Ordering::Release);
         wake_eventfd(self.stop_fd);
         if self.tx_wake >= 0 {
@@ -1542,7 +1636,7 @@ impl SkChannel {
             let len = self.mem_map_size;
             self.mem_base = 0;
             self.mem_map_size = 0;
-            // SAFETY: proxy thread has already exited and never touches guest mmap anyway.
+            // SAFETY: this channel is no longer discoverable by its proxy.
             unsafe { unmap_skywalk_region(base, len) };
         }
     }
@@ -1554,11 +1648,13 @@ impl SkChannel {
             let nslots = self.tx_slots;
             let head = ptr::read_volatile(&ring.ring_head);
             let mut khead = ring.ring_khead;
+            let start = khead;
             if head >= nslots || khead >= nslots {
                 return d::EFAULT_;
             }
 
             let mut any_tx_queued = false;
+            let mut error = 0;
             let rx_pending;
             {
                 let mut st = self.shared.lock().unwrap_or_else(|e| e.into_inner());
@@ -1571,36 +1667,28 @@ impl SkChannel {
                     if (sd.sd_flags & SD_IDX_VALID) != 0 {
                         let midx = sd.sd_md_idx;
                         if midx >= self.num_pkts {
-                            return d::EFAULT_;
+                            error = d::EFAULT_;
+                            break;
                         }
                         let pkt = &*self.packet_ptr(midx);
-                        let bidx = pkt.pkt_qum.qum_buf.bidx;
-                        let doff = pkt.pkt_qum.qum_buf.doff as usize;
-                        let bdlen = pkt.pkt_qum.qum_buf.dlen as usize;
-                        let qlen = pkt.pkt_qum.qum_len as usize;
-                        let dlen = if bdlen != 0 {
-                            bdlen
-                        } else if qlen != 0 {
-                            qlen
-                        } else {
-                            sd.sd_len as usize
+                        let Some((bidx, doff, dlen)) = pkt.pkt_qum.tx_payload(sd.sd_len, self.num_pkts, self.buf_size)
+                        else {
+                            error = d::EINVAL_;
+                            break;
                         };
-                        if bidx < self.num_pkts && dlen > 0 && doff.saturating_add(dlen) <= self.buf_size as usize {
-                            let bytes = core::slice::from_raw_parts(self.buf_ptr(bidx).add(doff), dlen);
-                            let frames = st.tx_framer.feed(bytes);
-                            for mut frame in frames {
-                                if let Some(local_ev) = st.shim.local_answer(&frame) {
-                                    st.record_tx_locked(&frame, true);
-                                    st.push_rx(local_ev);
-                                } else {
-                                    st.shim.fix_command(&mut frame);
-                                    st.record_tx_locked(&frame, false);
-                                    if st.tx_queue.len() >= SK_TX_QUEUE_MAX {
-                                        st.tx_queue.pop_front();
-                                    }
-                                    st.tx_queue.push_back(frame);
-                                    any_tx_queued = true;
+                        let bytes = core::slice::from_raw_parts(self.buf_ptr(bidx).add(doff), dlen);
+                        for mut frame in st.tx_framer.feed(bytes) {
+                            if let Some(local_ev) = st.shim.local_answer(&frame) {
+                                st.record_tx_locked(&frame, true);
+                                st.push_rx(local_ev);
+                            } else {
+                                st.shim.fix_command(&mut frame);
+                                st.record_tx_locked(&frame, false);
+                                if st.tx_queue.len() >= SK_TX_QUEUE_MAX {
+                                    st.tx_queue.pop_front();
                                 }
+                                st.tx_queue.push_back(frame);
+                                any_tx_queued = true;
                             }
                         }
                         if self.upp {
@@ -1619,6 +1707,12 @@ impl SkChannel {
                 rx_pending = !st.rx_queue.is_empty();
             }
 
+            // The H4 framer, controller queue and local replies already consumed
+            // the valid prefix. Publish it and wake both paths before returning
+            // the first error. A retry starts at the unconsumed slot.
+            if error != 0 && khead == start {
+                return error;
+            }
             ring.ring_khead = khead;
             ptr::write_volatile(&mut ring.ring_tail, (khead + nslots - 1) % nslots);
             ring.ring_sync_time = monotonic_ns();
@@ -1635,7 +1729,7 @@ impl SkChannel {
                 st.init_logged = true;
                 st.log_summary(c"init ok");
             }
-            0
+            error
         }
     }
 
@@ -1863,6 +1957,7 @@ struct SkControl {
     spec: [u32; 3],
     termios: DarwinBtTermios,
     nexus_ready: bool,
+    opening: bool,
     uuid: [u8; 16],
     host_fd: c_int,
 }
@@ -1888,6 +1983,7 @@ impl SkControl {
                 ospeed: kLineSpeed,
             },
             nexus_ready: false,
+            opening: false,
             uuid: [0; 16],
             host_fd: -1,
         }
@@ -1990,7 +2086,9 @@ pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
         return Some(Sys::fail(d::ENOENT_));
     }
 
-    // Reserve the control slot before connecting to bt.sock.
+    // Reserve a generation before connecting. During power-off another control
+    // can replace this one, including with the same numeric descriptor.
+    let uuid = generate_channel_uuid();
     {
         let _hold = Hold::new(&SK_LOCK);
         // SAFETY: guarded by SK_LOCK.
@@ -2004,19 +2102,21 @@ pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
         ctl.spec = [2048, 16, 16];
         ctl.termios = DarwinBtTermios::default();
         ctl.nexus_ready = false;
-        ctl.uuid = [0; 16];
+        ctl.uuid = uuid;
         ctl.host_fd = -1;
         refresh_sk_active_count();
     }
 
-    let host_fd = match connect_bt_sock(cbuf(&sock)) {
+    // A stale peer can occupy the listener backlog. Never block the guest
+    // behind it or block the proxy's stop event once connected.
+    let host_fd = match connect_bt_sock(cbuf(&sock), libc::SOCK_NONBLOCK) {
         Ok(hfd) => move_fd_high(hfd),
         Err(e) => {
             let _hold = Hold::new(&SK_LOCK);
             // SAFETY: guarded by SK_LOCK.
             unsafe {
                 let ctl = &mut *SK_CTL.get();
-                if ctl.ctl_fd == fd {
+                if ctl.uuid == uuid {
                     *ctl = SkControl::empty();
                     refresh_sk_active_count();
                 }
@@ -2029,7 +2129,7 @@ pub fn connect(fd: c_int, addr_ptr: u64, addr_len: u64) -> Option<Sys> {
         let _hold = Hold::new(&SK_LOCK);
         // SAFETY: guarded by SK_LOCK.
         let ctl = unsafe { &mut *SK_CTL.get() };
-        if ctl.connected && ctl.ctl_fd == fd {
+        if ctl.uuid == uuid {
             ctl.host_fd = host_fd;
         } else {
             // Closed concurrently before connect completed: release HAL immediately.
@@ -2071,8 +2171,10 @@ fn sk_handle_set_opt(fd: c_int, opt: u32, data_ptr: u64, data_len: u64) -> Sys {
                 return Sys::fail(d::ENXIO_);
             }
             if !ctl.nexus_ready {
+                if ctl.host_fd < 0 {
+                    return Sys::fail(d::EAGAIN_);
+                }
                 ctl.spec = wanted;
-                ctl.uuid = generate_channel_uuid();
                 ctl.nexus_ready = true;
             }
             Sys::ok(0)
@@ -2206,42 +2308,39 @@ pub fn channel_open(a: &[u64]) -> Sys {
         return Sys::fail(d::ENOTSUP_);
     }
 
-    // Match the requested nexus UUID against our active `com.apple.uart.sk.bluetooth` control.
-    let (spec, mut host_fd) = {
-        let _hold = Hold::new(&SK_LOCK);
-        // SAFETY: guarded by SK_LOCK.
-        unsafe {
-            let ctl = &mut *SK_CTL.get();
-            if !ctl.connected || !ctl.nexus_ready || ctl.uuid != init.ci_nx_uuid {
-                return Sys::fail(d::ENOENT_);
-            }
-            if (*SK_CHANNELS.get()).iter().any(|c| c.uuid == init.ci_nx_uuid) {
-                return Sys::fail(d::EBUSY_);
-            }
-            let hfd = ctl.host_fd;
-            ctl.host_fd = -1;
-            (ctl.spec, hfd)
-        }
+    let (spec, host_fd) = match reserve_sk_channel(init.ci_nx_uuid) {
+        Ok(reservation) => reservation,
+        Err(e) => return Sys::fail(e),
     };
+    let channel = create_sk_channel(&init, spec, host_fd);
+    finish_sk_channel(init, init_ptr, channel)
+}
 
+// Reserve the one channel for this nexus while allocating rings and starting
+// the proxy outside SK_LOCK. Closing the control can invalidate the reservation.
+fn reserve_sk_channel(uuid: [u8; 16]) -> Result<([u32; 3], c_int), c_int> {
+    let _hold = Hold::new(&SK_LOCK);
+    // SAFETY: guarded by SK_LOCK.
+    unsafe {
+        let ctl = &mut *SK_CTL.get();
+        if !ctl.connected || !ctl.nexus_ready || ctl.uuid != uuid {
+            return Err(d::ENOENT_);
+        }
+        if ctl.opening || (*SK_CHANNELS.get()).iter().any(|c| c.uuid == uuid) {
+            return Err(d::EBUSY_);
+        }
+        ctl.opening = true;
+        Ok((ctl.spec, core::mem::replace(&mut ctl.host_fd, -1)))
+    }
+}
+
+fn create_sk_channel(init: &ChInit, spec: [u32; 3], mut host_fd: c_int) -> Result<SkChannel, c_int> {
     if host_fd < 0 {
         let mut sock = [0u8; path::kMax];
         if !socket_path(&mut sock) {
-            return Sys::fail(d::ENOENT_);
+            return Err(d::ENOENT_);
         }
-        match connect_bt_sock(cbuf(&sock)) {
-            Ok(hfd) => host_fd = move_fd_high(hfd),
-            Err(e) => return Sys::fail(e),
-        }
-    }
-
-    // Put host_fd into non-blocking mode for the proxy thread so stop_fd always wakes & exits promptly.
-    // SAFETY: host_fd is a valid open socket.
-    unsafe {
-        let fl = libc::fcntl(host_fd, libc::F_GETFL);
-        if fl >= 0 {
-            libc::fcntl(host_fd, libc::F_SETFL, fl | libc::O_NONBLOCK);
-        }
+        host_fd = move_fd_high(connect_bt_sock(cbuf(&sock), libc::SOCK_NONBLOCK)?);
     }
 
     let upp = (init.ci_ch_mode & CHMODE_USER_PACKET_POOL) != 0;
@@ -2289,7 +2388,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
     {
         let e = d::err(errno());
         unsafe { libc::close(host_fd) };
-        return Sys::fail(e);
+        return Err(e);
     }
     let chan_fd = pair[0];
     let wake_wr = move_fd_high(pair[1]);
@@ -2308,7 +2407,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
                 libc::close(stop_fd);
             }
         }
-        return Sys::fail(d::EMFILE_);
+        return Err(d::EMFILE_);
     }
 
     let tx_wake_proxy = move_fd_high(unsafe { libc::fcntl(tx_wake, libc::F_DUPFD_CLOEXEC, SK_INTERNAL_FD_MIN) });
@@ -2327,7 +2426,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
                 libc::close(stop_fd_proxy);
             }
         }
-        return Sys::fail(d::EMFILE_);
+        return Err(d::EMFILE_);
     }
 
     let Some((mem_base, mem_map_size)) = (unsafe { map_skywalk_region(total_bytes) }) else {
@@ -2340,7 +2439,7 @@ pub fn channel_open(a: &[u64]) -> Sys {
             libc::close(tx_wake_proxy);
             libc::close(stop_fd_proxy);
         }
-        return Sys::fail(d::ENOMEM_);
+        return Err(d::ENOMEM_);
     };
 
     let ch_uuid = generate_channel_uuid();
@@ -2526,9 +2625,33 @@ pub fn channel_open(a: &[u64]) -> Sys {
         }
         ch.shutdown_and_unmap();
         unsafe { libc::close(chan_fd) };
-        return Sys::fail(d::EAGAIN_);
+        return Err(d::EAGAIN_);
     };
     ch.proxy_tid = Some(tid);
+    Ok(ch)
+}
+
+fn finish_sk_channel(mut init: ChInit, init_ptr: u64, channel: Result<SkChannel, c_int>) -> Sys {
+    let hold = Hold::new(&SK_LOCK);
+    // SAFETY: guarded by SK_LOCK. Never release a newer control's reservation.
+    let ctl = unsafe { &mut *SK_CTL.get() };
+    let current = ctl.opening && ctl.uuid == init.ci_nx_uuid;
+    if current {
+        ctl.opening = false;
+    }
+    let mut ch = match channel {
+        Ok(ch) => ch,
+        Err(e) => return Sys::fail(e),
+    };
+    let chan_fd = ch.chan_fd;
+    // The proxy may have queued events or seen EOF before registration.
+    if !current || ch.publish_rx(false) != 0 {
+        drop(hold);
+        ch.shutdown_and_unmap();
+        // SAFETY: the channel was never published to the guest.
+        unsafe { libc::close(chan_fd) };
+        return Sys::fail(d::ENXIO_);
+    }
 
     // Generate deterministic non-zero guard ID and write updated ChInit back to guest.
     init.ci_guard = u64::from_le_bytes(init.ci_nx_uuid[0..8].try_into().unwrap()) | 1;
@@ -2536,18 +2659,15 @@ pub fn channel_open(a: &[u64]) -> Sys {
     // SAFETY: valid_guest_range verified size_of::<ChInit>() writable bytes.
     unsafe { ptr::write_unaligned(init_ptr as usize as *mut ChInit, init) };
 
-    let uuid_str = format_uuid_cstr(&init.ci_nx_uuid);
-    {
-        let _hold = Hold::new(&SK_LOCK);
-        // The proxy can receive an event before this channel is registered.
-        ch.publish_rx(false);
-        // SAFETY: guarded by SK_LOCK.
-        unsafe {
-            (*SK_CHANNELS.get()).push(ch);
-            refresh_sk_active_count();
-        }
+    let (buf_size, tx_slots, rx_slots, upp) = (ch.buf_size, ch.tx_slots, ch.rx_slots, ch.upp);
+    // SAFETY: guarded by SK_LOCK, with this session still current.
+    unsafe {
+        (*SK_CHANNELS.get()).push(ch);
+        refresh_sk_active_count();
     }
+    drop(hold);
 
+    let uuid_str = format_uuid_cstr(&init.ci_nx_uuid);
     logf!(
         "ikernel: bt: bluetoothd opened com.apple.uart.sk.bluetooth channel (uuid=%s, fd=%d, buf=%u, tx=%u, rx=%u, upp=%u)",
         uuid_str.as_ptr(),
@@ -2753,7 +2873,7 @@ pub fn close_fd(fd: c_int) {
         unsafe { libc::close(close_host_fd) };
     }
     if let Some(tid) = join_tid {
-        // SAFETY: proxy thread wakes immediately on stop_fd and never takes SK_LOCK.
+        // SAFETY: the proxy wakes on stop_fd. SK_LOCK is released before joining it.
         unsafe { libc::pthread_join(tid, ptr::null_mut()) };
     }
     if let Some(mut ch) = removed_channel {
@@ -3029,7 +3149,7 @@ fn spawn_proxy(guest_side: c_int, host_side: c_int) -> bool {
 
 /// Connects to `sock_path` (`AF_UNIX`, `SOCK_STREAM`, same-UID verified) and returns the guest-facing socketpair fd.
 pub fn open_device_to(sock_path: &CStr, lflags: c_int) -> Result<c_int, c_int> {
-    let host_fd = connect_bt_sock(sock_path)?;
+    let host_fd = connect_bt_sock(sock_path, 0)?;
     // SAFETY: socketpair setup for serial H4 proxy.
     unsafe {
         let mut pair = [0 as c_int; 2];
@@ -3062,7 +3182,8 @@ mod tests {
     use super::*;
     use std::ffi::CString;
     use std::io::{Read, Write};
-    use std::os::unix::net::UnixListener;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 
     // Serialize Skywalk global-control tests since SK_CTL is process-global.
     static SK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -3082,6 +3203,26 @@ mod tests {
         let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         let r = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
         r > 0 && (pfd.revents & libc::POLLIN) != 0
+    }
+
+    #[test]
+    fn skywalk_tx_validates_one_buffer_and_preserves_legacy_lengths() {
+        // SAFETY: the wire layout has only integer fields.
+        let mut q: UserQuantum = unsafe { zeroed() };
+        q.qum_buf.doff = 12;
+        assert_eq!(q.tx_payload(4, 1, 16), Some((0, 12, 4)));
+        assert_eq!(q.tx_payload(0, 1, 16), None);
+        q.qum_len = 4;
+        assert_eq!(q.tx_payload(0, 1, 16), Some((0, 12, 4)));
+        q.qum_buf.dlen = 3;
+        assert_eq!(q.tx_payload(0, 1, 16), None);
+        q.qum_len = 0;
+        assert_eq!(q.tx_payload(0, 1, 16), Some((0, 12, 3)));
+        q.qum_buf.doff = u32::MAX;
+        assert_eq!(q.tx_payload(0, 1, 16), None);
+        q.qum_buf.doff = 0;
+        q.qum_buf.bidx = 1;
+        assert_eq!(q.tx_payload(0, 1, 16), None);
     }
 
     #[test]
@@ -3195,6 +3336,133 @@ mod tests {
         let mut cc_err = [H4_EVENT, 0x0e, 0x04, 0x01, 0x6d, 0x0c, 0x12];
         assert!(shim.fix_event(&mut cc_err));
         assert_eq!(cc_err[6], 0x00);
+    }
+
+    #[test]
+    fn hci_shim_clears_scan_duplicate_filter_in_vsc_empty_vm_mode() {
+        // Default BTVC/VM mode (APPLE_VIRTUAL, vsc_empty=true) never receives Broadcom 0xfce2.
+        // Filter_Duplicates must still be cleared on both legacy (0x200c) and extended (0x2042)
+        // scan-enable commands so WCN785x delivers AirDrop (0x05) and Find My (0x12) updates on
+        // shared RPAs, including after HCI Reset.
+        let mut vm_shim = HciShim::default();
+        assert!(vm_shim.vsc_empty);
+        assert!(!vm_shim.dup_bypass);
+
+        let mut ext_enable = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(vm_shim.fix_command(&mut ext_enable));
+        assert_eq!(ext_enable[5], 0x00);
+
+        let mut ext_enable_reset_period = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x02, 0, 0, 0, 0];
+        assert!(vm_shim.fix_command(&mut ext_enable_reset_period));
+        assert_eq!(ext_enable_reset_period[5], 0x00);
+
+        let mut legacy_enable = [H4_COMMAND, 0x0c, 0x20, 0x02, 0x01, 0x01];
+        assert!(vm_shim.fix_command(&mut legacy_enable));
+        assert_eq!(legacy_enable[5], 0x00);
+
+        // Scan-disable commands (Enable=0) are left untouched.
+        let mut ext_disable = [H4_COMMAND, 0x42, 0x20, 0x06, 0x00, 0x01, 0, 0, 0, 0];
+        assert!(!vm_shim.fix_command(&mut ext_disable));
+        assert_eq!(ext_disable[5], 0x01);
+
+        // Persists across HCI Reset in VM mode.
+        assert!(!vm_shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]));
+        let mut post_reset_scan = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(vm_shim.fix_command(&mut post_reset_scan));
+        assert_eq!(post_reset_scan[5], 0x00);
+
+        // Legacy non-VM mode (!vsc_empty) still requires 0xfce2 sub-op 0x1e dup_bypass.
+        let mut legacy_shim = HciShim { vsc_empty: false, ..HciShim::default() };
+        let mut untouched = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(!legacy_shim.fix_command(&mut untouched));
+        assert_eq!(untouched[5], 0x01);
+        let dup_on = [H4_COMMAND, 0xe2, 0xfc, 0x08, 0x1e, 0, 0, 0, 1, 0, 0, 0];
+        assert!(legacy_shim.local_answer(&dup_on).is_some());
+        assert!(legacy_shim.fix_command(&mut untouched));
+        assert_eq!(untouched[5], 0x00);
+        assert!(!legacy_shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]));
+        let mut restored = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(!legacy_shim.fix_command(&mut restored));
+        assert_eq!(restored[5], 0x01);
+    }
+
+    #[test]
+    fn skywalk_rx_queue_drops_adv_reports_before_control_and_acl_frames() {
+        let mut st = SkShared::new(-1);
+        let cc = vec![H4_EVENT, 0x0e, 4, 1, 0x01, 0x10, 0];
+        let ext_adv = |tag: u8| vec![H4_EVENT, 0x3e, 3, 0x0d, 1, tag];
+        let legacy_adv = vec![H4_EVENT, 0x3e, 3, 0x02, 1, 0xaa];
+
+        // Put a mid-frame continuation fragment and a Command Complete at the front,
+        // then fill the rest of the queue with LE Extended Advertising Reports.
+        st.rx_queue.push_back((vec![0xde, 0xad], false));
+        st.push_rx(cc.clone());
+        for i in 0..(SK_RX_QUEUE_MAX - 2) {
+            st.push_rx(ext_adv((i & 0xff) as u8));
+        }
+        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
+
+        // Additional LE advertising reports must be dropped without evicting the front fragment or CC.
+        st.push_rx(legacy_adv);
+        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
+        assert_eq!(st.rx_adv_dropped, 1);
+        assert_eq!(st.rx_queue[0], (vec![0xde, 0xad], false));
+        assert_eq!(st.rx_queue[1], (cc.clone(), true));
+
+        // An incoming HCI Command Complete must evict the oldest LE adv report, keeping both the
+        // continuation fragment and the earlier Command Complete intact.
+        let cc2 = vec![H4_EVENT, 0x0e, 4, 1, 0x02, 0x10, 0];
+        st.push_rx(cc2.clone());
+        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
+        assert_eq!(st.rx_adv_dropped, 2);
+        assert_eq!(st.rx_queue[0], (vec![0xde, 0xad], false));
+        assert_eq!(st.rx_queue[1], (cc, true));
+        assert_eq!(st.rx_queue[2], (ext_adv(1), true));
+        assert_eq!(st.rx_queue.back().unwrap(), &(cc2, true));
+    }
+
+    #[test]
+    fn missing_host_flow_commands_reach_the_optional_flow_control_callback() {
+        let mut shim = HciShim::default();
+        let mut mask = [0; 7 + 64];
+        mask[..7].copy_from_slice(&[H4_EVENT, 0x0e, 68, 1, 2, 0x10, 0]);
+        mask[7 + 10] = 0x1f;
+        mask[7 + 18] = 0x0c;
+        let mut expected = mask;
+        expected[7 + 10] |= 0x60;
+        assert!(shim.fix_event(&mut mask));
+        assert_eq!(mask, expected);
+
+        let buffers = [H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0];
+        assert_eq!(shim.local_answer(&buffers).unwrap(), [H4_EVENT, 0x0e, 4, 1, 0x33, 0x0c, 0]);
+        for (mode, status) in [(0, 0), (1, 0x11), (2, 0x11), (3, 0x11), (4, 0x12)] {
+            let command = [H4_COMMAND, 0x31, 0x0c, 1, mode];
+            assert_eq!(shim.local_answer(&command).unwrap(), [H4_EVENT, 0x0e, 4, 1, 0x31, 0x0c, status]);
+        }
+        for op in [0x31, 0x33] {
+            assert_eq!(shim.local_answer(&[H4_COMMAND, op, 0x0c, 0]).unwrap()[6], 0x12);
+        }
+        assert!(shim.local_answer(&[H4_COMMAND, 0x35, 0x0c, 5, 1, 1, 0, 1, 0]).is_none());
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0x0c]));
+        assert!(shim.local_answer(&buffers).is_some());
+        assert!(!shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 3, 0x0c, 0]));
+        assert!(shim.local_answer(&buffers).is_none());
+    }
+
+    #[test]
+    fn real_host_flow_commands_and_failed_mask_reads_are_untouched() {
+        for (bits, status) in [(0x20, 0), (0x40, 0), (0x60, 0), (0xff, 0), (0, 0x03)] {
+            let mut shim = HciShim::default();
+            let mut mask = [0; 7 + 64];
+            mask[..7].copy_from_slice(&[H4_EVENT, 0x0e, 68, 1, 2, 0x10, status]);
+            mask[7 + 10] = bits;
+            mask[7 + 18] = 0x0c;
+            let original = mask;
+            shim.fix_event(&mut mask);
+            assert_eq!(mask, original);
+            assert!(shim.local_answer(&[H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0]).is_none());
+            assert!(shim.local_answer(&[H4_COMMAND, 0x31, 0x0c, 1, 1]).is_none());
+        }
     }
 
     #[test]
@@ -3490,6 +3758,22 @@ mod tests {
         }
 
         let tx_flags = if upp { CHANNEL_SYNCF_ALLOC | CHANNEL_SYNCF_FREE } else { 0 };
+        // Fault after the locally answered command. Its reply and cursor must
+        // already be visible without a second sync or any host HCI activity.
+        let reset_idx = tx_sds[1].sd_md_idx;
+        tx_sds[1].sd_md_idx = OBJ_IDX_NONE;
+        assert_eq!(channel_sync(&[chan_fd as u64, CHANNEL_SYNC_TX as u64, 0]), Sys::fail(d::EFAULT_));
+        assert_eq!((tx_ring.ring_khead, tx_ring.ring_tail), (1, 0));
+        assert_eq!(rx_ring.ring_tail, 1);
+        assert!(poll_readable(chan_fd, 0));
+        tx_sds[1].sd_md_idx = reset_idx;
+        let reset = verify_pkt(tx_md_base, reset_idx);
+        // SAFETY: this verified descriptor remains guest-owned until a successful sync.
+        unsafe { (*reset).pkt_qum.qum_buf.doff = tx_ring.ring_def_buf_size };
+        assert_eq!(channel_sync(&[chan_fd as u64, CHANNEL_SYNC_TX as u64, 0]), Sys::fail(d::EINVAL_));
+        assert_eq!((tx_ring.ring_khead, tx_ring.ring_tail, rx_ring.ring_tail), (1, 0, 1));
+        // SAFETY: the failed sync left the descriptor in place.
+        unsafe { (*reset).pkt_qum.qum_buf.doff = 0 };
         assert_eq!(channel_sync(&[chan_fd as u64, CHANNEL_SYNC_TX as u64, tx_flags as u64]), Sys::ok(0));
         assert_eq!(tx_ring.ring_head, tx_ring.ring_khead);
 
@@ -3563,6 +3847,143 @@ mod tests {
     #[test]
     fn skywalk_channel_upp_mode_roundtrip() {
         run_skywalk_roundtrip(true);
+    }
+
+    fn skywalk_listener(label: &str) -> (std::path::PathBuf, UnixListener) {
+        let path = std::env::temp_dir().join(format!("oneios-ik-bt-{label}-{}.sock", std::process::id()));
+        let listener = UnixListener::bind(&path).unwrap();
+        set_socket(&CString::new(path.as_os_str().as_encoded_bytes()).unwrap());
+        (path, listener)
+    }
+
+    fn connect_skywalk(listener: &UnixListener) -> (UnixDatagram, UnixStream, ChInit) {
+        let ctl = UnixDatagram::unbound().unwrap();
+        let fd = ctl.as_raw_fd();
+        let addr = SockaddrCtl {
+            sc_len: size_of::<SockaddrCtl>() as u8,
+            sc_family: DARWIN_AF_SYSTEM,
+            ss_sysaddr: 2,
+            sc_id: kCtlSkId,
+            sc_unit: 0,
+            sc_reserved: [0; 5],
+        };
+        assert_eq!(connect(fd, ptr::from_ref(&addr) as u64, size_of::<SockaddrCtl>() as u64), Some(Sys::ok(0)));
+        let (peer, _) = listener.accept().unwrap();
+        let spec = [1024u32, 63, 63];
+        assert_eq!(ioctl(fd, SK_SET_SPEC, spec.as_ptr() as u64), Some(Sys::ok(0)));
+        // SAFETY: ChInit has integer and byte array fields only.
+        let mut init: ChInit = unsafe { zeroed() };
+        init.ci_version = CHANNEL_INIT_CURRENT_VERSION;
+        init.ci_ch_mode = CHMODE_EXCLUSIVE;
+        init.ci_ch_ring_id = CHANNEL_RING_ID_ANY;
+        init.ci_nx_port = NEXUS_PORT_KERNEL_PIPE_CLIENT;
+        assert_eq!(ioctl(fd, SK_GET_UUID, init.ci_nx_uuid.as_mut_ptr() as u64), Some(Sys::ok(0)));
+        (ctl, peer, init)
+    }
+
+    #[test]
+    fn skywalk_host_disconnect_retires_the_channel_before_waking_the_reader() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("eof");
+        let (ctl, peer, mut init) = connect_skywalk(&listener);
+        let open = channel_open(&[ptr::from_mut(&mut init) as u64, size_of::<ChInit>() as u64]);
+        assert_eq!(open.err, 0);
+        let fd = open.v0 as c_int;
+        // SAFETY: ChInfo has only integer and byte array fields.
+        let mut info: ChInfo = unsafe { zeroed() };
+        assert_eq!(
+            channel_get_info(&[open.v0, ptr::from_mut(&mut info) as u64, size_of::<ChInfo>() as u64]),
+            Sys::ok(0)
+        );
+        drop(peer);
+        assert!(poll_readable(fd, 2000), "host EOF must wake a blocked channel reader");
+        let schema = info.cinfo_mem_base as *mut UserChannelSchemaHdr;
+        // SAFETY: the guest still owns the channel fd and the mapping is live through close_fd.
+        let flags = unsafe { AtomicU32::from_ptr(&raw mut (*schema).csm_flags).load(Ordering::Acquire) };
+        let rx = channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]);
+        let tx = channel_sync(&[open.v0, CHANNEL_SYNC_TX as u64, 0]);
+        close_fd(ctl.as_raw_fd());
+        close_fd(fd);
+        // SAFETY: the guest normally closes its descriptor after close_fd.
+        unsafe { libc::close(fd) };
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(flags & CSM_ACTIVE, 0, "the UART reader must not see an active ring after EOF");
+        assert_eq!(rx, Sys::fail(d::ENXIO_));
+        assert_eq!(tx, Sys::fail(d::ENXIO_));
+    }
+
+    #[test]
+    fn skywalk_power_cycle_during_open_rejects_only_the_stale_channel() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("power-cycle");
+        let (old_ctl, mut old_peer, mut old) = connect_skywalk(&listener);
+        let (spec, host_fd) = reserve_sk_channel(old.ci_nx_uuid).unwrap();
+        assert_eq!(reserve_sk_channel(old.ci_nx_uuid), Err(d::EBUSY_));
+        let pending = create_sk_channel(&old, spec, host_fd).unwrap();
+
+        // Power off after the proxy starts, before its channel reaches the fd table.
+        close_fd(old_ctl.as_raw_fd());
+        drop(old_ctl);
+        let (ctl, mut peer, mut init) = connect_skywalk(&listener);
+        assert_ne!(old.ci_nx_uuid, init.ci_nx_uuid);
+        let (spec, host_fd) = reserve_sk_channel(init.ci_nx_uuid).unwrap();
+        let stale = finish_sk_channel(old, ptr::from_mut(&mut old) as u64, Ok(pending));
+        assert_eq!(stale, Sys::fail(d::ENXIO_));
+        assert_eq!(old.ci_guard, 0);
+        old_peer.set_read_timeout(Some(std::time::Duration::from_secs(2))).unwrap();
+        assert_eq!(old_peer.read(&mut [0]).unwrap(), 0, "old proxy must release the HAL");
+        assert_eq!(reserve_sk_channel(init.ci_nx_uuid), Err(d::EBUSY_));
+
+        let channel = create_sk_channel(&init, spec, host_fd);
+        let open = finish_sk_channel(init, ptr::from_mut(&mut init) as u64, channel);
+        assert_eq!(open.err, 0);
+        assert_ne!(init.ci_guard, 0);
+        let fd = open.v0 as c_int;
+        peer.write_all(&[H4_EVENT, 0x0e, 4, 1, 3, 12, 0]).unwrap();
+        assert!(poll_readable(fd, 2000));
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]), Sys::ok(0));
+        close_fd(ctl.as_raw_fd());
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_TX as u64, 0]), Sys::fail(d::ENXIO_));
+        // The old control's late cleanup must not lose the new controller's final event.
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]), Sys::ok(0));
+        {
+            let _hold = Hold::new(&SK_LOCK);
+            // SAFETY: the proxy was joined on control close. The guest still owns this ring.
+            unsafe {
+                let ch = (*SK_CHANNELS.get()).iter().find(|c| c.chan_fd == fd).unwrap();
+                let ring = ch.ring_ptr(ch.rx_ring_off);
+                assert_eq!((*ring).ring_tail, 1);
+                (*ring).ring_head = 1;
+            }
+        }
+        assert_eq!(channel_sync(&[open.v0, CHANNEL_SYNC_RX as u64, 0]), Sys::fail(d::ENXIO_));
+        close_fd(fd);
+        // SAFETY: the guest normally closes its descriptor after close_fd.
+        unsafe { libc::close(fd) };
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn skywalk_eof_before_registration_allows_retry_on_the_same_control() {
+        let _guard = SK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (path, listener) = skywalk_listener("early-eof");
+        let (ctl, peer, mut init) = connect_skywalk(&listener);
+        let (spec, host_fd) = reserve_sk_channel(init.ci_nx_uuid).unwrap();
+        let ch = create_sk_channel(&init, spec, host_fd).unwrap();
+        drop(peer);
+        assert!(poll_readable(ch.chan_fd, 2000));
+        assert_eq!(finish_sk_channel(init, ptr::from_mut(&mut init) as u64, Ok(ch)), Sys::fail(d::ENXIO_));
+        assert_eq!(init.ci_guard, 0);
+
+        let open = channel_open(&[ptr::from_mut(&mut init) as u64, size_of::<ChInit>() as u64]);
+        assert_eq!(open.err, 0);
+        let (_peer, _) = listener.accept().unwrap();
+        let fd = open.v0 as c_int;
+        close_fd(fd);
+        // SAFETY: the guest normally closes its descriptor after close_fd.
+        unsafe { libc::close(fd) };
+        close_fd(ctl.as_raw_fd());
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -3913,6 +4334,8 @@ mod tests {
             (&[H4_COMMAND, 0xe2, 0xfc, 8, 0x1e, 0, 0, 0, 1, 0, 0, 0], 0xfce2),
             (&[H4_COMMAND, 0x6d, 0x0c, 0x02, 0x01, 0x01], 0x0c6d),
             (&[H4_COMMAND, 0x4a, 0x20, 0], 0x204a),
+            (&[H4_COMMAND, 0x33, 0x0c, 7, 0xfd, 3, 0, 8, 0, 0, 0], 0x0c33),
+            (&[H4_COMMAND, 0x31, 0x0c, 1, 1], 0x0c31),
             (&[H4_COMMAND, 0x5b, 0x0c, 1, 1], 0x0c5b),
             (&[H4_COMMAND, 0x5a, 0x0c, 0], 0x0c5a),
             (&[H4_COMMAND, 0x42, 0x20, 6, 1, 1, 0, 0, 0, 0], 0x2042),
@@ -3932,11 +4355,13 @@ mod tests {
             assert_eq!(ev_pkt[0], H4_EVENT);
             assert_eq!(ev_pkt[1], 0x0e);
             assert_eq!(u16::from_le_bytes([ev_pkt[4], ev_pkt[5]]), expected_op);
-            assert_eq!(ev_pkt[6], 0x00, "status for {expected_op:#06x} must be 0x00");
+            let expected_status = if expected_op == 0x0c31 { 0x11 } else { 0 };
+            assert_eq!(ev_pkt[6], expected_status, "status for {expected_op:#06x}");
             if expected_op == 0x1001 {
                 assert_eq!(&ev_pkt[7..], &[12, 0, 0, 12, 0x1d, 0, 1, 0]);
             }
             if expected_op == 0x1002 {
+                assert_eq!(ev_pkt[7 + 10], 0x60, "allow host buffer setup without promising packet credits");
                 assert_eq!(ev_pkt[7 + 18] & 0x0c, 0x0c, "0x1002 Erroneous Data Reporting bits must be set");
             }
             if expected_op == 0x0c5a {

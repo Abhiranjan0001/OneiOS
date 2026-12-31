@@ -3,7 +3,7 @@ use crate::adb::{Adb, STAGE};
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
-const FILES: [&str; 10] = [
+const FILES: [&str; 12] = [
     "NOTICE",
     "lib/libhakios-mescal.dylib",
     "lib/libhakios-store.dylib",
@@ -11,6 +11,8 @@ const FILES: [&str; 10] = [
     "lib/liboneios-appleid.dylib",
     "lib/liboneios-fairplay.dylib",
     "lib/liboneios-location.dylib",
+    "oneios-anisetted",
+    "oneios-fairplayd",
     "oneios-init",
     "oneios-oslog",
     "sapd-ios",
@@ -46,6 +48,17 @@ for f in CommerceKit CommerceCore CoreFP CoreFP.icxs; do
     [ -f "$src" ] && [ ! -L "$src" ] || exit 1
     cp "$src" "$kit/$assets/$f"
 done
+engines=sapd-home/fp-engines
+if [ -d "sapd-kit/$engines" ] && [ ! -L "sapd-kit/$engines" ]; then
+    [ "$(realpath "sapd-kit/$engines")" = "$stage/sapd-kit/$engines" ] || exit 1
+    mkdir -p "$kit/$engines"
+    for f in AOSKit_x86_64 AOSKit_x86_64.zlib AppleAccount_26A434 fairplayd_26A434 FairPlayIOKit_26A434; do
+        src="sapd-kit/$engines/$f"
+        if [ -f "$src" ] && [ ! -L "$src" ]; then
+            cp "$src" "$kit/$engines/$f"
+        fi
+    done
+fi
 "#;
 
 fn action(tmp: &str, sums: &[String]) -> String {
@@ -112,12 +125,15 @@ mod tests {
         for name in ["CommerceKit", "CommerceCore", "CoreFP", "CoreFP.icxs"] {
             fs::write(assets.join(name), "private").unwrap();
         }
+        let engines = base.join("sapd-kit/sapd-home/fp-engines");
+        fs::create_dir_all(&engines).unwrap();
+        fs::write(engines.join("AOSKit_x86_64"), "private-nac").unwrap();
         for dir in ["lib", "bin", "sapd-kit/lib", "transfer"] {
             fs::create_dir_all(base.join(dir)).unwrap();
         }
         fs::write(
             base.join("bin/oneios_root.sh"),
-            "echo \"$1\" >> actions\nif [ \"$1\" = sapd-place ]; then test -s \"$2/sapd-ios\"; fi\n",
+            "echo \"$1\" >> actions\nif [ \"$1\" = sapd-place ]; then test -s \"$2/sapd-ios\" && test -s \"$2/oneios-anisetted\" && test -s \"$2/sapd-home/fp-engines/AOSKit_x86_64\"; fi\n",
         )
         .unwrap();
         for (i, name) in FILES.iter().enumerate() {

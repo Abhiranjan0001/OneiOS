@@ -5,6 +5,18 @@ The [reference checkout](../../docs/references.md#native-runtime-reference-pin) 
 `external/ikernel-oneios/kernel`. See the [backport review](../../docs/port-handoff/idroid-c5efe1f5.md)
 for changes already integrated and remaining differences.
 
+## Explicit phone layouts
+
+The native `--phone-display WxH@SCALE` parser accepts a requested height of up
+to 22.5:9 rounded to even points, including `720x1800@2` and `1080x2700@3`.
+The normal device profiles and the separate Ultra canvas stay unchanged.
+
+The optional native `--device-model iPhone18,2` switch changes the model label
+for one boot of an iOS root. Accepted names use iPhone, iPad or iPod followed by
+two comma-separated integers from 1 through 99 without leading zeros. Omitting
+the option restores the installed label. The model participates in cache invalidation.
+The root controls the board, panel, firmware and provisioning identity throughout.
+
 ## Registry-backed boot UUID
 
 [`kern.bootuuid`](https://github.com/tiann/iDroid/commit/6e739b2a) names the
@@ -12,6 +24,19 @@ Mac System volume. The registry caches its string while holding the loader lock.
 A guest lacking this volume gets `ENOENT`. The per-boot `kern.bootsessionuuid`
 remains independent. From `runtime/ikernel`, `cargo test --locked -- iokit::tests::bootuuid bsd_sysctl::tests`
 covers both results, the terminating NUL and the output boundary.
+
+## System V shared memory
+
+[Darwin shared memory](https://github.com/tiann/iDroid/commit/7bc3e7b9) uses
+`.ikernel-shm` backing files private to each boot. The native dispatcher handles
+`shmget`, `shmat`, `shmdt` and `shmctl`. Each boot has 128 segment slots and
+2,048 attachments, with at most 256 MiB per segment. An IPC_RMID unlinks the
+backing immediately. Existing mappings live until detach, exec or exit. Only
+fork inherits attachments. Allocation goes through the guest VM allocator.
+
+Run `runtime/ikernel/test-host.sh -- sysv_shm:: sysv_sem::` from the repository
+root. Host checks cover permissions, generation reuse, Darwin record layout,
+read-only aliases, failed fixed-address reservations and fork counts. Not booted.
 
 ## Mach port limits
 
@@ -39,19 +64,43 @@ delivery, including a no-senders notification and the receive port's context.
 
 ## Wi-Fi scan generations
 
+On 24B156 and 24C69, IO80211 sends both `SSID_STR` and `SCAN_SSID_LIST`
+through `SCAN_REQ` (10). In the 5,528-byte v1 request the inline length is
+at byte 16. When it is zero, the count at byte 4,884 covers up to ten
+56-byte rows starting at byte 4,888. Each row carries a version, a byte
+length, a 32-byte name field and 16 bytes of security metadata. The native
+control accepts one directed probe alongside the wildcard. The guest sends
+the inline name or the first usable list name, preserving its bytes. This
+prevents reuse of a wildcard scan that never looked for the target. A short
+SSID hash and the separate request 86 remain wildcard scans.
+
 [First scan delivery](https://github.com/tiann/iDroid/commit/ea2d3cec) uses
 xnuhost's per-subscriber `SCAN_DONE`, sent on real and reused completions.
 `CURRENT_NETWORK` already has its own radio record. Each of up to eight active
 Apple80211 readers pins one complete list until its own final `EIO`. A second
-reader cannot replace a list in progress. Observing a radio power-off through
-either a local request or another client's state clears the list and cursors.
+reader cannot replace a list in progress. A Control Center disconnect keeps
+the list and cursors. Observing a radio power-off through a local request
+or another client's state clears them.
 A changed power-cycle counter at offset 100 in `GET_STATE` also invalidates
 the scan view when the radio turned off and back on between state reads.
-A Control Center disconnect keeps them. Pages from different generations
-are discarded and retried once. `cargo test --locked -- wifi::tests` checks
-interleaved cursors, an empty cache, a rollover during paging, and a second
-rollover. From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
+If `SCAN_RESULT` is the first read after another process powers on, the
+guest rechecks a cached off state before returning `EIO`. The remaining
+records share the powered snapshot. Pages from different generations
+are discarded and retried once.
+
+From `runtime/ikernel`, `cargo test --locked -- wifi::tests` checks
+interleaved cursors, an empty cache, two rollovers during paging and
+another client powering on. The BSD ioctl replay sends a wildcard scan,
+GET 29, a directed scan for a 5 GHz WPA2 candidate and a 656-byte
+association to a simulated control.
+From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
 for host scan completion and event socket fan-out.
+
+The S24 Ultra reports for [#643](https://github.com/akshaynexus/OneiOS/issues/643),
+[#645](https://github.com/akshaynexus/OneiOS/issues/645) and
+[#646](https://github.com/akshaynexus/OneiOS/issues/646) show scan delivery
+without a JOIN. They do not identify the requested scan fields or why
+`wifid` stopped. These fixes are host-tested only.
 
 ## Thread policy test
 
@@ -174,6 +223,38 @@ wallpapers and interactive panes until severe pressure or the last reserve pass.
 Host tests cover doubling, saturation, emergency reuse, reset, bounded eviction
 and extension selection. Android linked, no device comparison yet. Check repeated
 `ikernel: jetsam:` paths and intervals, memory level and the return log together.
+
+## Guest memory priority queries
+
+`memorystatus_control` command 1 reports the size required or copies the effective
+priority, user data, footprint limit and state into the caller's buffer. A list has
+24-byte entries in priority-band order and excludes launchd and exited processes.
+A PID query also accepts an unreaped process and can copy the 128-byte layout with
+priority start time. Command 1 still returns the legacy size for that single-PID
+call. Both forms require guest root or the existing memorystatus entitlement.
+[XNU 12377.121.6 ABI](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/kern_memorystatus.c#L6992-L7156)
+
+The Galaxy S22 Exynos reproduction showed launchd's priority-query warning before
+the exit it attributed to JETSAM. The command 1 stub used to return zero bytes
+successfully. The call that returned errno 78, the source of the JETSAM exit and
+the cause of the sign-in failure on the S22 remain unverified.
+[Galaxy S22 Exynos retest](https://github.com/akshaynexus/OneiOS/issues/677#issuecomment-8197240270)
+
+`runtime/ikernel/test-host.sh -- --test-threads=8` checks size queries, field layout,
+priority order, guest permissions, invalid buffers and unreaped PIDs.
+
+For a retest with a matching native runtime, set `ikernel-log=memorystatus` in
+the session configuration before boot. Match `ikernel: memorystatus_control`
+and `ikernel: jetsam exit` lines by guest PID with the iOS log. A successful
+command 1 single-PID copyout reports `result 24 errno 0`. A negative JETSAM
+sender denotes iKernel's own reaper. A positive sender denotes the guest PID
+that requested termination. Keep the existing `ikernel: jetsam:` memory readings
+with the exit trace. Remove the trace setting after capturing the session.
+
+On the Galaxy S24 Ultra (SM-S928B) with iOS 27.2.1, launchd queried several
+processes with command 1 and got `result 24 errno 0`, including an unreaped
+process after a `jetsam exit` with `sender -1`. Settings still returned the
+generic verification failure for the deliberately wrong password.
 
 ## Pseudoterminal ownership
 
@@ -372,8 +453,15 @@ Android linked. No receiver or phone was used.
 
 [iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663) runs in
 [IOHIDResource](src/iokit/car_touch.rs) behind the existing iPhone CarPlay
-gate. Only `/usr/libexec/airplayd` can supply the 109-byte two-finger layout.
-The pre-fork queue carries complete 12-byte snapshots with monotonic timestamps.
+gate. Only `/usr/libexec/airplayd` can publish a validated receiver. Keep the strict
+109-byte two-finger layout and its 12-byte reports. [OEM HID](https://github.com/tiann/iDroid/commit/c1d26048)
+adds packed and split touch reports with up to five contacts and a separate
+controls service for keys, dials, hats and joystick directions.
+[Report ID and range hardening](https://github.com/tiann/iDroid/commit/1a612fa1)
+binds all six touch fields to one Report ID (leaving unrelated vendor Input
+reports allowed) and widens logical range, axis, selector and 32-bit coordinate
+math to 64 bits. Parse descriptors
+in the producer. Only bounded snapshots with monotonic timestamps cross the fork.
 The consumer service's shared futex wakes backboardd for hotplug and input.
 The reader owns the HID mapping, registry generation and contact state.
 Ordinary phone touches never select this service.
@@ -381,6 +469,65 @@ Ordinary phone touches never select this service.
 Run `cargo test --locked -- iokit::car_touch::` from this directory for
 the descriptor, fork, Mach notification, event queue and replacement tests.
 See [CarPlay](../../docs/carplay.md#receiver-touch) for remaining receiver checks.
+
+## Wireless CarPlay networking (`bsd_if`, `bsd_net`)
+
+[iDroid `d0697505`](https://github.com/tiann/iDroid/commit/d0697505) is adapted
+in [bsd_if.rs](src/bsd_if.rs): `UplinkHint` parses `wifi_ifname=` from
+`uplink.state`, deterministically selects the live Wi-Fi station lease on `en0`
+beside a cellular default route (`prefer_wifi`), and scopes `wifi_gateway`,
+`wifi_mtu`, and `wifi_meta` to the matching station (`matches_station`).
+[iDroid `64dd7a24`](https://github.com/tiann/iDroid/commit/64dd7a24) is adapted
+in [bsd_net.rs](src/bsd_net.rs) for the compatible `en0`/Bonjour paths:
+per-datagram Darwin `IP_TTL` cmsg translation (`1..=255`), `IPV6_PKTINFO`
+embedded link-local zone reconciliation (`link_local_zone`), and unscoped
+`224.0.0.251:5353` NECP `NecpScope::Wifi` routing without changing explicit
+bindings or `utun`. Android panel `WifiNetworkSpecifier`/`Network.bindSocket()`/`IDWF`
+CarPlay links, auxiliary mDNS senders, and media-daemon scoping remain
+incompatible with root takeover. Host `bsd_if::tests::` (18/18), `bsd_net::tests::`
+(74/74, 4 netns ignored), and Android ARM64 checks passed; phone not booted.
+
+## Wi-Fi guest buffers and events (`wifi.rs`)
+
+[iDroid `3ff985c3`](https://github.com/tiann/iDroid/commit/3ff985c3) validates
+full Apple80211 guest buffer spans (`vm::range_in_guest`) in
+[wifi.rs](src/wifi.rs) before reading fields, truncating outputs, or advancing
+scan cursors, and rejects null `req_data` with non-zero `req_len` on scan and
+associate ioctls with `EFAULT`.
+[iDroid `ffb5af58`](https://github.com/tiann/iDroid/commit/ffb5af58) keeps
+fixed-size `supported_channels()` replies with 4 KiB checked zero-tail
+streaming (`out_channels()`) and serializes `kev_ioctl`, `open_event_socket`,
+and `fd_closed` under `KEV_FILTERS` with `Acquire`/`Release` fd tracking and
+nonblocking `CTL_OP_FILTER` sends.
+[iDroid `703ba772`](https://github.com/tiann/iDroid/commit/703ba772) adds
+`WifiState::clear_unassociated()` in both `WifiState::decode` and
+`apply_guest_power` to strip stale BSSID, frequency, SSID, RSSI, tx-rate, and
+security fields whenever `!powered || link < LINK_AUTH` (preserving
+`assoc_result` and associated `[0; 6]` BSSID sentinels), complementing
+`xnuhost` `net_uplink.rs`'s existing `LINK_UP`-gated KEV events. Host
+`wifi::tests::` + `bsd_if` Wi-Fi tests (23/23), `net_uplink::tests::` (42/42),
+and Android ARM64 checks passed; phone not booted.
+
+## AirPlay display encoder (`ftvc`)
+
+[iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c) is adapted to the
+native `OCDC` v1 VideoToolbox link in [codec.rs](src/codec.rs),
+[codec/display.rs](src/codec/display.rs), [codec/avc.rs](src/codec/avc.rs), and
+[codec/bits.rs](src/codec/bits.rs). When the host advertises hardware AVC encode,
+iPhone `/usr/libexec/airplayd` receives a hardware-rated `ftvc` encoder
+registration without requiring `--carplay` or enabling wireless CarPlay
+networking. Frame packing converts `420f` full-range and `420v` video-range NV12
+surfaces across `StripPool::parallel_rows`, `display_sps` injects nominal
+variable-rate VUI timing when absent, eager hardware open preserves clean
+software fallback on refusal, and coded samples report `avc1` format
+descriptions. [Mode 11 low-latency AVC](https://github.com/tiann/iDroid/commit/0406b499)
+reserves `AIRPLAY_DISPLAY_AVC_GOP` (`u32::MAX - 2`) on the existing `OCDC` v1
+and encoder helper open messages, configures BT.709 limited-range SDR CBR
+(2.5–5.5 Mbps, VBR fallback), 30 fps `operating-rate`, 5 s fallback IDR, and
+zero B-frames, feeds clamped `[1 ms, 250 ms]` real-time microsecond PTS to
+MediaCodec while preserving guest `CMTime`, and logs close summaries (`avgFps`,
+`avgKbps`, `idr`). Host `codec::`, `oneencoder`, `codec_link`, clippy, and
+Android ARM64 checks passed; phone not booted.
 
 ## Mac panel motion
 

@@ -45,9 +45,8 @@ fn host_device() {
 
     // The table: the home device first; names unique; every entry matches by a model; its xnuhost settings are only the
     // keys the config merges as device defaults (gpu, panel-fallback, hz, width, height, scale, return-graceful-ms, astc,
-    // ios16-serial, pen, encoder, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost, ram-session-reserve,
-    // ram-heap, hw-backend*), its
-    // environment ones only
+    // ios16-serial, pen, encoder, decoder-av1-seq, ram-gpu-reserve, ram-tasks, ram-tasks-awake, ram-task-cost,
+    // ram-session-reserve, ram-heap, hw-backend*), its environment ones only
     // variables a bridge (or the audio helper, which inherits them) reads. The S24 Ultra's entry holds no environment
     // default: its bridges behave as today.
     let t = host_table();
@@ -93,6 +92,7 @@ fn host_device() {
                     | "pen-rotate"
                     | "touch-rotate"
                     | "encoder"
+                    | "decoder-av1-seq"
                     | "session-mode"
                     | "wifi"
                     | "gpu-level"
@@ -114,6 +114,7 @@ fn host_device() {
                     | "cpu-pin-core-ctl"
                     | "wifi-cell-if-no-wifi"
                     | "cell-iradio"
+                    | "native-cellular"
                     | "ipsw-profile"
                     | "touch-rim-mm"
             );
@@ -126,6 +127,9 @@ fn host_device() {
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
                     || v.starts_with("ONEIOS_THERMAL_SKIN=")
                     || v.starts_with("ONEIOS_AUDIO_PROBE_PREFILL=")
+                    || v.starts_with("ONEIOS_AUDIO_MMAP=")
+                    || v.starts_with("METAL2VULKAN_")
+                    || v.starts_with("ONEIOS_HAPTIC_LEVEL_MAX=")
                     || v.starts_with("ONEIOS_CAMERA_RAW=")
                     || v.starts_with("ONEIOS_CPU_FAST_FIRST=")
                     || v.starts_with("ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=")
@@ -165,6 +169,16 @@ fn host_device() {
     // Galaxy S25 Ultra: keeps metal2vulkan-rt / camera / pen=auto / encoder=auto / 1440x3120@120 + oneios-fault-around=8;
     // since 2026-12-08 the cooler @3x frame (1179x2556 @3x subtype 2556 corner-radius 19 at 60 Hz, gpu-level=deadline) and the earlier step.
     let s25u = host_find("galaxy-s25-ultra").unwrap();
+    for profile in t {
+        for setting in ["native-cellular=1", "decoder-av1-seq=1"] {
+            assert_eq!(
+                profile.config.contains(&setting),
+                profile.name == "galaxy-s25-ultra",
+                "{} {setting}",
+                profile.name
+            );
+        }
+    }
     assert!(
         s25u.config.contains(&"panel-fallback=1440x3120@120")
             && [
@@ -194,7 +208,7 @@ fn host_device() {
     assert_eq!(host_find("GALAXY-TAB-S9-WIFI").unwrap().name, "galaxy-tab-s9-wifi");
     assert_eq!(
         host_names(),
-        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-tab-s9-wifi, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro"
+        "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-s22, galaxy-s22-ultra, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, galaxy-tab-s9-wifi, galaxy-s25-fe, galaxy-s24-exynos, pixel-6-pro, redmagic-11-pro-plus"
     );
     for (model, dev, soc, want) in [
         ("SM-S916B", "dm2q", "SM8550", "galaxy-s23-plus"),
@@ -247,6 +261,8 @@ fn host_device() {
         ("s26u", "SM-S948B", "", "", "SM8850", "QTI", "galaxy-s26-ultra"),
         ("s26-sc51g", "SC-51G", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
         ("s26-snap", "SM-S942B", "m1q", "canoe", "SM8850", "QTI", "galaxy-s26"),
+        ("nx809j", "NX809J", "NX809J", "canoe", "SM8850", "QTI", "redmagic-11-pro-plus"),
+        ("nx809j-maker", "NX809J", "NX809J", "canoe", "SM8850", "other", "unknown"),
         ("s26-exynos", "SM-S942B", "m1s", "s5e9965", "s5e9965", "Samsung", "galaxy-s26-exynos"),
         ("a56", "SM-A566E", "a56x", "s5e8855", "s5e8855", "Samsung", "galaxy-a56"),
         ("a55", "SM-A556B", "a55x", "s5e8845", "s5e8845", "Samsung", "galaxy-a55"),
@@ -257,9 +273,18 @@ fn host_device() {
         ("a35-other", "SM-A356E", "a35x", "s5e8835", "s5e8835", "Samsung", "unknown"),
         ("a35-a54", "SM-A546B", "a54x", "s5e8835", "s5e8835", "Samsung", "unknown"),
         ("a35-model-only", "SM-A356B", "", "", "", "Samsung", "unknown"),
+        ("s22-au", "SCG13", "SCG13", "taro", "SM8450", "QTI", "galaxy-s22"),
+        ("s22-au-prefix", "SCG130", "SCG13", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-au-device", "SCG13", "g0q", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-au-board", "SCG13", "SCG13", "kalama", "SM8450", "QTI", "unknown"),
+        ("s22-au-soc", "SCG13", "SCG13", "taro", "", "QTI", "unknown"),
         ("s22-plus", "SM-S906U1", "g0q", "taro", "SM8450", "QTI", "galaxy-s22-plus"),
         ("s22-plus-exynos", "SM-S906B", "g0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
-        ("s22-other-device", "SM-S908U", "b0q", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-ultra", "SM-S908U1", "b0q", "taro", "SM8450", "QTI", "galaxy-s22-ultra"),
+        ("s22-ultra-carrier", "SM-S908U", "b0q", "taro", "SM8450", "QTI", "galaxy-s22-ultra"),
+        ("s22-ultra-exynos", "SM-S908B", "b0s", "s5e9925", "s5e9925", "Samsung", "unknown"),
+        ("s22-ultra-wrong-device", "SM-S908U1", "g0q", "taro", "SM8450", "QTI", "unknown"),
+        ("s22-other-device", "SM-S901U", "r0q", "taro", "SM8450", "QTI", "unknown"),
         ("s22-only-platform", "", "", "taro", "", "", "unknown"),
         ("s23", "SM-S911B", "dm1q", "kalama", "SM8550", "QTI", "galaxy-s23"),
         ("s23-plat", "", "", "kalama", "", "", "galaxy-s23"),

@@ -11,7 +11,7 @@
 #                      new file begun with the same first line, which the session goes on writing): a new file
 #   FAKE_CUT=FILE      a `tail -f` or `tail -F` that is running is cut off when FILE appears (the fake removes it):
 #                      adb dropping at the moment a test chooses
-#   FAKE_PUSH_CORRUPT=1  a pushed file arrives with one byte more (a copy that is not the file sent)
+#   FAKE_PUSH_CORRUPT=1  a pushed file (also inside a pushed directory) arrives with one byte more
 #   FAKE_ADB_LOG=FILE  every call is appended to FILE
 #   FAKE_ROOT_LOG=FILE every script for root's shell (`su -c 'sh -s'`, on stdin) is appended to FILE, as the tool
 #                      sent it
@@ -25,7 +25,7 @@
 # /proc/... the stand-in's /proc with FAKE_PROC=stand-in: fake-rewrite.sh); `su -c X` runs X (`su -c 'sh -s'`:
 # stdin; after each such script the phone's drivers act, $FAKE_PHONE/.fake/drivers when a test made one); the
 # stage's bin/oneios_root.sh is tests/phone/fake-root.sh, which hands everything but switch and return to the
-# OneOS fork's own root script under its test root. dumpsys, getprop, pm and chown are stand-ins in $FAKE_PHONE/.fake/bin.
+# OneOS fork's own root script under its test root. dumpsys, getprop, pm, chown and sync are stand-ins in $FAKE_PHONE/.fake/bin.
 set -u
 [ -z "${FAKE_ADB_LOG:-}" ] || printf '%s\n' "$*" >> "$FAKE_ADB_LOG"
 P=${FAKE_PHONE:?FAKE_PHONE names the stand-in phone folder}
@@ -86,8 +86,14 @@ shell|exec-out)
   exec bash -c "$cmd" ;;
 push)
   dst=$(printf '%s' "$3" | rewrite)
+  copy=$dst
+  [ ! -d "$dst" ] || copy=$dst/$(basename "$2")
   mkdir -p "$(dirname "$dst")" && cp -r "$2" "$dst" || exit 1
-  [ -z "${FAKE_PUSH_CORRUPT:-}" ] || [ ! -f "$dst" ] || printf 'x' >> "$dst"
+  if [ -n "${FAKE_PUSH_CORRUPT:-}" ]; then
+    # ikernel stage pushes each top-level directory into an existing folder.
+    [ ! -d "$copy" ] || copy=$(find "$copy" -type f -print | head -n 1)
+    [ ! -f "$copy" ] || printf 'x' >> "$copy" || exit 1
+  fi
   echo "$2: 1 file pushed" ;;
 install)
   shift
@@ -96,8 +102,16 @@ install)
   [ ! -e "$P/.fake/install-fails" ] || { echo "adb: failed to install $1: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: signatures do not match]" >&2; exit 1; }
   # the APK goes where the stand-in `pm path` names it; `dumpsys package` then says what APK.package.txt
   # (or the phone's .fake/next-package.txt) holds
-  mkdir -p "$P/data/app/~~fake==/com.fahadali.oneos-1==" && cp "$1" "$P/data/app/~~fake==/com.fahadali.oneos-1==/base.apk"
-  for t in "$1.package.txt" "$P/.fake/next-package.txt"; do [ ! -f "$t" ] || { cp "$t" "$P/.fake/package.txt"; break; }; done
+  t=$1.package.txt
+  [ -f "$t" ] || t=$P/.fake/next-package.txt
+  id=$(sed -n 's/^ *Package \[\([^]]*\)\].*/\1/p' "$t")
+  case "$id" in
+    com.akshaynexus.oneios) record=package.txt ;;
+    com.fahadali.oneos) record=legacy-package.txt ;;
+    *) echo "fake-adb: unexpected package $id" >&2; exit 1 ;;
+  esac
+  dst=$P/data/app/~~fake==/$id-1==
+  mkdir -p "$dst" && cp "$1" "$dst/base.apk" && cp "$t" "$P/.fake/$record" || exit 1
   echo "Performing Streamed Install"; echo Success ;;
 *) echo "fake-adb: no stand-in for: $*" >&2; exit 2 ;;
 esac

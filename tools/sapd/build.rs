@@ -77,13 +77,17 @@ fn main() {
     //   Android arm64-v8a libCoreFP.so + libstoreapi.so SAP v1 engine.
     println!("cargo:rerun-if-changed=corefp/nac_arm64.cpp");
     println!("cargo:rerun-if-changed=corefp/nac_arm64.h");
-    cc::Build::new()
+    let mut nac_arm64_cc = cc::Build::new();
+    nac_arm64_cc
         .cpp(true)
         .file("corefp/nac_arm64.cpp")
         .include("corefp")
         .flag_if_supported("-std=c++17")
-        .warnings(true)
-        .compile("oneios_nac_arm64");
+        .warnings(true);
+    if target.contains("apple") {
+        nac_arm64_cc.flag_if_supported("-fblocks");
+    }
+    nac_arm64_cc.compile("oneios_nac_arm64");
 
     println!("cargo:rerun-if-changed=corefp/android_sap_arm64.cpp");
     println!("cargo:rerun-if-changed=corefp/android_sap_arm64.h");

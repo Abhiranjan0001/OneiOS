@@ -482,7 +482,12 @@ pub fn is_free(addr: u64, len: u64) -> bool {
 /// cannot tell. For a signal handler: without the lock, whose holder it may have interrupted; a page being mapped or
 /// released meanwhile reads either way.
 pub fn fault_is_protection(si_code: c_int, addr: u64) -> bool {
-    if si_code <= 0 || !in_guest(addr) {
+    si_code > 0 && page_allocated(addr)
+}
+
+/// Lock-free bitmap snapshot. A reserved host mapping alone does not make a guest page live.
+pub fn page_allocated(addr: u64) -> bool {
+    if !in_guest(addr) {
         return false;
     }
     let p = (addr - kGuestLo) / kPage;
@@ -693,6 +698,11 @@ fn allocate_macos_non_heap(len: u64, addr: u64, align: u64, hi: u64) -> u64 {
     }
 }
 
+fn heap_fits_range(len: u64, align: u64) -> bool {
+    let start = kHeapRangeLo.next_multiple_of(align);
+    start <= kHeapRangeHi && len <= kHeapRangeHi - start
+}
+
 fn map_region(
     addr_io: &mut u64,
     size: u64,
@@ -717,7 +727,12 @@ fn map_region(
     if (flags & 1) != 0 {
         // VM_FLAGS_ANYWHERE
         let heap = is_heap_tag(flags >> 24);
-        if heap {
+        if heap && crate::identity::mac() && !heap_fits_range(len, align) {
+            // Large aligned cages cannot fit even in an empty heap. Fragmentation alone
+            // must never let an ordinary tagged allocation leave the heap range.
+            let hint = if (kHeapRangeHi..hi).contains(&addr) { addr } else { kHeapRangeHi };
+            addr = allocate_in(len, hint, align, kHeapRangeHi, hi, false);
+        } else if heap {
             let hint = if addr >= kHeapRangeLo && addr < kHeapRangeHi { addr } else { kHeapRangeLo };
             addr = allocate_in(len, hint, align, kHeapRangeLo, kHeapRangeHi, false);
         } else if !crate::identity::mac() {
@@ -1371,6 +1386,14 @@ mod tests {
         assert_eq!(mprotect_range(base, kGuestHi), None);
     }
 
+    #[test]
+    fn macos_heap_fit_includes_alignment_loss() {
+        assert!(heap_fits_range(kHeapRangeHi - kHeapRangeLo, kPage));
+        assert!(!heap_fits_range(kHeapRangeHi - kHeapRangeLo + kPage, kPage));
+        assert!(heap_fits_range(6 << 30, 8 << 30));
+        assert!(!heap_fits_range((6 << 30) + kPage, 8 << 30));
+        assert!(!heap_fits_range(kPage, 32 << 30));
+    }
     #[test]
     fn macos_large_non_heap_allocation_spills_into_192gib_upper_range() {
         if !crate::kevent::tests::isolated_kevent_test() {

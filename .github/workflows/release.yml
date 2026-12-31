@@ -7,6 +7,7 @@
 #          ├── linux-tool / android-phone-tool builds current-run CLI artifacts on Linux
 #          ├── package-tests (ubuntu-24.04)      package reproducibility, manifest, and refusal tests
 #          ├── ikernel-android                  builds Android native binaries independently of Mac Reims
+#          ├── macos-guest (runtime releases)   builds the signed OneMacOS guest independently of iOS guest reuse
 #          ├── runtime-package (Ubuntu + Reims)  stages native outputs and verifies the runtime package
 #          ├── runtime                           requires both package-tests and runtime-package
 #          ├── apk          (ubuntu-24.04)       app/ at the head of the fork's branch (skipped unless app/ changed or release)
@@ -307,6 +308,9 @@ jobs:
       SETUP_QEMU: ${{ matrix.shard == 'runtime-arm64' && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The iOSStore and AppleAuthStore submodules (FairPlay engine and enrollment tests)
+        if: matrix.shard == 'tools' || matrix.shard == 'kernel-and-scripts'
+        run: git submodule update --init userland/fairplay/iOSStore userland/anisette/AppleAuthStore
       - name: Cache the pinned NDK
         if: (matrix.pool == 'a' && needs.plan.outputs.shard_a_runner == 'ubuntu-24.04') || (matrix.pool == 'b' && needs.plan.outputs.shard_b_runner == 'ubuntu-24.04')
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0 (Node 24)
@@ -442,6 +446,11 @@ jobs:
         working-directory: out/ikernel/guest
         run: |
           set -euo pipefail
+          # A pre-status-bar manifest can verify without covering the new helper.
+          grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-status-bar\.dylib$' guest.sha256
+          grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-installd$' guest.sha256
+          test -s setup/jb.tar.gz
+          test "$(sha256sum setup/jb.tar.gz | cut -d' ' -f1)" = "$(sed -n 's/^archive_sha256=//p' setup/manifest.txt)"
           sha256sum --strict -c guest.sha256
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
       - name: Forward verified guest files into this run
@@ -678,14 +687,18 @@ jobs:
         if: steps.xcode.outputs.used != 'true'
         run: |
           set -euo pipefail
-          "$ONEIOS_TOOL" build ikernel gpu guest --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,oneios-app
+          "$ONEIOS_TOOL" build ikernel gpu guest jailbreak --gpu-parts bundle --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer
+          mkdir -p out/ikernel/guest/setup
+          cp out/ikernel-cache/jailbreak/{jb.tar.gz,manifest.txt} out/ikernel/guest/setup/
           (
             cd out/ikernel/guest
             audio=Library/Audio/Plug-Ins/HAL/iDroidAudio.driver
             app=Applications/OneiOS.app
             sha256sum "$audio/iDroidAudio" "$audio/Info.plist" System/Library/MediaCapture/ISP.mediacapture \
               "$app/OneiOS" "$app/Info.plist" "$app/AppIcon60x60@2x.png" "$app/AppIcon60x60@3x.png" \
-              usr/libexec/idroid-dns usr/libexec/ikernel-gpsd usr/local/lib/liboneios-ultra-island.dylib > guest.sha256
+              usr/libexec/idroid-dns usr/libexec/idroid-installd usr/libexec/ikernel-gpsd usr/libexec/idroid-status-bar.dylib \
+              usr/local/lib/liboneios-ultra-island.dylib usr/local/lib/liboneios-vpn-auth.dylib \
+              usr/local/lib/liboneios-boot-guard.dylib usr/local/lib/liboneios-camera-zoom.dylib > guest.sha256
           )
           cd out/ikernel/guest/System/Library/Extensions
           bundle=reims-graphics.bundle
@@ -718,6 +731,8 @@ jobs:
           retention-days: 1
           path: |
             out/ikernel/guest/guest.sha256
+            out/ikernel/guest/setup/jb.tar.gz
+            out/ikernel/guest/setup/manifest.txt
             out/ikernel/guest/Applications/OneiOS.app/OneiOS
             out/ikernel/guest/Applications/OneiOS.app/Info.plist
             out/ikernel/guest/Applications/OneiOS.app/AppIcon60x60@2x.png
@@ -726,12 +741,17 @@ jobs:
             out/ikernel/guest/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist
             out/ikernel/guest/System/Library/MediaCapture/ISP.mediacapture
             out/ikernel/guest/usr/libexec/idroid-dns
+            out/ikernel/guest/usr/libexec/idroid-installd
             out/ikernel/guest/usr/libexec/ikernel-gpsd
+            out/ikernel/guest/usr/libexec/idroid-status-bar.dylib
             out/ikernel/guest/usr/local/lib/liboneios-ultra-island.dylib
+            out/ikernel/guest/usr/local/lib/liboneios-vpn-auth.dylib
+            out/ikernel/guest/usr/local/lib/liboneios-boot-guard.dylib
+            out/ikernel/guest/usr/local/lib/liboneios-camera-zoom.dylib
 
   linux-tool:
     needs: plan
-    if: needs.plan.outputs.runtime == 'true'
+    if: needs.plan.outputs.runtime == 'true' || needs.plan.outputs.publish == 'true'
     runs-on: ${{ needs.plan.outputs.fast_runner }}
     timeout-minutes: 20
     env:
@@ -1431,9 +1451,42 @@ jobs:
           path: out/gunyah/logs
           if-no-files-found: ignore
 
+  macos-guest:
+    needs: plan
+    if: needs.plan.outputs.release == 'true' && needs.plan.outputs.runtime == 'true'
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build the OneMacOS guest from the release revision
+        env:
+          CARGO_PROFILE_RELEASE_LTO: 'off'
+          CARGO_PROFILE_RELEASE_DEBUG: '0'
+        run: |
+          set -euo pipefail
+          xcrun --sdk macosx --show-sdk-path
+          rustup toolchain install stable --profile minimal --no-self-update
+          cargo +stable build --release --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-tool
+          tools/oneios-tool/target/release/oneios-tool build ikernel gpu guest --gpu-parts bundle-mac --guest-parts audio-mac,dns-mac,mac-input
+          cd out/ikernel/guest-mac
+          bundle=System/Library/Extensions/reims-graphics.bundle
+          xcrun lipo "$bundle/Contents/MacOS/reims-graphics" -verify_arch arm64 arm64e
+          codesign --verify --strict "$bundle"
+          # The HAL is signed as a standalone Mach-O. Verify it outside the driver directory.
+          cp -p Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Contents/MacOS/iDroidAudio "$RUNNER_TEMP/iDroidAudio"
+          codesign --verify "$RUNNER_TEMP/iDroidAudio"
+          codesign --verify usr/libexec/idroid-dns
+          codesign --verify usr/libexec/idroid-mac-input
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ci-ikernel-guest-mac
+          path: out/ikernel/guest-mac/
+          if-no-files-found: error
+          retention-days: 14
+
   runtime-package:
-    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims]
-    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
+    needs: [plan, linux-tool, hosted-runtime, gunyah-host, android-phone-tool, ikernel-android, reims-cache, reims, macos-guest]
+    if: ${{ always() && !cancelled() && needs.plan.outputs.runtime == 'true' && needs.linux-tool.result == 'success' && needs.hosted-runtime.result == 'success' && needs.gunyah-host.result == 'success' && needs.android-phone-tool.result == 'success' && needs.ikernel-android.result == 'success' && (needs.plan.outputs.release != 'true' || needs.macos-guest.result == 'success') && (needs.reims.result == 'success' || (needs.reims.result == 'skipped' && needs.reims-cache.result == 'success' && needs.reims-cache.outputs.available == 'true')) }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 120
     env:
@@ -1531,6 +1584,12 @@ jobs:
         with:
           name: ci-ikernel-android
           path: out/ikernel
+      - name: Include this release's OneMacOS guest even when the iOS guest is cached
+        if: needs.plan.outputs.release == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-ikernel-guest-mac
+          path: out/ikernel/guest-mac
       - name: Verify the same-checkout Android iKernel and GPU binaries
         working-directory: out/ikernel
         run: |
@@ -1558,6 +1617,7 @@ jobs:
         working-directory: out/ikernel/guest
         run: |
           set -euo pipefail
+          grep -Eq '^[[:xdigit:]]{64} [ *]usr/libexec/idroid-status-bar\.dylib$' guest.sha256
           sha256sum --strict -c guest.sha256
           (cd System/Library/Extensions && sha256sum --strict -c reims.sha256)
       - name: Explain guest cache seeding after a toolchain change
@@ -1606,7 +1666,9 @@ jobs:
           pkg="oneios-runtime-$VERSION-arm64.tar.zst"
           (cd out/release && sha256sum -c "$pkg.sha256")
           .github/scripts/check-release-runtime.sh "out/release/$pkg" "$VERSION" "$GITHUB_SHA"
-      - name: Flag a runtime without the macOS guest files (OneMacOS cannot be set up with it)
+      - name: Require the OneMacOS setup files in runtime releases
+        env:
+          ONEIOS_REQUIRE_MAC_GUEST: ${{ needs.plan.outputs.release == 'true' && '1' || '0' }}
         run: .github/scripts/check-mac-guest.sh "out/release/oneios-runtime-$VERSION-arm64.tar.zst"
       - name: The phone's oneios-tool is the package's bin/oneios-tool, stripped, with its .sha256
         run: .github/scripts/check-phone-tool.sh "$VERSION"
@@ -1637,8 +1699,11 @@ jobs:
           [ "$PACKAGE_TEST_RESULT" = success ] && [ "$RUNTIME_PACKAGE_RESULT" = success ]
 
   apk-build:
-    needs: plan
-    if: needs.plan.outputs.apk == 'true'
+    needs: [plan, reims-cache, reims]
+    if: always() && !cancelled() && needs.plan.outputs.apk == 'true' && (needs.plan.outputs.runtime != 'true' || needs.reims.result == 'success' || needs.reims-cache.outputs.available == 'true')
+    env:
+      ONEIOS_SKIP_JAILBREAK: ${{ needs.plan.outputs.runtime == 'true' && '0' || '1' }}
+      ONEIOS_REQUIRE_SETUP: ${{ needs.plan.outputs.runtime == 'true' && '1' || '0' }}
     runs-on: ${{ needs.plan.outputs.linux_runner }}
     timeout-minutes: 45
     permissions:
@@ -1655,6 +1720,17 @@ jobs:
       signed_with: ${{ steps.apk.outputs.signed_with }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Fetch the matching setup archive from the guest producer
+        if: needs.plan.outputs.runtime == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ needs.reims.result == 'success' && 'ikernel-guest' || 'ikernel-guest-cached' }}
+          path: out/guest-assets
+      - name: Stage only the full app's rootless setup payload
+        if: needs.plan.outputs.runtime == 'true'
+        run: |
+          mkdir -p out/ikernel-cache/jailbreak
+          cp out/guest-assets/setup/{jb.tar.gz,manifest.txt} out/ikernel-cache/jailbreak/
       - name: The OneOS commit resolved by the plan (app/)
         id: fork
         env:
@@ -1752,13 +1828,14 @@ jobs:
           "$ANDROID_HOME/build-tools/37.0.0/aapt2" dump badging "$src" > badging.txt
           badging=$(sed -n 1p badging.txt)
           echo "$badging"
+          [[ "$badging" == *"package: name='com.akshaynexus.oneios' "* ]] || { echo "::error::unexpected Android package ID"; exit 1; }
           vname=$(sed -n "s/.* versionName='\([^']*\)'.*/\1/p" <<< "$badging")
           vcode=$(sed -n "s/.* versionCode='\([0-9]*\)'.*/\1/p" <<< "$badging")
           [ -n "$vname" ] && [ -n "$vcode" ] || { echo "::error::no versionName or versionCode in the APK"; exit 1; }
           grep -q "versionCode = $vcode\$" app/app-android/app/build.gradle.kts >/dev/null 2>&1 ||
           [ "$vcode" -gt 143 ] || { echo "::error::the APK's versionCode $vcode did not grow past v0.1.10's 143 (the fork's build.gradle.kts reads the version from its git history now)"; exit 1; }
           mkdir -p out/apk
-          out="OneOS-oneios-$vname-debug.apk"
+          out="OneiOS-$vname-debug.apk"
           cp "$src" "out/apk/$out"
           ( cd out/apk && sha256sum "$out" > "$out.sha256" && cat "$out.sha256" )
           {
@@ -1776,7 +1853,7 @@ jobs:
           FORK: ${{ steps.fork.outputs.commit }}
         run: |
           {
-            echo "### OneOS APK"
+            echo "### OneiOS APK"
             echo "- \`$OUT\`: versionName $VNAME, versionCode $VCODE, $(stat -c %s "out/apk/$OUT") bytes, SHA-256 \`$(cut -d' ' -f1 "out/apk/$OUT.sha256")\`"
             echo "- fork commit \`$FORK\` (akshaynexus/OneOS, the head of its branch)"
             echo "- tribalfs' packages were read with: $PACKAGES_TOKEN_USED"
@@ -2026,10 +2103,10 @@ jobs:
           retention-days: 14
 
   release:
-    needs: [plan, checks, host-tests, runtime, apk]
+    needs: [plan, checks, host-tests, runtime, apk, linux-tool]
     if: >-
       always() && !cancelled() && needs.plan.outputs.publish == 'true' &&
-      needs.checks.result == 'success' &&
+      needs.checks.result == 'success' && needs.linux-tool.result == 'success' &&
       (needs.host-tests.result == 'success' || needs.host-tests.result == 'skipped' && needs.plan.outputs.runtime == 'false') &&
       (needs.runtime.result == 'success' || needs.runtime.result == 'skipped' && needs.plan.outputs.runtime == 'false') &&
       (needs.apk.result == 'success' || needs.apk.result == 'skipped' && needs.plan.outputs.apk == 'false')
@@ -2049,9 +2126,6 @@ jobs:
       APK_SHA256: ${{ needs.apk.outputs.sha256 }}
       APK_NAME: ${{ needs.apk.outputs.version_name }}
       APK_CODE: ${{ needs.apk.outputs.version_code }}
-      FORK_COMMIT: ${{ needs.apk.outputs.fork_commit }}
-      FORK_BRANCH: ${{ needs.apk.outputs.fork_branch }}
-      PACKAGES_TOKEN: ${{ needs.apk.outputs.packages_token }}
       SIGNED_WITH: ${{ needs.apk.outputs.signed_with }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -2093,34 +2167,39 @@ jobs:
           fi
           printf '%s\n' "${files[@]}" > ../release-files.txt
           ls -l "${files[@]}"
+      - name: Download the release formatter and package checker
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ci-linux-oneios-tool
+          path: ${{ runner.temp }}/ci-linux-oneios-tool
+      - name: Verify the same-run CLI
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ci-linux-oneios-tool"
+          test "$(cat commit)" = "$GITHUB_SHA"
+          sha256sum --strict -c oneios-tool.sha256
+          chmod 0755 oneios-tool
+          printf 'ONEIOS_TOOL=%s\n' "$PWD/oneios-tool" >> "$GITHUB_ENV"
       - name: Refuse to publish an incomplete runtime
         if: needs.plan.outputs.runtime == 'true'
         run: .github/scripts/check-release-runtime.sh "out/release/oneios-runtime-$VERSION-arm64.tar.zst" "$VERSION" "$GITHUB_SHA" require-auth
-      - name: Notes
+      - name: Render release notes
         run: |
           set -euo pipefail
+          args=(release-notes "$VERSION" --no-kit)
+          if [ "$HAS_APK" = true ]; then
+            args+=(--apk-version "$APK_NAME" --apk-code "$APK_CODE")
+          fi
+          if [ "$HAS_RUNTIME" = true ]; then
+            read -r seed _ seed_commit < .github/release-guest-pin.txt
+            echo "Hosted guest seed $seed at $seed_commit" >> "$GITHUB_STEP_SUMMARY"
+          fi
           {
-            echo "Built by [run $GITHUB_RUN_ID](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID) from OneiOS commit \`$GITHUB_SHA\`."
-            echo
-            changelog="docs/changelogs/v$VERSION.md"
-            if [ -f "$changelog" ]; then
-              cat "$changelog"
+            if [[ "$HAS_APK" == true && "$SIGNED_WITH" == "a debug key made for this run"* ]]; then
+              echo '> **Signing key changed.** Android cannot install this APK over a copy signed with another key. Back up app data before uninstalling the old copy.'
               echo
             fi
-            if [ "$HAS_RUNTIME" = true ]; then
-              read -r seed _ seed_commit < .github/release-guest-pin.txt
-              echo "- **Hosted guest plug-ins**: verified binaries carried forward from [$seed](https://github.com/akshaynexus/OneiOS/releases/tag/$seed), source commit \`$seed_commit\`."
-              echo "- **Native GPU**: Reims guest and Android GPU stack built from this run's checkout."
-              echo "- **Runtime** \`oneios-runtime-$VERSION-arm64.tar.zst\` (+ \`.sha256\`): the runtime package for the OneOS fork (branch \`oneios\`). OneiOS's own code only: no Apple firmware; the iOS image set is built locally. See [docs/releases.md](https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/releases.md)."
-              echo "- **oneios-tool for the phone** \`oneios-tool-$VERSION-android-arm64\` (+ \`.sha256\`): the package's \`bin/oneios-tool\` by itself (OneiOS's Rust tools for Android arm64, stripped), which the OneOS app runs as root from the staged runtime."
-            else
-              echo "- **No runtime** in this release (built as \"apk only\"): it is not marked latest, so the app's runtime download keeps the latest release that has one."
-            fi
-            if [ "$HAS_APK" = true ]; then
-              echo "- **OneOS app** \`$APK\` (+ \`.sha256\`, SHA-256 \`$APK_SHA256\`): versionName **$APK_NAME**, versionCode **$APK_CODE**, the full edition's debug build of [akshaynexus/OneOS](https://github.com/akshaynexus/OneOS) branch \`$FORK_BRANCH\` at commit [\`$FORK_COMMIT\`](https://github.com/akshaynexus/OneOS/commit/$FORK_COMMIT) (the head of the branch when it was built). Signed with $SIGNED_WITH. It carries no system image and no package set (checked by \`.github/scripts/check-apk.sh\`): the Android sets are downloaded by the app, the iOS image set is one you build yourself."
-            else
-              echo "- **No APK** in this release (built as \"runtime only\")."
-            fi
+            "$ONEIOS_TOOL" "${args[@]}"
           } > notes.md
           cat notes.md
       - name: Release (assets are added, never replaced)
@@ -2130,18 +2209,26 @@ jobs:
           flags=()
           [[ $VERSION == *-* ]] && flags+=(--prerelease)
           [ "$HAS_RUNTIME" = true ] || flags+=(--latest=false)
-          if [ "$HAS_RUNTIME" = true ]; then title="OneiOS runtime $VERSION"; else title="OneiOS $VERSION"; fi
-          [ "$HAS_APK" = true ] && title="$title, OneOS $APK_NAME"
-          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+          title="OneiOS $VERSION"
+          if [ "$HAS_APK" = true ]; then title="$title · Android app $APK_NAME"; fi
+          update_notes=false
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,targetCommitish,body > existing.json; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$title" "${flags[@]}" --notes-file notes.md --draft
-          elif [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
-            target=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json targetCommitish --jq .targetCommitish)
-            [ "$target" = "$GITHUB_SHA" ] || { echo "::error::Existing draft targets $target, not $GITHUB_SHA"; exit 1; }
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
           else
-            echo "release $TAG exists: its notes get this run's part"
-            { gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body; echo; echo "---"; echo; cat notes.md; } > notes-all.md
-            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes-all.md
+            if [ "$(jq -r .isDraft existing.json)" = true ]; then
+              target=$(jq -r .targetCommitish existing.json)
+              [ "$target" = "$GITHUB_SHA" ] || { echo "::error::Existing draft targets $target, not $GITHUB_SHA"; exit 1; }
+            fi
+            # A retry can add the APK to a runtime-only release. Preserve existing edits and
+            # append only the updater line if absent, never a second copy of the changelog.
+            jq -r '.body // ""' existing.json > previous.md
+            if ! grep -q '[^[:space:]]' previous.md; then
+              update_notes=true
+            elif [ "$HAS_APK" = true ] && ! grep -qi versionCode previous.md; then
+              grep -F "versionName **$APK_NAME**, versionCode **$APK_CODE**" notes.md > apk-line.md
+              { cat previous.md; echo; cat apk-line.md; } > notes.md
+              update_notes=true
+            fi
           fi
           have=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | "\(.name) \(.digest)"')
           up=()
@@ -2158,6 +2245,9 @@ jobs:
             want="sha256:$(sha256sum "out/release/$f" | cut -d' ' -f1)"
             grep -Fxq "$f $want" <<< "$have" || { echo "::error::Wrong remote digest for $f; not publishing"; exit 1; }
           done
+          if [ "$update_notes" = true ]; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --notes-file notes.md
+          fi
           if [ "$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft)" = true ]; then
             gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --draft=false "${flags[@]}"
           fi

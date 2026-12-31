@@ -658,6 +658,11 @@ pub trait DeviceOps: Send + Sync {
     fn heap_texture_size(&self, _message: &[u8]) -> Option<SizeAnsBytes> {
         None
     }
+
+    #[cfg(target_os = "android")]
+    fn display_frame(&self) -> std::io::Result<crate::snapshot::Frame> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 struct RvgDevice {
@@ -685,6 +690,12 @@ impl DeviceOps for RvgDevice {
         // thread and writes the complete reply synchronously into the separate buffer.
         let status = unsafe { query(self.device, message.as_ptr(), message.len(), answer.as_mut_ptr(), answer.len()) };
         (status == RVG_OK).then_some(answer)
+    }
+
+    #[cfg(target_os = "android")]
+    fn display_frame(&self) -> std::io::Result<crate::snapshot::Frame> {
+        // SAFETY: the device remains live while Host owns it. Reims accepts a read on any thread.
+        unsafe { crate::snapshot::Frame::read(self.rvg, self.device) }
     }
 }
 
@@ -1386,6 +1397,27 @@ impl Host {
 
     fn started(&self) -> &Started {
         self.started.get().expect("Host::start has not succeeded")
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn sdr_snapshot(&self) -> std::io::Result<crate::snapshot::Frame> {
+        use std::io::ErrorKind;
+
+        // Reims returns BGRA8 from a separate compositor draw, without KMS HDR metadata
+        // or the direct window's physical rotation.
+        if self.config.scanout_turn != 0 || self.kms_transfers.load(Ordering::Acquire) != 0 {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let started = self.started();
+        let display = started.display_out.as_ref().ok_or(ErrorKind::NotConnected)?;
+        if !display.direct_scanout_snapshot_ready() {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        let frame = started.device.display_frame()?;
+        if !display.direct_scanout_snapshot_ready() {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        Ok(frame)
     }
 
     /// Starts the graphics device (`libreims_vgpu.so`), allocates optional surface RAM, finds the region memfd, and
@@ -2374,6 +2406,30 @@ impl Host {
                         pass_fd = s.ram_fd;
                     }
                 }
+                gpulink::SURFACE_PUBLISH => {
+                    let id = rq.input[0];
+                    if rq.scalars_in != 1 || id == 0 || id > u32::MAX as u64 {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else {
+                        // A producer may export several frames under one write lock. A
+                        // publication never waits for a writer or downloads device data.
+                        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(b) = surf.surfaces.get_mut(&(id as u32)) {
+                            if !b.making
+                                && !b.releasing
+                                && !b.quarantined
+                                && !b.syncing
+                                && !b.written
+                                && b.writes.is_empty()
+                            {
+                                b.cpu_gen = b.cpu_gen.wrapping_add(1);
+                                // SAFETY: the live block owns this header under surface_lock.
+                                unsafe { store64(s.region().add((b.offset + K_SURFACE_GEN_AT) as usize), b.cpu_gen) };
+                            }
+                        }
+                        rp.result = K_IO_RETURN_SUCCESS;
+                    }
+                }
                 gpulink::SURFACE_LOCK => {
                     rp.result = self.surface_lock(fd, rq.input[0] as u32, rq.input[1] != 0);
                 }
@@ -2431,8 +2487,8 @@ impl Host {
                 }
                 gpulink::FRAME_THREAD => {
                     let tid = if rq.scalars_in > 0 { i32::try_from(rq.input[0]).unwrap_or(0) } else { 0 };
-                    let compositor = rq.scalars_in > 1 && rq.input[1] == 1;
-                    rp.result = self.frame_thread(fd, tid, compositor);
+                    let kind = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
+                    rp.result = self.frame_thread(fd, tid, kind);
                 }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
@@ -2507,20 +2563,24 @@ impl Host {
 
     /// A thread of iOS's that carries the frame (`gpulink::FRAME_THREAD`), the caller's own, `compositor` where it
     /// gives the compositor's swaps: it joins the frame hint (`frame_hint.rs`).
-    fn frame_thread(&self, fd: RawFd, tid: i32, compositor: bool) -> i32 {
+    fn frame_thread(&self, fd: RawFd, tid: i32, kind: u64) -> i32 {
         let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         let ok = unsafe {
             libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
         };
-        if tid <= 0 || !ok || cred.pid <= 0 {
+        if tid <= 0 || !ok || cred.pid <= 0 || (kind == 2 && tid != cred.pid) {
             return K_IO_RETURN_BAD_ARGUMENT;
         }
         if !std::path::Path::new(&format!("/proc/{}/task/{tid}", cred.pid)).exists() {
             return K_IO_RETURN_BAD_ARGUMENT;
         }
         if self.config.frame_hint {
-            self.frame_hint.add_guest(tid, compositor);
+            if kind == 2 {
+                self.frame_hint.launch(tid);
+            } else {
+                self.frame_hint.add_guest(tid, kind == 1);
+            }
         }
         K_IO_RETURN_SUCCESS
     }
@@ -4122,7 +4182,7 @@ impl Host {
                         false
                     });
                     if !read_only {
-                        now_b.cpu_gen += 1;
+                        now_b.cpu_gen = now_b.cpu_gen.wrapping_add(1);
                         unsafe {
                             store64(s.region().add((now_b.offset + K_SURFACE_GEN_AT) as usize), now_b.cpu_gen);
                         }
@@ -7165,8 +7225,23 @@ mod tests {
         rq.input[0] = 77;
         rq.input[1] = 0; // read-write
 
+        let publish = |count, id| {
+            let mut request = gpulink::Request {
+                magic: gpulink::MAGIC,
+                op: gpulink::SURFACE_PUBLISH,
+                scalars_in: count,
+                ..Default::default()
+            };
+            request.input[0] = id;
+            h.rpc(client_fd.as_raw_fd(), &request, &[]).0.result
+        };
+        for (count, id) in [(0, 77), (2, 77), (1, 0), (1, 1u64 << 32 | 77)] {
+            assert_eq!(publish(count, id), K_IO_RETURN_BAD_ARGUMENT);
+        }
+        assert_eq!(publish(1, 78), K_IO_RETURN_SUCCESS);
         // A rejected download must leave the GPU result dirty and CPU generation unchanged.
         h.host.surface_lock.lock().unwrap().note_write(77, surf_off, 7, 8);
+        assert_eq!(publish(1, 77), K_IO_RETURN_SUCCESS);
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_ABORTED);
         assert!(h.host.surface_lock.lock().unwrap().surfaces[&77].written);
@@ -7178,6 +7253,27 @@ mod tests {
         assert_eq!(gen, 1);
         assert!(!h.host.surface_lock.lock().unwrap().surfaces[&77].written);
         assert!(h.host.surface_lock.lock().unwrap().writers.is_empty());
+        for generation in [2, 3] {
+            assert_eq!(publish(1, 77), K_IO_RETURN_SUCCESS);
+            assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, generation);
+        }
+        for phase in 0..6 {
+            {
+                let mut state = h.host.surface_lock.lock().unwrap();
+                let b = state.surfaces.get_mut(&77).unwrap();
+                b.making = phase == 0;
+                b.releasing = phase == 1;
+                b.syncing = phase == 2;
+                b.quarantined = phase == 3;
+                b.written = phase == 4;
+                if phase == 5 {
+                    b.writes.push((7, 9));
+                }
+            }
+            assert_eq!(publish(1, 77), K_IO_RETURN_SUCCESS);
+            assert_eq!(unsafe { load64(h.region.add((surf_off + K_SURFACE_GEN_AT) as usize)) }, 3);
+        }
+        h.host.surface_lock.lock().unwrap().surfaces.get_mut(&77).unwrap().writes.clear();
 
         // Validate the entire batch before touching the first surface.
         let mut batch = gpulink::Request {
@@ -8181,11 +8277,17 @@ mod tests {
         assert_eq!(h.rpc(client.as_raw_fd(), &comp, &[]).0.result, K_IO_RETURN_SUCCESS);
         assert_eq!(h.host.frame_hint.pending_guests(), vec![(tid, false), (tid, true)]);
 
+        let mut launch = comp;
+        launch.input[1] = 2;
+        launch.input[0] = std::process::id() as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &launch, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests().last(), Some(&(std::process::id() as i32, false)));
+
         // Closing frame hints blocks further additions and marks closing.
         h.host.close_frame_hint();
         assert!(h.host.frame_hint.is_closing());
         assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
-        assert_eq!(h.host.frame_hint.pending_guests().len(), 2);
+        assert_eq!(h.host.frame_hint.pending_guests().len(), 3);
 
         drop(client);
         server.join().unwrap();
@@ -8197,9 +8299,9 @@ mod tests {
             unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
             0
         );
-        assert_eq!(disabled.frame_thread(sv[1], tid, true), K_IO_RETURN_SUCCESS);
+        assert_eq!(disabled.frame_thread(sv[1], tid, 1), K_IO_RETURN_SUCCESS);
         assert!(disabled.frame_hint.pending_guests().is_empty());
-        assert_eq!(disabled.frame_thread(sv[1], i32::MAX, true), K_IO_RETURN_BAD_ARGUMENT);
+        assert_eq!(disabled.frame_thread(sv[1], i32::MAX, 1), K_IO_RETURN_BAD_ARGUMENT);
         unsafe {
             libc::close(sv[0]);
             libc::close(sv[1]);

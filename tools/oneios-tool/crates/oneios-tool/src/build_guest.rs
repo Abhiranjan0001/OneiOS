@@ -14,6 +14,8 @@ use rayon::prelude::*;
 mod anisette_build;
 #[path = "build_fairplay.rs"]
 mod fairplay_build;
+#[path = "build_fairplayd.rs"]
+mod fairplayd_build;
 #[path = "build_metal.rs"]
 mod metal_build;
 #[path = "build_nativemetal.rs"]
@@ -276,6 +278,8 @@ enum Action {
     Fairplay(fairplay_build::Options),
     /// Build the on-device Anisette/ADI provider oneios-anisetted (+ fpdec).
     Anisette(anisette_build::Options),
+    /// Build the on-device offline FairPlay decrypt daemon oneios-fairplayd.
+    Fairplayd(fairplayd_build::Options),
 }
 
 pub fn run(root: &Path, args: &[String]) -> i32 {
@@ -321,6 +325,10 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         anisette_build::build(root, options)?;
         return Ok(());
     }
+    if let Action::Fairplayd(options) = &action {
+        fairplayd_build::build(root, options)?;
+        return Ok(());
+    }
 
     let settings = match &action {
         Action::All(settings) => &settings.guest,
@@ -333,6 +341,7 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         | Action::Sapd(_)
         | Action::Fairplay(_)
         | Action::Anisette(_)
+        | Action::Fairplayd(_)
         | Action::Radeon { .. } => {
             unreachable!()
         }
@@ -364,7 +373,17 @@ fn execute(root: &Path, action: Action) -> Result<()> {
     };
     let bundle = out.join("NativeAdrenoMetal.bundle");
 
+    let guest_stage = matches!(action, Action::All(_)).then(|| {
+        oneios_common::progress::stage_pipeline(
+            format!("Build guest kit ({})", build.id()),
+            &["Build Metal bundle", "Build camera plugin", "Build SAPD, Anisette & compat", "Assemble GPU addon"],
+        )
+    });
+
     if matches!(action, Action::All(_) | Action::Metal(_)) {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(0);
+        }
         if metal_runtime == MetalRuntime::Legacy {
             eprintln!(
                 "Metal: explicitly using legacy 624bab3. Frontends requiring the rt barrier or swizzle ABI will fail to link."
@@ -401,10 +420,16 @@ fn execute(root: &Path, action: Action) -> Result<()> {
         _ => false,
     };
     if with_camera {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(1);
+        }
         build_camera(root, &camera)?;
     }
     let mut compat_dir: Option<PathBuf> = None;
     if let Action::All(options) = &action {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(2);
+        }
         let sapd_dir =
             if !options.no_sapd { Some(sapd_build::full_kit(root, options.sapd_out.clone())?) } else { None };
         if !options.no_anisette {
@@ -417,11 +442,21 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                     fs::set_permissions(&dst, fs::metadata(&anisetted)?.permissions())?;
                 }
             }
+            // The offline FairPlay daemon ships with the Anisette provider (both are Apple ID / FairPlay
+            // default components); build it into out/fairplayd and copy beside oneios-anisetted.
+            let fairplayd = fairplayd_build::build(root, &fairplayd_build::Options::with_out(None))?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                let dst = sapd_dir.join(oneios_sapd::FAIRPLAYD_DAEMON);
+                if dst != fairplayd {
+                    fs::copy(&fairplayd, &dst)?;
+                    fs::set_permissions(&dst, fs::metadata(&fairplayd)?.permissions())?;
+                }
+            }
         }
         if !options.no_compat {
             let dest = out.join("compat");
-            if let Some(sapd_dir) = sapd_dir {
-                fs::create_dir_all(&dest)?;
+            fs::create_dir_all(&dest)?;
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
                 for name in
                     oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB])
                 {
@@ -432,6 +467,35 @@ fn execute(root: &Path, action: Action) -> Result<()> {
                 }
             } else {
                 sapd_build::build_compat(root, Some(dest.clone()))?;
+            }
+            // The two Apple ID / FairPlay daemons belong in the compat directory with the shims, so an
+            // addon assembled from out/compat carries them even when sapd itself is omitted.
+            if !options.no_anisette {
+                let anisette =
+                    options.anisette_out.clone().unwrap_or_else(|| root.join("out/anisette/oneios-anisetted"));
+                let fairplayd = root.join("out/fairplayd/oneios-fairplayd");
+                for (name, src) in
+                    [(oneios_sapd::ANISETTE_DAEMON, anisette), (oneios_sapd::FAIRPLAYD_DAEMON, fairplayd)]
+                {
+                    if src.is_file() {
+                        let dst = dest.join(name);
+                        if dst != src {
+                            fs::copy(&src, &dst)?;
+                            fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                        }
+                    }
+                }
+            }
+            // The SAPD kit dir (out/sapd) carries the daemons too.
+            if let Some(sapd_dir) = sapd_dir.as_deref() {
+                for name in [oneios_sapd::ANISETTE_DAEMON, oneios_sapd::FAIRPLAYD_DAEMON] {
+                    let src = dest.join(name);
+                    let dst = sapd_dir.join(name);
+                    if src.is_file() && dst != src {
+                        fs::copy(&src, &dst)?;
+                        fs::set_permissions(&dst, fs::metadata(&src)?.permissions())?;
+                    }
+                }
             }
             compat_dir = Some(dest);
         }
@@ -452,6 +516,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             });
     }
     if matches!(action, Action::All(_) | Action::Addon(_)) {
+        if let Some(stage) = &guest_stage {
+            stage.enter_stage(3);
+        }
         job::step("guest addon");
         check_metal_target(&bundle, build, device, runtime)?;
         metal::addon_with(
@@ -464,6 +531,9 @@ fn execute(root: &Path, action: Action) -> Result<()> {
             false,
             None,
         )?;
+    }
+    if let Some(stage) = guest_stage {
+        stage.finish();
     }
     Ok(())
 }
@@ -524,7 +594,21 @@ fn require_radeon_member(path: &Path) -> Result<()> {
 }
 
 fn checked(command: &mut Command, step: &str) -> Result<()> {
-    let status = command.status().map_err(|error| format!("{step}: {error}"))?;
+    let status = if let Some(stage) = oneios_common::progress::active_stage() {
+        oneios_common::progress::run_command_with_stage(command, &stage, true)
+    } else if !oneios_common::progress::is_cli_suppressed() {
+        let task = oneios_common::progress::TaskProgress::new(step);
+        let res = oneios_common::progress::run_command_with_progress(command, &task, true);
+        match &res {
+            Ok(s) if s.success() => task.finish(),
+            Ok(s) => task.fail(format!("{step}: {s}")),
+            Err(e) => task.fail(e.to_string()),
+        }
+        res
+    } else {
+        command.status()
+    }
+    .map_err(|error| format!("{step}: {error}"))?;
     if !status.success() {
         return Err(format!("{step}: {status}").into());
     }

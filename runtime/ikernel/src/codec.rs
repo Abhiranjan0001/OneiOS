@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 
 mod avc;
 mod bits;
+mod display;
+
+use display::FTVC;
 
 // ---- Public IOKit Registry Metadata ------------------------------------------------------------------------
 
@@ -490,6 +493,9 @@ impl StripPool {
                 unsafe {
                     drop(Box::from_raw(arg));
                 }
+                // Slot numbers must be contiguous when dividing rows by
+                // the number of workers that actually started.
+                break;
             }
         }
         Self { state, threads }
@@ -504,6 +510,11 @@ impl StripPool {
             func(ctx, 0, total_rows);
             return;
         }
+        self.parallel_rows(total_rows, ctx, func);
+    }
+
+    fn parallel_rows(&self, total_rows: usize, ctx: usize, func: fn(usize, usize, usize)) {
+        let workers = self.threads.len() + 1;
         let (lock, cv) = &*self.state;
         {
             let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -567,15 +578,34 @@ struct PlaneCopyCtx {
     row_bytes: usize,
 }
 
-fn copy_plane_rows(ctx: usize, start: usize, end: usize) {
-    // SAFETY: `ctx` points to a stack-pinned `PlaneCopyCtx` alive for the entire `run_rows` barrier;
-    // disjoint `[start, end)` row ranges never alias across worker threads.
-    let c = unsafe { &*(ctx as *const PlaneCopyCtx) };
-    for y in start..end {
-        unsafe {
-            ptr::copy_nonoverlapping(c.src.add(y * c.src_stride), c.dst.add(y * c.dst_stride), c.row_bytes);
+struct Nv12Copy {
+    luma_rows: usize,
+    y: PlaneCopyCtx,
+    uv: PlaneCopyCtx,
+}
+
+fn copy_nv12_rows(ctx: usize, start: usize, end: usize) {
+    // SAFETY: the frame and both planes live until the pool barrier. The caller
+    // checked that the planes are disjoint and the pool partitions all rows once.
+    let frame = unsafe { &*(ctx as *const Nv12Copy) };
+    let copy = |c: &PlaneCopyCtx, first: usize, limit: usize| {
+        if first >= limit {
+            return;
         }
-    }
+        // SAFETY: each worker writes only the checked rows of its own strip.
+        unsafe {
+            if c.src_stride == c.row_bytes && c.dst_stride == c.row_bytes {
+                let at = first * c.row_bytes;
+                ptr::copy_nonoverlapping(c.src.add(at), c.dst.add(at), (limit - first) * c.row_bytes);
+            } else {
+                for y in first..limit {
+                    ptr::copy_nonoverlapping(c.src.add(y * c.src_stride), c.dst.add(y * c.dst_stride), c.row_bytes);
+                }
+            }
+        }
+    };
+    copy(&frame.y, start, end.min(frame.luma_rows));
+    copy(&frame.uv, start.saturating_sub(frame.luma_rows), end.saturating_sub(frame.luma_rows));
 }
 
 /// Copies a decoded NV12 frame from the `O_RDONLY` host pool into a guest `420v` `IOSurface` using
@@ -596,8 +626,10 @@ fn copy_nv12_to_surface(
     let copy_w = (src_w as usize).min(p0.width as usize).min(p0.bytes_per_row as usize);
     let copy_h = (src_h as usize).min(p0.height as usize);
     let chroma_h = copy_h.div_ceil(2).min(p1.height as usize);
-    let chroma_w = copy_w.min(p1.bytes_per_row as usize);
     let src_stride = src_stride as usize;
+    // NV12 chroma stores interleaved Cb/Cr byte pairs (2 bytes per 2x2 luma block),
+    // so an odd luma width needs ceil(copy_w / 2) * 2 chroma bytes per row.
+    let chroma_w = copy_w.div_ceil(2).saturating_mul(2).min(src_stride).min(p1.bytes_per_row as usize);
     let src_luma_bytes = src_stride.saturating_mul(src_h as usize);
     let src_chroma_bytes = src_stride.saturating_mul(chroma_h);
     if src_luma_bytes.saturating_add(src_chroma_bytes) > src.len() {
@@ -605,7 +637,14 @@ fn copy_nv12_to_surface(
     }
     let dst_p0_end = (p0.offset as usize).saturating_add((p0.bytes_per_row as usize).saturating_mul(copy_h));
     let dst_p1_end = (p1.offset as usize).saturating_add((p1.bytes_per_row as usize).saturating_mul(chroma_h));
-    if dst_p0_end > surface.alloc_size as usize || dst_p1_end > surface.alloc_size as usize {
+    if copy_w == 0
+        || copy_h == 0
+        || chroma_w == 0
+        || chroma_h == 0
+        || dst_p0_end > surface.alloc_size as usize
+        || dst_p1_end > surface.alloc_size as usize
+        || (p0.offset < dst_p1_end as u64 && p1.offset < dst_p0_end as u64)
+    {
         return false;
     }
 
@@ -616,8 +655,6 @@ fn copy_nv12_to_surface(
         dst_stride: p0.bytes_per_row as usize,
         row_bytes: copy_w,
     };
-    with_strip_pool_rows(copy_h, (&y_ctx as *const PlaneCopyCtx) as usize, copy_plane_rows);
-
     let uv_ctx = PlaneCopyCtx {
         src: unsafe { src.as_ptr().add(src_luma_bytes) },
         src_stride,
@@ -625,7 +662,8 @@ fn copy_nv12_to_surface(
         dst_stride: p1.bytes_per_row as usize,
         row_bytes: chroma_w,
     };
-    with_strip_pool_rows(chroma_h, (&uv_ctx as *const PlaneCopyCtx) as usize, copy_plane_rows);
+    let frame = Nv12Copy { luma_rows: copy_h, y: y_ctx, uv: uv_ctx };
+    with_strip_pool_rows(copy_h + chroma_h, ptr::from_ref(&frame) as usize, copy_nv12_rows);
     true
 }
 
@@ -1166,6 +1204,8 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
     for (key, value) in entries {
         match key {
             "EncoderForceKeyframe" => options.force_key |= list.boolean(value) == Some(true),
+            "ForceKeyFrame" if codec == FTVC => options.force_key |= list.boolean(value) == Some(true),
+            "UserFrameType" if codec == FTVC => options.force_key |= list.number(value) == Some(3.0),
             // avconferenced reports the slices an AirPlay receiver kept. An empty
             // report means it lost the entire picture. MediaCodec cannot refresh
             // individual slices, so use the existing in-flight recovery request.
@@ -1175,11 +1215,16 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
             // A VideoProcessing discard rolls the guest back to an older set
             // of references. MediaCodec cannot import a guest DPB. Start a
             // clean prediction chain without draining or restarting the codec.
+            "SetDPB" if codec == FTVC => {
+                options.restore |= list.object(value).is_some_and(|(marker, _)| marker != 0);
+            }
             "SetDPB" if !is_hevc(codec) => {
                 options.restore |= list.collection(value, 13, 2 * list.ref_size).is_some();
             }
             "AverageBitRate"
-                if !is_hevc(codec) && properties.numbers.get("ConstantBitRate").copied().unwrap_or(0.0) < 1.0 =>
+                if !is_hevc(codec)
+                    && codec != FTVC
+                    && properties.numbers.get("ConstantBitRate").copied().unwrap_or(0.0) < 1.0 =>
             {
                 let requested = list.number(value).unwrap_or_default().round() as u32;
                 if requested > 0 {
@@ -1366,7 +1411,7 @@ struct MirrorRate {
 impl MirrorRate {
     fn open(controls: &mut EncoderControls, codec: u32, sender: &std::ffi::CStr) -> Option<Self> {
         if sender != c"/usr/libexec/airplayd"
-            || is_hevc(codec)
+            || codec != cc(b"avc1")
             || controls.mode != 1
             || controls.gop == 1
             || controls.bitrate == 0
@@ -1827,7 +1872,7 @@ fn color_matrix_from_description(d: &ImageDescription<'_>) -> ColorMatrix {
 }
 
 fn codec_index(codec: u32) -> Option<usize> {
-    if codec == cc(b"avc1") {
+    if codec == cc(b"avc1") || codec == cc(b"avc3") {
         Some(0)
     } else if codec == cc(b"hvc1") || codec == cc(b"hev1") {
         Some(1)
@@ -1838,6 +1883,11 @@ fn codec_index(codec: u32) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn fourcc_text(fourcc: u32) -> String {
+    let bytes = fourcc.to_be_bytes();
+    bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect()
 }
 
 fn raw_stream_codec(codec: u32) -> bool {
@@ -1865,6 +1915,10 @@ fn decodable_format(d: &ImageDescription<'_>) -> bool {
         let profile = rec.body[1];
         return matches!(profile, 66 | 77 | 100); // Baseline, Main, High
     }
+    if d.codec == cc(b"avc3") {
+        // In-band SPS/PPS H.264 carries parameter sets inside the bitstream.
+        return true;
+    }
     if let Some(rec) = find_atom(d.extensions, cc(b"hvcC")) {
         if rec.body.len() < 23 {
             return false;
@@ -1874,16 +1928,32 @@ fn decodable_format(d: &ImageDescription<'_>) -> bool {
         let chroma_depth = (rec.body[18] & 7) + 8;
         return chroma == 1 && luma_depth <= 10 && chroma_depth <= 10;
     }
-    if let Some(rec) = find_atom(d.extensions, cc(b"vpcC")) {
-        if rec.body.len() < 12 {
-            return false;
+    if d.codec == cc(b"vp09") {
+        let Some(rec) = find_atom(d.extensions, cc(b"vpcC")) else {
+            // WebM VP9 (e.g. YouTube HAMPlayer) omits vpcC; MediaCodec parses VP9 headers in-band.
+            return true;
+        };
+        if rec.body.len() >= 12 && rec.body[0] >= 1 {
+            // vpcC FullBox v1 (version + 3 flags bytes, profile, level, bitDepth|chroma|fullRange, ...).
+            let profile = rec.body[4];
+            let depth = rec.body[6] >> 4;
+            let chroma = (rec.body[6] >> 1) & 7;
+            return profile == 0 && depth == 8 && chroma <= 1;
         }
-        let profile = rec.body[4];
-        let depth = rec.body[6] >> 4;
-        let chroma = (rec.body[6] >> 1) & 7;
-        return profile == 0 && depth == 8 && chroma <= 1;
+        if rec.body.len() >= 8 && rec.body[0] == 0 {
+            // vpcC FullBox v0 (8–10 bytes: profile at [4], level at [5], bitDepth at [6]>>4, chroma at [7]>>4).
+            let profile = rec.body[4];
+            let depth = rec.body[6] >> 4;
+            let chroma = rec.body[7] >> 4;
+            return profile == 0 && depth == 8 && chroma <= 1;
+        }
+        return false;
     }
-    if let Some(rec) = find_atom(d.extensions, cc(b"av1C")) {
+    if d.codec == cc(b"av01") {
+        let Some(rec) = find_atom(d.extensions, cc(b"av1C")) else {
+            // WebM AV1 carries sequence header OBUs in-band in keyframe temporal units.
+            return true;
+        };
         if rec.body.len() < 4 || rec.body[0] != 0x81 {
             return false;
         }
@@ -1963,15 +2033,21 @@ fn extract_parameter_sets(d: &ImageDescription<'_>) -> Option<(usize, Vec<u8>)> 
         }
         return Some((nal_len, out));
     }
+    if d.codec == cc(b"avc3") {
+        return Some((4, Vec::new()));
+    }
     None
 }
 
-/// Extracts VP9 (empty) or AV1 (`av1C` configOBUs after first 4 bytes) stream headers (`nal_length = 0`).
+/// Extracts VP9 (empty) or AV1 (`av1C` configOBUs after first 4 bytes, or empty when omitted in WebM)
+/// stream headers (`nal_length = 0`).
 fn extract_raw_stream_headers(d: &ImageDescription<'_>) -> Option<(usize, Vec<u8>)> {
     if d.codec != cc(b"av01") {
         return Some((0, Vec::new()));
     }
-    let rec = find_atom(d.extensions, cc(b"av1C"))?;
+    let Some(rec) = find_atom(d.extensions, cc(b"av1C")) else {
+        return Some((0, Vec::new()));
+    };
     if rec.body.len() < 4 {
         return None;
     }
@@ -3071,8 +3147,22 @@ struct EncodeWorkerArg {
     next_req: Arc<AtomicU64>,
 }
 
+impl EncodeWorkerArg {
+    // ftvc selects a display encoder. Its compressed samples still carry
+    // the ordinary H.264 format description in both Efds and fdsc.
+    fn sample_codec(&self) -> u32 {
+        if self.codec == FTVC {
+            cc(b"avc1")
+        } else {
+            self.codec
+        }
+    }
+}
+
 fn describe_encoded_to_guest(arg: &EncodeWorkerArg, vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, i32> {
     let hevc = is_hevc(arg.codec);
+    let timed = if arg.codec == FTVC { avc::display_sps(sps, display::FPS) } else { None };
+    let sps = timed.as_deref().unwrap_or(sps);
     let record = build_config_record(hevc, vps, sps, pps).ok_or(VT_ENCODER_MALFUNCTION)?;
     let mut p = Plist::default();
     let k_atom = p.string(if hevc { "hvcC" } else { "avcC" });
@@ -3086,7 +3176,7 @@ fn describe_encoded_to_guest(arg: &EncodeWorkerArg, vps: &[u8], sps: &[u8], pps:
     let req = arg.next_req.fetch_add(1, Ordering::Relaxed);
     let msg_type = if arg.tiles { cc(b"TEcd") } else { cc(b"Efds") };
     let mut w = VtWriter::new(msg_type, FLAG_HOST_REQUEST, &arg.uuid, req);
-    w.s32(cc(b",cod"), arg.codec as i32);
+    w.s32(cc(b",cod"), arg.sample_codec() as i32);
     w.s32(cc(b",wdt"), arg.width as i32);
     w.s32(cc(b",hgt"), arg.height as i32);
     if !w.plist(cc(b",ext"), &p, ext) {
@@ -3140,7 +3230,7 @@ fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Re
             vdim[0..4].copy_from_slice(&(arg.width as i32).to_le_bytes());
             vdim[4..8].copy_from_slice(&(arg.height as i32).to_le_bytes());
             a.leaf(cc(b"vdim"), &vdim);
-            a.leaf(cc(b"codc"), &arg.codec.to_le_bytes());
+            a.leaf(cc(b"codc"), &arg.sample_codec().to_le_bytes());
             let extn = a.begin(cc(b"extn"));
             let dict = a.begin(cc(b"dict"));
             let entry = a.begin(cc(b"keyv"));
@@ -3240,6 +3330,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
         OcdcHeader { kind: MSG_ENC_FEED, flags: 0, session: arg.host_session, len: (12 + raw_size) as u32 }.encode();
     let mut packet = Arc::new(vec![0; OCDC_HEADER_LEN + 12 + raw_size]);
     let mut last_pts_us = None;
+    let mut last_frame_at: Option<Instant> = None;
     let mut bitrate = arg.controls.bitrate;
     let mut request_sync = true;
     let mut since_sync = 0u32;
@@ -3300,14 +3391,29 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
 
         match ev {
             SessionEvent::EncodeFrame(mut item) => {
-                if !arg.tiles {
-                    let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
+                let frame_now = if arg.codec == FTVC {
+                    let now = Instant::now();
+                    let elapsed_us = last_frame_at.map_or(1_000_000 / i64::from(display::FPS), |prev| {
+                        i64::try_from(now.saturating_duration_since(prev).as_micros()).unwrap_or(i64::MAX)
+                    });
+                    let Some(pts) = display::next_pts_us(last_pts_us.unwrap_or(0), elapsed_us) else {
                         failed += 1;
                         emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
                         continue;
                     };
                     item.host_pts_us = pts;
-                }
+                    Some(now)
+                } else {
+                    if !arg.tiles {
+                        let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
+                            failed += 1;
+                            emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
+                            continue;
+                        };
+                        item.host_pts_us = pts;
+                    }
+                    None
+                };
                 // Reuse the previous packet once the nonblocking writer has finished.
                 // If it is still in flight, allocate a fresh one without cloning its pixels.
                 if Arc::get_mut(&mut packet).is_none() {
@@ -3326,6 +3432,13 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let flags = u32::from(item.force_key || request_sync || restore || due);
                 pack_buf[8..12].copy_from_slice(&flags.to_le_bytes());
                 let copied = host_bridge::with_surface(item.surface_id, true, |layout, base| {
+                    if arg.codec == FTVC {
+                        // SAFETY: with_surface holds the existing, read-locked
+                        // IOSurface until all strips have finished packing it.
+                        return unsafe {
+                            display::pack_surface(&mut pack_buf[12..], arg.width, arg.height, layout, base)
+                        };
+                    }
                     copy_surface_to_encoder(
                         &mut pack_buf[12..],
                         arg.output_sample_bytes,
@@ -3364,6 +3477,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         restores += 1;
                     }
                     last_pts_us = Some(item.host_pts_us);
+                    if let Some(now) = frame_now {
+                        last_frame_at = Some(now);
+                    }
                     request_sync = false;
                     // This worker consumes the reply event only after recording the frame.
                     lock.lock().unwrap_or_else(PoisonError::into_inner).enc_frames.push_back(item);
@@ -3554,6 +3670,7 @@ struct Client {
     decode_codecs: u32,
     encode_codecs: u32,
     avconferenced: bool,
+    display_avc: bool,
     backend_name: String,
     pool: Arc<ReadonlyPool>,
     io: Arc<LinkIo>,
@@ -3621,6 +3738,7 @@ impl Client {
             decode_codecs,
             encode_codecs,
             avconferenced: sender == c"/usr/libexec/avconferenced",
+            display_avc: display::allowed(sender, crate::identity::phone(), encode_codecs),
             backend_name,
             pool,
             io,
@@ -3895,15 +4013,29 @@ impl Client {
     }
 
     fn handle_decs(&self, h: &VtHeader) {
-        const CODECS: [(&str, &str, &str); 4] = [
-            ("avc1", "com.oneios.videodecoder.ikernel.avc", "OneiOS Video Decoder - AVC (ikernel)"),
-            ("hvc1", "com.oneios.videodecoder.ikernel.hevc", "OneiOS Video Decoder - HEVC (ikernel)"),
-            ("vp09", "com.oneios.videodecoder.ikernel.vp9", "OneiOS Video Decoder - VP9 (ikernel)"),
-            ("av01", "com.oneios.videodecoder.ikernel.av1", "OneiOS Video Decoder - AV1 (ikernel)"),
+        const CODECS: [(&str, &str, &str, &[i64], &[&str], i64); 4] = [
+            (
+                "avc1",
+                "com.oneios.videodecoder.ikernel.avc",
+                "OneiOS Video Decoder - AVC (ikernel)",
+                &[66, 77, 100],
+                &["66", "77", "100"],
+                51,
+            ),
+            (
+                "hvc1",
+                "com.oneios.videodecoder.ikernel.hevc",
+                "OneiOS Video Decoder - HEVC (ikernel)",
+                &[1, 2],
+                &["1", "2"],
+                153,
+            ),
+            ("vp09", "com.oneios.videodecoder.ikernel.vp9", "OneiOS Video Decoder - VP9 (ikernel)", &[0], &["0"], 51),
+            ("av01", "com.oneios.videodecoder.ikernel.av1", "OneiOS Video Decoder - AV1 (ikernel)", &[0], &["0"], 13),
         ];
         let mut p = Plist::default();
         let mut entries = Vec::with_capacity(4);
-        for (i, (fourcc, id, name)) in CODECS.iter().enumerate() {
+        for (i, (fourcc, id, name, profiles, names, max_level)) in CODECS.iter().enumerate() {
             if self.decode_codecs & (1u32 << i) == 0 {
                 continue;
             }
@@ -3918,7 +4050,22 @@ impl Client {
             let v3 = p.integer(400);
             let k4 = p.string("CMClassImplementationID");
             let v4 = p.string(id);
-            entries.push(p.dict(&[(k0, types), (k1, v1), (k2, v2), (k3, v3), (k4, v4)]));
+            let mut prof_nodes = Vec::with_capacity(profiles.len());
+            let mut per_prof = Vec::with_capacity(profiles.len());
+            for (&prof, &pname) in profiles.iter().zip(names.iter()) {
+                prof_nodes.push(p.integer(prof));
+                let kn = p.string(pname);
+                let kl = p.string("VTMaxDecodeLevel");
+                let vl = p.integer(*max_level);
+                per_prof.push((kn, p.dict(&[(kl, vl)])));
+            }
+            let k_per = p.string("VTPerProfileDetails");
+            let v_per = p.dict(&per_prof);
+            let k_arr = p.string("VTSupportedProfileArray");
+            let v_arr = p.array(&prof_nodes);
+            let k5 = p.string("VTDecoderCapabilities");
+            let v5 = p.dict(&[(k_per, v_per), (k_arr, v_arr)]);
+            entries.push(p.dict(&[(k0, types), (k1, v1), (k2, v2), (k3, v3), (k4, v4), (k5, v5)]));
         }
         let list = p.array(&entries);
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
@@ -3928,29 +4075,34 @@ impl Client {
     }
 
     fn handle_encs(&self, h: &VtHeader) {
-        const CODECS: [(u32, &str, &str, &str); 2] = [
+        const CODECS: [(u32, &str, &str, &str); 3] = [
             (cc(b"avc1"), "H.264", "com.oneios.videoencoder.ikernel.avc", "OneiOS Video Encoder - AVC (ikernel)"),
             (cc(b"hvc1"), "HEVC", "com.oneios.videoencoder.ikernel.hevc", "OneiOS Video Encoder - HEVC (ikernel)"),
+            (FTVC, "H.264", "com.oneios.videoencoder.ikernel.ftvc", "OneiOS Display Encoder - AVC (ikernel)"),
         ];
         let mut p = Plist::default();
-        let mut entries = Vec::with_capacity(2);
-        for (i, (fourcc, short, id, desc)) in CODECS.iter().enumerate() {
-            if self.encode_codecs & (1u32 << i) == 0 {
+        let mut entries = Vec::with_capacity(CODECS.len());
+        for (fourcc, short, id, desc) in CODECS {
+            if !self.encoder_available(fourcc) {
                 continue;
             }
             let k0 = p.string("VTCodecType");
-            let v0 = p.integer(i64::from(*fourcc));
+            let v0 = p.integer(i64::from(fourcc));
             let k1 = p.string("VTCodecName");
             let v1 = p.string(short);
             let k2 = p.string("CMClassImplementationName");
             let v2 = p.string(desc);
             let k3 = p.string("VTRating");
-            let v3 = p.integer(400);
+            let v3 = p.integer(if fourcc == FTVC { 1_000_000 } else { 400 });
             let k4 = p.string("CMClassImplementationID");
             // AVConference asks for this exact HEVC implementation by name.
             // The codec mask above still requires a working host encoder.
-            let v4 = p.string(if self.avconferenced && is_hevc(*fourcc) { AIRPLAY_HEVC_ID } else { id });
-            entries.push(p.dict(&[(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)]));
+            let v4 = p.string(if self.avconferenced && is_hevc(fourcc) { AIRPLAY_HEVC_ID } else { id });
+            let mut fields = vec![(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)];
+            if fourcc == FTVC {
+                fields.push((p.string("VTIsHardwareAccelerated"), p.boolean(true)));
+            }
+            entries.push(p.dict(&fields));
         }
         let list = p.array(&entries);
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
@@ -3990,14 +4142,17 @@ impl Client {
             let entry = p.dict(&[(k_hw, v_hw), (k_dec, v_dec), (k_play, v_play)]);
             per_prof.push((kn, entry));
         }
+        let k_hdr = p.string("VTIsHDRAllowedOnDevice");
+        let v_hdr = p.boolean(false);
         let k_sup = p.string("VTSupportedProfiles");
         let v_sup = p.array(&prof_nodes);
         let k_per = p.string("VTPerProfileSupport");
         let v_per = p.dict(&per_prof);
-        let caps = p.dict(&[(k_sup, v_sup), (k_per, v_per)]);
+        let caps = p.dict(&[(k_hdr, v_hdr), (k_sup, v_sup), (k_per, v_per)]);
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
         w.s32(cc(b",err"), 0);
         w.plist(cc(b",cda"), &p, caps);
+        w.u32(cc(b",ver"), 6);
         let _ = self.send_guest(&w.into_bytes());
     }
 
@@ -4022,11 +4177,17 @@ impl Client {
         if !decodable_format(&d) {
             return false;
         }
-        let Some(rec) = configuration_atom(&d) else { return false };
-        if rec.body.len() > 512 {
-            return false;
-        }
-        if rec.body == s.config_record.as_slice() {
+        let rec_body = match configuration_atom(&d) {
+            Some(rec) => {
+                if rec.body.len() > 512 {
+                    return false;
+                }
+                rec.body
+            }
+            None if raw_stream_codec(d.codec) || d.codec == cc(b"avc3") => &[],
+            None => return false,
+        };
+        if rec_body == s.config_record.as_slice() {
             return true;
         }
         let parsed =
@@ -4034,14 +4195,27 @@ impl Client {
         let Some((nal_len, params)) = parsed else { return false };
         s.nal_length = nal_len;
         s.parameter_sets = params;
-        s.config_record = rec.body.to_vec();
+        s.config_record = rec_body.to_vec();
         s.parameters_sent = false;
         s.color_matrix = color_matrix_from_description(&d);
         true
     }
 
+    fn encoder_available(&self, codec: u32) -> bool {
+        (codec != FTVC || self.display_avc) && self.encode_codecs & (1 << u32::from(is_hevc(codec))) != 0
+    }
+
     fn handle_create(&mut self, h: &VtHeader, msg: &[u8], encoder: bool) {
         let codec = param_s32(msg, cc(b",cod")).unwrap_or(0) as u32;
+        // A caller can send +enc directly without ever asking for encs.
+        if codec == FTVC && (!encoder || !self.encoder_available(codec)) {
+            self.reply_status(h, if encoder { VT_NO_ENCODER } else { VT_NO_DECODER });
+            return;
+        }
+        if self.sessions.get(&h.uuid).is_some_and(|s| s.codec != codec && (s.codec == FTVC || codec == FTVC)) {
+            self.reply_status(h, VT_INVALID_SESSION);
+            return;
+        }
         let s = self.sessions.entry(h.uuid).or_insert_with(|| Session::new(codec, encoder));
         s.codec = codec;
         s.encoder = encoder;
@@ -4129,7 +4303,12 @@ impl Client {
         let plane_align = row_align.max(256);
         let mut p = Plist::default();
         let fmt = p.integer(i64::from(cc(b"420v")));
-        let fmts = p.array(&[fmt]);
+        let fmts = if self.sessions.get(uuid).is_some_and(|s| s.codec == FTVC) {
+            let full = p.integer(i64::from(cc(b"420f")));
+            p.array(&[full, fmt])
+        } else {
+            p.array(&[fmt])
+        };
         let empty = p.dict(&[]);
         let attrs = if tiles {
             let k0 = p.string("PixelFormatType");
@@ -4161,39 +4340,95 @@ impl Client {
     }
 
     fn handle_dsta(&mut self, uuid: &[u8; 16], msg: &[u8]) -> i32 {
-        let Some(fds) = find_param(msg, cc(b",fds")) else { return VT_PARAMETER_ERR };
-        let Some(d) = parse_image_description(fds.value) else { return VT_PARAMETER_ERR };
-        let Some(idx) = codec_index(d.codec) else { return VT_NO_DECODER };
+        let Some(fds) = find_param(msg, cc(b",fds")) else {
+            host_bridge::log_line("decode refused: missing ,fds");
+            return VT_PARAMETER_ERR;
+        };
+        let Some(d) = parse_image_description(fds.value) else {
+            host_bridge::log_line(&format!("decode refused: unparseable ,fds ({}B)", fds.value.len()));
+            return VT_PARAMETER_ERR;
+        };
+        let Some(idx) = codec_index(d.codec) else {
+            host_bridge::log_line(&format!(
+                "decode refused: unknown codec {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
+            return VT_NO_DECODER;
+        };
         if self.decode_codecs & (1u32 << idx) == 0 {
+            host_bridge::log_line(&format!(
+                "decode refused: disabled codec {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
             return VT_NO_DECODER;
         }
         if !decodable_format(&d) {
+            let cfg_len = configuration_atom(&d).map_or(0, |a| a.body.len());
+            host_bridge::log_line(&format!(
+                "decode refused: unsupported format {} {}x{} cfg={}B ext={}B",
+                fourcc_text(d.codec),
+                d.width,
+                d.height,
+                cfg_len,
+                d.extensions.len()
+            ));
             return VT_UNSUPPORTED_FORMAT;
         }
         if d.width < MIN_CODED_SIZE
             || d.height < MIN_CODED_SIZE
             || d.width > MAX_DECODABLE_DIM
             || d.height > MAX_DECODABLE_DIM
-            || (d.width & 1) != 0
-            || (d.height & 1) != 0
         {
+            host_bridge::log_line(&format!(
+                "decode refused: unsupported dimensions {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
             return VT_UNSUPPORTED_FORMAT;
         }
+        // Align odd cropped/display dimensions (e.g. 1125x1100 at 3x scale) up to even
+        // coded dimensions for MediaCodec 4:2:0 NV12 while preserving display dimensions
+        // in Dpba and Session state.
+        let coded_w = (d.width + 1) & !1;
+        let coded_h = (d.height + 1) & !1;
         let parsed =
             if raw_stream_codec(d.codec) { extract_raw_stream_headers(&d) } else { extract_parameter_sets(&d) };
-        let Some((nal_len, params)) = parsed else { return VT_BAD_DATA };
+        let Some((nal_len, params)) = parsed else {
+            host_bridge::log_line(&format!(
+                "decode refused: bad codec headers {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
+            return VT_BAD_DATA;
+        };
         let config_rec = configuration_atom(&d).map(|a| a.body.to_vec()).unwrap_or_default();
         let color_matrix = color_matrix_from_description(&d);
 
         let Some(s) = self.sessions.get_mut(uuid) else { return VT_INVALID_SESSION };
         Self::teardown_session(&self.io, s);
-        let (host_session, err) = self.io.open_decode_sync(idx as u32, d.width, d.height);
+        let (host_session, err) = self.io.open_decode_sync(idx as u32, coded_w, coded_h);
         if err != 0 || host_session == 0 {
+            host_bridge::log_line(&format!(
+                "decode refused: host open failed ({err}) {} {}x{} (coded {}x{})",
+                fourcc_text(d.codec),
+                d.width,
+                d.height,
+                coded_w,
+                coded_h
+            ));
             return if err != 0 { err } else { VT_MALFUNCTION };
         }
         s.codec = d.codec;
         s.width = d.width;
         s.height = d.height;
+        s.coded_w = coded_w;
+        s.coded_h = coded_h;
         s.nal_length = nal_len;
         s.parameter_sets = params;
         s.parameters_sent = false;
@@ -4227,14 +4462,27 @@ impl Client {
         };
         s.worker = Some(tid);
         self.send_pixel_buffer_attrs(uuid, cc(b"Dpba"), 0, 0, d.width, d.height, false);
-        host_bridge::log_line(&format!(
-            "decode session {} open: {} {}x{} matrix={}",
-            host_session,
-            ["avc1", "hvc1", "vp09", "av01"][idx],
-            d.width,
-            d.height,
-            color_matrix.iosurface_value()
-        ));
+        if coded_w != d.width || coded_h != d.height {
+            host_bridge::log_line(&format!(
+                "decode session {} open: {} {}x{} (coded {}x{}) matrix={}",
+                host_session,
+                ["avc1", "hvc1", "vp09", "av01"][idx],
+                d.width,
+                d.height,
+                coded_w,
+                coded_h,
+                color_matrix.iosurface_value()
+            ));
+        } else {
+            host_bridge::log_line(&format!(
+                "decode session {} open: {} {}x{} matrix={}",
+                host_session,
+                ["avc1", "hvc1", "vp09", "av01"][idx],
+                d.width,
+                d.height,
+                color_matrix.iosurface_value()
+            ));
+        }
         0
     }
 
@@ -4309,6 +4557,9 @@ impl Client {
 
         Self::teardown_session(&self.io, s);
         let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        if codec == FTVC {
+            controls = display::controls(w, h);
+        }
         // The screen helper describes video-range BT.709. Leave full-range,
         // 10-bit, and SD BGRA (converted with BT.601) on their original path.
         if s.properties.airplay_flags.is_some()
@@ -4369,7 +4620,13 @@ impl Client {
         host_bridge::log_line(&format!(
             "encode session {} open: {} {}x{} (coded {}x{}, {})",
             host_session,
-            if is_hevc(codec) { "hvc1" } else { "avc1" },
+            if codec == FTVC {
+                "ftvc"
+            } else if is_hevc(codec) {
+                "hvc1"
+            } else {
+                "avc1"
+            },
             w,
             h,
             coded_w,
@@ -4379,8 +4636,8 @@ impl Client {
         0
     }
 
-    // VideoToolbox sets the frame rate and GOP after esta. Announce source buffers now,
-    // then open MediaCodec once, with the first surface's actual depth and all properties.
+    // Ordinary sessions open on their first surface after the guest sets its
+    // controls. ftvc always takes 8-bit NV12 and can decline at startup.
     fn start_encoder(&mut self, uuid: &[u8; 16], msg: &[u8], tiles: bool) -> i32 {
         let Some(size) = find_param(msg, if tiles { cc(b",twh") } else { cc(b",vdi") }) else {
             return VT_PARAMETER_ERR;
@@ -4400,12 +4657,17 @@ impl Client {
         {
             return VT_PARAMETER_ERR;
         }
-        let Some(s) = self.sessions.get_mut(uuid).filter(|s| s.encoder) else {
+        let Some(s) = self.sessions.get(uuid).filter(|s| s.encoder) else {
             return VT_INVALID_SESSION;
         };
-        if self.encode_codecs & (1 << u32::from(is_hevc(s.codec))) == 0 {
+        if !self.encoder_available(s.codec) {
             return VT_NO_ENCODER;
         }
+        let display = s.codec == FTVC;
+        if display && (tiles || w > 4096 || h > 4096) {
+            return VT_PARAMETER_ERR;
+        }
+        let s = self.sessions.get_mut(uuid).unwrap();
         Self::teardown_session(&self.io, s);
         s.width = w;
         s.height = h;
@@ -4414,6 +4676,11 @@ impl Client {
         s.output_sample_bytes = 1;
         s.encode_open_error = 0;
         let req = s.alloc_host_req();
+        if display && self.ensure_encoder(uuid, cc(b"420v")) != 0 {
+            // Let VideoToolbox select its software encoder before issuing
+            // any pixel buffer callbacks for a refused hardware session.
+            return VT_NO_ENCODER;
+        }
         self.send_pixel_buffer_attrs(
             uuid,
             if tiles { cc(b"TEsa") } else { cc(b"Epba") },
@@ -4466,6 +4733,9 @@ impl Client {
                 return Err(VT_INVALID_SESSION);
             }
             let fmt = host_bridge::surface_format(surfaces[0]);
+            if s.codec == FTVC && fmt != cc(b"420v") && fmt != cc(b"420f") {
+                return Err(VT_PARAMETER_ERR);
+            }
             let sample_bytes = surface_sample_bytes(fmt);
             if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
                 return Err(VT_PARAMETER_ERR);
@@ -5236,6 +5506,23 @@ mod tests {
 
     const TEST_BGRA_FRAME_ID: i64 = 501;
 
+    fn mock_hello(fd: RawFd, pool_fd: RawFd, pool_size: usize, encoders: u16) {
+        let (h, p) = recv_ocdc(fd).unwrap();
+        assert_eq!(h.kind, MSG_HELLO);
+        assert_eq!(p, OCDC_VERSION.to_le_bytes());
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&OCDC_VERSION.to_le_bytes());
+        reply.extend_from_slice(&0x0fu32.to_le_bytes()); // H264|HEVC|VP9|AV1
+        reply.extend_from_slice(&(pool_size as u64).to_le_bytes());
+        reply.extend_from_slice(b"mock-mediacodec");
+        let mut msg = Vec::new();
+        msg.extend_from_slice(
+            &OcdcHeader { kind: MSG_HELLO_REPLY, flags: encoders, session: 0, len: reply.len() as u32 }.encode(),
+        );
+        msg.extend_from_slice(&reply);
+        send_with_fd(fd, &msg, pool_fd);
+    }
+
     /// Starts a mock `codec_link` server answering HELLO (4 decoders + 2 encoders), OPEN, FEED -> FRAME,
     /// DRAIN -> EOS, ENC_OPEN, ENC_FEED -> ENC_CODED, ENC_DRAIN -> ENC_EOS.
     fn spawn_mock_host(path: &str) -> std::thread::JoinHandle<()> {
@@ -5267,21 +5554,7 @@ mod tests {
             } as *mut u8;
             assert!(!pool_ptr.is_null() && pool_ptr != libc::MAP_FAILED.cast());
 
-            let (h, p) = recv_ocdc(fd).unwrap();
-            assert_eq!(h.kind, MSG_HELLO);
-            assert_eq!(p, OCDC_VERSION.to_le_bytes());
-
-            let mut reply = Vec::new();
-            reply.extend_from_slice(&OCDC_VERSION.to_le_bytes());
-            reply.extend_from_slice(&0x0fu32.to_le_bytes()); // H264|HEVC|VP9|AV1
-            reply.extend_from_slice(&(pool_size as u64).to_le_bytes());
-            reply.extend_from_slice(b"mock-mediacodec");
-            let mut msg = Vec::new();
-            msg.extend_from_slice(
-                &OcdcHeader { kind: MSG_HELLO_REPLY, flags: 0x03, session: 0, len: reply.len() as u32 }.encode(),
-            );
-            msg.extend_from_slice(&reply);
-            send_with_fd(fd, &msg, pool_fd.as_raw_fd());
+            mock_hello(fd, pool_fd.as_raw_fd(), pool_size, 3);
 
             let mut enc_feeds = 0;
             let mut changed = false;
@@ -5541,17 +5814,35 @@ mod tests {
             build_image_desc(b"avc1", 1920, 1080, b"avcC", &[1, 110, 0, 41, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68]);
         assert!(!decodable_format(&parse_image_description(&avc_10).unwrap()));
 
-        // VP9 profile 0 8-bit 4:2:0 accepted; profile 2 10-bit rejected.
+        // VP9 profile 0 8-bit 4:2:0 accepted (v1 vpcC, v0 8-byte vpcC, and WebM without vpcC);
+        // profile 2 10-bit rejected in both v1 and v0.
         let vp9_ok = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0]);
         assert!(decodable_format(&parse_image_description(&vp9_ok).unwrap()));
+        let vp9_v0_ok = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[0, 0, 0, 0, 0, 31, 0x80, 0x00]);
+        assert!(decodable_format(&parse_image_description(&vp9_v0_ok).unwrap()));
+        let vp9_v0_10 = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[0, 0, 0, 0, 2, 31, 0xa0, 0x00]);
+        assert!(!decodable_format(&parse_image_description(&vp9_v0_10).unwrap()));
+        let vp9_webm = build_image_desc(b"vp09", 1280, 720, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        assert!(decodable_format(&parse_image_description(&vp9_webm).unwrap()));
         let vp9_10 = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[1, 0, 0, 0, 2, 31, 0xa0, 9, 16, 9, 0, 0]);
         assert!(!decodable_format(&parse_image_description(&vp9_10).unwrap()));
 
-        // AV1 Main 8-bit 4:2:0 accepted; 10-bit high_bitdepth rejected.
+        // AV1 Main 8-bit 4:2:0 accepted (with av1C or WebM without av1C); 10-bit high_bitdepth rejected.
         let av1_ok = build_image_desc(b"av01", 1920, 1080, b"av1C", &[0x81, 0x0d, 0x0c, 0x00, 0x0a, 0x01]);
         assert!(decodable_format(&parse_image_description(&av1_ok).unwrap()));
+        let av1_webm = build_image_desc(b"av01", 1920, 1080, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        let av1_webm_d = parse_image_description(&av1_webm).unwrap();
+        assert!(decodable_format(&av1_webm_d));
+        assert_eq!(extract_raw_stream_headers(&av1_webm_d), Some((0, Vec::new())));
         let av1_10 = build_image_desc(b"av01", 1920, 1080, b"av1C", &[0x81, 0x0d, 0x4c, 0x00]);
         assert!(!decodable_format(&parse_image_description(&av1_10).unwrap()));
+
+        // H.264 avc3 (in-band SPS/PPS) accepted without avcC.
+        let avc3 = build_image_desc(b"avc3", 1280, 720, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        let avc3_d = parse_image_description(&avc3).unwrap();
+        assert_eq!(codec_index(avc3_d.codec), Some(0));
+        assert!(decodable_format(&avc3_d));
+        assert_eq!(extract_parameter_sets(&avc3_d), Some((4, Vec::new())));
     }
 
     #[test]
@@ -5607,14 +5898,16 @@ mod tests {
         assert!(p_dec.value.windows(4).any(|w| w == b"hvc1"));
         assert!(p_dec.value.windows(4).any(|w| w == b"vp09"));
         assert!(p_dec.value.windows(4).any(|w| w == b"av01"));
+        assert!(p_dec.value.windows(21).any(|w| w == b"VTDecoderCapabilities"));
 
-        // 2. `dcap` for AV1 and VP9: must reply err=0 and `,cda` with `VTIsHardwareAccelerated`.
+        // 2. `dcap` for AV1 and VP9: must reply err=0, `,ver=6`, and `,cda` with `VTIsHardwareAccelerated`.
         for fourcc in [cc(b"av01"), cc(b"vp09"), cc(b"avc1"), cc(b"hvc1")] {
             let mut w = VtWriter::new(cc(b"dcap"), FLAG_REQUEST, &uuid, 2);
             w.s32(cc(b",cod"), fourcc as i32);
             send_guest_msg(handle, send_addr, &w.into_bytes(), &[]);
             let r = dequeue_guest(queue_addr);
             assert_eq!(param_s32(&r, cc(b",err")), Some(0));
+            assert_eq!(param_s32(&r, cc(b",ver")), Some(6));
             let cda = find_param(&r, cc(b",cda")).unwrap();
             assert!(cda.value.windows(23).any(|w| w == b"VTIsHardwareAccelerated"));
         }
@@ -5796,6 +6089,172 @@ mod tests {
                 unlocks: 0,
             },
         );
+    }
+
+    #[test]
+    fn display_avc_requires_the_sender_and_host_then_declines_refused_opens() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        for (sender, mask, allowed) in [
+            (c"/usr/libexec/replayd", 3, false),
+            (c"/usr/libexec/airplayd", 2, false),
+            (c"/usr/libexec/airplayd", 1, true),
+        ] {
+            let path = temp_sock_path("ftvc-gate");
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                let fd = socket.as_raw_fd();
+                mock_hello(fd, make_memfd(4096).as_raw_fd(), 4096, mask);
+                if allowed {
+                    let (h, _) = recv_ocdc(fd).unwrap();
+                    assert_eq!(h.kind, MSG_ENC_OPEN);
+                    let mut reply = [0u8; 12];
+                    reply[..4].copy_from_slice(&h.session.to_le_bytes());
+                    reply[4..8].copy_from_slice(&VT_ENCODER_MALFUNCTION.to_le_bytes());
+                    assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_OPENED, 0, &reply)));
+                }
+                assert!(recv_ocdc(fd).is_none());
+            });
+            let (handle, send, queue) = open_streaming_test_client(&path, sender);
+            let uuid = [0x46; 16];
+            send_guest_msg(handle, send, &VtWriter::new(cc(b"encs"), FLAG_REQUEST, &uuid, 1).into_bytes(), &[]);
+            let encs = dequeue_guest(queue);
+            let list = find_param(&encs, cc(b",enc")).unwrap().value;
+            assert_eq!(list.windows(4).any(|word| word == b"ftvc"), allowed);
+            assert_eq!(list.windows(4).any(|word| word == b"avc1"), mask & 1 != 0);
+            for (kind, status) in [(cc(b"+dec"), VT_NO_DECODER), (cc(b"+enc"), if allowed { 0 } else { VT_NO_ENCODER })]
+            {
+                let mut add = VtWriter::new(kind, FLAG_REQUEST, &uuid, 2);
+                add.s32(cc(b",cod"), FTVC as i32);
+                send_guest_msg(handle, send, &add.into_bytes(), &[]);
+                assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(status));
+            }
+            if allowed {
+                for (kind, dims, status) in
+                    [(cc(b"ests"), cc(b",twh"), VT_PARAMETER_ERR), (cc(b"esta"), cc(b",vdi"), VT_NO_ENCODER)]
+                {
+                    let mut start = VtWriter::new(kind, FLAG_REQUEST, &uuid, 3);
+                    start.size32(dims, 128, 128);
+                    send_guest_msg(handle, send, &start.into_bytes(), &[]);
+                    assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(status));
+                }
+            }
+            assert_eq!(close_user_client(handle), kIOReturnSuccess);
+            server.join().unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn airplayd_ftvc_uses_avc_and_keeps_source_timing_through_the_codec_socket() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("ftvc");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let fd = socket.as_raw_fd();
+            mock_hello(fd, make_memfd(4096).as_raw_fd(), 4096, 1);
+            let (h, open) = recv_ocdc(fd).unwrap();
+            assert_eq!(h.kind, MSG_ENC_OPEN);
+            let fields: Vec<_> = open.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+            assert_eq!(fields, [0, MEDIA_PIXFMT_NV12, 128, 128, 2_500_000, display::GOP_HINT, 30, 2, 2]);
+            let mut reply = [0u8; 12];
+            reply[..4].copy_from_slice(&h.session.to_le_bytes());
+            assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_OPENED, 37, &reply)));
+            let mut prev_pts = 0i64;
+            for id in 1..=3 {
+                let (h, frame) = recv_ocdc(fd).unwrap();
+                assert_eq!((h.kind, h.session), (MSG_ENC_FEED, 37));
+                let host_pts = i64::from_le_bytes(frame[..8].try_into().unwrap());
+                if id == 1 {
+                    assert_eq!(host_pts, 33_333);
+                } else {
+                    let delta = host_pts - prev_pts;
+                    assert!((1_000..=250_000).contains(&delta), "delta={delta}");
+                }
+                prev_pts = host_pts;
+                assert_eq!(&frame[8..12], &u32::from(id != 2).to_le_bytes());
+                let (y, uv) = frame[12..].split_at(128 * 128);
+                let (luma, chroma) = if id == 1 { (82, [90, 240]) } else { (86, [95, 227]) };
+                assert!(y.iter().all(|&v| v == luma));
+                assert!(uv.chunks_exact(2).all(|pair| pair == chroma));
+                let mut coded = frame[..8].to_vec();
+                coded.extend_from_slice(&0u32.to_le_bytes());
+                if id == 1 {
+                    coded.extend_from_slice(&[0, 0, 1, 0x67, 0x64, 0, 0x28, 0xac, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80]);
+                }
+                coded.extend_from_slice(&[0, 0, 1, if id == 2 { 0x41 } else { 0x65 }, 0x88, 0x84, 0x21]);
+                assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_CODED, h.session, &coded)));
+            }
+            if let Some((h, _)) = recv_ocdc(fd) {
+                assert_eq!(h.kind, MSG_ENC_CLOSE);
+            }
+        });
+        let (handle, send, queue) = open_streaming_test_client(&path, c"/usr/libexec/airplayd");
+        let uuid = [0x47; 16];
+        let mut add = VtWriter::new(cc(b"+enc"), FLAG_REQUEST, &uuid, 1);
+        add.s32(cc(b",cod"), FTVC as i32);
+        send_guest_msg(handle, send, &add.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        let mut start = VtWriter::new(cc(b"esta"), FLAG_REQUEST, &uuid, 2);
+        start.size32(cc(b",vdi"), 128, 128);
+        send_guest_msg(handle, send, &start.into_bytes(), &[]);
+        let attrs = dequeue_guest(queue);
+        let formats = find_param(&attrs, cc(b",pba")).unwrap().value;
+        for format in [b"420f", b"420v"] {
+            assert!(formats.windows(4).any(|v| v == format));
+        }
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        let surface = 9007;
+        install_streaming_test_surface(surface);
+        let acknowledge = |msg: &[u8], kind| {
+            let h = parse_vt_header(msg).unwrap();
+            assert_eq!(h.msg_type, kind);
+            let mut reply = VtWriter::new(kind, FLAG_GUEST_REPLY, &uuid, h.request);
+            reply.s32(cc(b",err"), 0);
+            send_guest_msg(handle, send, &reply.into_bytes(), &[]);
+        };
+        for id in 1..=3 {
+            let pts = test_time(900 + id, 60, 1);
+            let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 10 + id as u64);
+            frame.s64(cc(b",frm"), id);
+            frame.para(cc(b",pts"), cc(b"=tim"), &pts);
+            frame.uuid(cc(b",uui"), &[0x48; 16]);
+            if id == 2 {
+                host_bridge::test_surfaces().lock().unwrap().get_mut(&surface).unwrap().layout.pixel_format =
+                    cc(b"420f");
+            }
+            if id == 3 {
+                let mut p = Plist::default();
+                let key = p.string("UserFrameType");
+                let value = p.integer(3);
+                let rate_key = p.string("AverageBitRate");
+                let rate_val = p.integer(12_000_000);
+                let hints = p.dict(&[(key, value), (rate_key, rate_val)]);
+                assert!(frame.plist(cc(b",fpr"), &p, hints));
+            }
+            send_guest_msg(handle, send, &frame.into_bytes(), &[surface]);
+            assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            if id == 1 {
+                let description = dequeue_guest(queue);
+                assert_eq!(param_s32(&description, cc(b",cod")), Some(cc(b"avc1") as i32));
+                acknowledge(&description, cc(b"Efds"));
+            }
+            let msg = dequeue_guest(queue);
+            assert_eq!(param_s64(&msg, cc(b",frm")), Some(id));
+            let sample = sample_body(&msg);
+            assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(id == 2));
+            assert_eq!(find_atom(sample, cc(b"opts")).unwrap().body, cm_time_little(&pts));
+            if id == 1 {
+                let desc = find_atom(sample, cc(b"fdsc")).unwrap();
+                assert_eq!(find_atom(desc.body, cc(b"codc")).unwrap().body, cc(b"avc1").to_le_bytes());
+            }
+            acknowledge(&msg, cc(b"Eemt"));
+        }
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
+        server.join().unwrap();
+        host_bridge::test_surfaces().lock().unwrap().remove(&surface);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -6301,6 +6760,33 @@ mod tests {
     }
 
     #[test]
+    fn decoded_nv12_strips_cross_the_plane_boundary_without_touching_padding() {
+        let (stride, height) = (128usize, 73usize);
+        let chroma = height.div_ceil(2);
+        let gap = 37;
+        let split = stride * height;
+        let src: Vec<_> = (0..stride * (height + chroma)).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let mut dst = vec![0xaa; src.len() + gap];
+        let mut layout = SurfaceLayout {
+            alloc_size: dst.len() as u64,
+            pixel_format: cc(b"420v"),
+            plane_count: 2,
+            planes: [
+                SurfacePlane { width: 128, height: 73, offset: 0, bytes_per_row: 128 },
+                SurfacePlane { width: 64, height: 37, offset: (split + gap) as u64, bytes_per_row: 128 },
+            ],
+        };
+        assert!(copy_nv12_to_surface(&src, 128, 73, 128, &layout, dst.as_mut_ptr()));
+        assert_eq!(&dst[..split], &src[..split]);
+        assert_eq!(&dst[split..split + gap], &[0xaa; 37]);
+        assert_eq!(&dst[split + gap..], &src[split..]);
+        dst.fill(0xaa);
+        layout.planes[1].offset = (split - 1) as u64;
+        assert!(!copy_nv12_to_surface(&src, 128, 73, 128, &layout, dst.as_mut_ptr()));
+        assert!(dst.iter().all(|&b| b == 0xaa));
+    }
+
+    #[test]
     fn parallel_nv12_and_p010_strip_copies_match_expected_pixels() {
         // Test multi-threaded StripPool across 128x128 luma + 64-row chroma (>= MIN_PARALLEL_ROWS = 32).
         let w = 128usize;
@@ -6450,5 +6936,231 @@ mod tests {
 
         assert_eq!(close_user_client(handle), kIOReturnSuccess);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn odd_display_dimensions_align_coded_open_and_preserve_dpba_and_nv12_chroma() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("odd-decode");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let path_owned = path.clone();
+        let opened_dims = Arc::new(Mutex::new(Vec::<(u32, u32, u32)>::new()));
+        let opened_dims_srv = Arc::clone(&opened_dims);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let fd = stream.as_raw_fd();
+            let pool_size = 4 << 20;
+            let pool_fd = make_memfd(pool_size);
+            let pool_ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    pool_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    pool_fd.as_raw_fd(),
+                    0,
+                )
+            } as *mut u8;
+            assert!(!pool_ptr.is_null() && pool_ptr != libc::MAP_FAILED.cast());
+            mock_hello(fd, pool_fd.as_raw_fd(), pool_size, 3);
+
+            let mut dec_w = 0u32;
+            let mut dec_h = 0u32;
+            while let Some((h, p)) = recv_ocdc(fd) {
+                match h.kind {
+                    MSG_OPEN => {
+                        let codec_idx = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                        dec_w = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                        dec_h = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                        opened_dims_srv.lock().unwrap().push((codec_idx, dec_w, dec_h));
+                        let mut r = [0u8; 8];
+                        r[0..4].copy_from_slice(&h.session.to_le_bytes());
+                        r[4..8].copy_from_slice(&0i32.to_le_bytes());
+                        assert!(send_all_blocking(fd, &ocdc_message(MSG_OPENED, 51, &r)));
+                    }
+                    MSG_FEED => {
+                        let pts = i64::from_le_bytes(p[0..8].try_into().unwrap());
+                        let stride = dec_w.div_ceil(64) * 64;
+                        let chroma_h = dec_h.div_ceil(2);
+                        let nbytes = (stride * (dec_h + chroma_h)) as usize;
+                        unsafe {
+                            ptr::write_bytes(pool_ptr, 0x42, (stride * dec_h) as usize);
+                            let uv_base = pool_ptr.add((stride * dec_h) as usize);
+                            for row in 0..chroma_h as usize {
+                                let dst = core::slice::from_raw_parts_mut(
+                                    uv_base.add(row * stride as usize),
+                                    stride as usize,
+                                );
+                                for pair in dst.chunks_exact_mut(2) {
+                                    pair[0] = 0x81;
+                                    pair[1] = 0x92;
+                                }
+                            }
+                        }
+                        let mut fm = [0u8; 44];
+                        fm[0..4].copy_from_slice(&0u32.to_le_bytes());
+                        fm[4..8].copy_from_slice(&(nbytes as u32).to_le_bytes());
+                        fm[8..16].copy_from_slice(&pts.to_le_bytes());
+                        fm[16..24].copy_from_slice(&0u64.to_le_bytes());
+                        fm[24..28].copy_from_slice(&0u32.to_le_bytes());
+                        fm[28..32].copy_from_slice(&800u32.to_le_bytes());
+                        fm[32..36].copy_from_slice(&dec_w.to_le_bytes());
+                        fm[36..40].copy_from_slice(&dec_h.to_le_bytes());
+                        fm[40..44].copy_from_slice(&stride.to_le_bytes());
+                        assert!(send_all_blocking(fd, &ocdc_message(MSG_FRAME, h.session, &fm)));
+                    }
+                    MSG_DRAIN => {
+                        assert!(send_all_blocking(fd, &ocdc_message(MSG_EOS, h.session, &[])));
+                    }
+                    MSG_RELEASE | MSG_RESTART | MSG_CLOSE => {}
+                    _ => {}
+                }
+            }
+            unsafe { libc::munmap(pool_ptr.cast(), pool_size) };
+            let _ = std::fs::remove_file(&path_owned);
+        });
+
+        let cpath = CString::new(path).unwrap();
+        set_socket(&cpath);
+        let handle = open_user_client(0).expect("open_user_client");
+
+        let req0 = MethodRequest {
+            selector: 0,
+            scalars: &[FIRST_SEND_BYTES],
+            struct_in: &[],
+            scalar_out_count: 3,
+            struct_out_cap: 0,
+            async_port: 0,
+            async_ref: [0; 8],
+            async_ref_count: 0,
+        };
+        let mut resp0 = MethodResponse::default();
+        assert_eq!(external_method(handle, &req0, &mut resp0), kIOReturnSuccess);
+        let send_addr = resp0.scalars[1];
+        let queue_addr = resp0.scalars[2];
+        assert_eq!(register_notification_port(handle, 0, 0x1007), kIOReturnSuccess);
+
+        let uuid = [0x88u8; 16];
+        let mut w_add = VtWriter::new(cc(b"+dec"), FLAG_REQUEST, &uuid, 1);
+        w_add.s32(cc(b",cod"), cc(b"hvc1") as i32);
+        send_guest_msg(handle, send_addr, &w_add.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
+
+        // Out-of-range odd dimensions are still rejected.
+        for (bad_w, bad_h) in [(95u16, 100u16), (4097u16, 1080u16)] {
+            let bad = build_image_desc(b"hvc1", bad_w, bad_h, b"hvcC", HVCC_MIRROR);
+            let mut w_bad = VtWriter::new(cc(b"dsta"), FLAG_REQUEST, &uuid, 2);
+            w_bad.para(cc(b",fds"), cc(b"=fds"), &bad);
+            send_guest_msg(handle, send_addr, &w_bad.into_bytes(), &[]);
+            assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(VT_UNSUPPORTED_FORMAT));
+        }
+
+        // Find My HEVC 1125x1100 (odd display width): host opens at even 1126x1100,
+        // Dpba keeps 1125x1100, dcan accepts 1125x1100, and NV12 copy preserves all 563 UV pairs.
+        let fds = build_image_desc(b"hvc1", 1125, 1100, b"hvcC", HVCC_MIRROR);
+        let mut w_sta = VtWriter::new(cc(b"dsta"), FLAG_REQUEST, &uuid, 3);
+        w_sta.para(cc(b",fds"), cc(b"=fds"), &fds);
+        send_guest_msg(handle, send_addr, &w_sta.into_bytes(), &[]);
+        let dpba = dequeue_guest(queue_addr);
+        assert_eq!(parse_vt_header(&dpba).unwrap().msg_type, cc(b"Dpba"));
+        let pba = find_param(&dpba, cc(b",pba")).unwrap();
+        let plist = PropertyList::parse(pba.value).unwrap();
+        let dict: Vec<_> = plist.dictionary().unwrap().collect();
+        let dpba_w = dict.iter().find(|(k, _)| *k == "Width").and_then(|(_, v)| plist.number(*v));
+        let dpba_h = dict.iter().find(|(k, _)| *k == "Height").and_then(|(_, v)| plist.number(*v));
+        assert_eq!(dpba_w, Some(1125.0));
+        assert_eq!(dpba_h, Some(1100.0));
+        let r_sta = dequeue_guest(queue_addr);
+        assert_eq!(param_s32(&r_sta, cc(b",err")), Some(0));
+
+        let mut w_can = VtWriter::new(cc(b"dcan"), FLAG_REQUEST, &uuid, 4);
+        w_can.para(cc(b",fds"), cc(b"=fds"), &fds);
+        send_guest_msg(handle, send_addr, &w_can.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",can")), Some(1));
+
+        let surf_id = 9125u32;
+        let bpr = 1280u64;
+        let y_bytes = bpr * 1100;
+        let uv_bytes = bpr * 550;
+        host_bridge::test_surfaces().lock().unwrap().insert(
+            surf_id,
+            host_bridge::TestSurface {
+                layout: SurfaceLayout {
+                    alloc_size: y_bytes + uv_bytes,
+                    pixel_format: cc(b"420v"),
+                    plane_count: 2,
+                    planes: [
+                        SurfacePlane { width: 1125, height: 1100, offset: 0, bytes_per_row: bpr },
+                        SurfacePlane { width: 563, height: 550, offset: y_bytes, bytes_per_row: bpr },
+                    ],
+                },
+                pixels: vec![0xeeu8; (y_bytes + uv_bytes) as usize],
+                seed: 0,
+                locks: 0,
+                unlocks: 0,
+            },
+        );
+
+        let mut sbuf = AtomOut::new(64);
+        let top = sbuf.begin(cc(b"sbuf"));
+        sbuf.leaf(cc(b"sdat"), &[0, 0, 0, 3, 0x26, 0x01, 0xaa]);
+        sbuf.end(top);
+        let mut w_frm = VtWriter::new(cc(b"dfrm"), FLAG_REQUEST, &uuid, 5);
+        w_frm.s64(cc(b",frm"), 701);
+        w_frm.para(cc(b",sbf"), cc(b"=sbf"), &sbuf.buf);
+        send_guest_msg(handle, send_addr, &w_frm.into_bytes(), &[]);
+
+        let mut r_frm = dequeue_guest(queue_addr);
+        let mut dbuf = dequeue_guest(queue_addr);
+        if parse_vt_header(&r_frm).unwrap().msg_type == cc(b"Dbuf") {
+            std::mem::swap(&mut r_frm, &mut dbuf);
+        }
+        assert_eq!(param_s32(&r_frm, cc(b",err")), Some(0));
+        let h_dbuf = parse_vt_header(&dbuf).unwrap();
+        let mut r_dbuf = VtWriter::new(cc(b"Dbuf"), FLAG_GUEST_REPLY, &uuid, h_dbuf.request);
+        r_dbuf.s32(cc(b",err"), 0);
+        r_dbuf.uuid(cc(b",uui"), &[0x33u8; 16]);
+        send_guest_msg(handle, send_addr, &r_dbuf.into_bytes(), &[surf_id]);
+
+        let demt = dequeue_guest(queue_addr);
+        let h_demt = parse_vt_header(&demt).unwrap();
+        assert_eq!(h_demt.msg_type, cc(b"Demt"));
+        assert_eq!(param_s32(&demt, cc(b",err")), Some(0));
+        let mut r_demt = VtWriter::new(cc(b"Demt"), FLAG_GUEST_REPLY, &uuid, h_demt.request);
+        r_demt.s32(cc(b",err"), 0);
+        send_guest_msg(handle, send_addr, &r_demt.into_bytes(), &[]);
+
+        {
+            let map = host_bridge::test_surfaces().lock().unwrap();
+            let s = map.get(&surf_id).unwrap();
+            // Luma copies exactly 1125 pixels per row and leaves row padding untouched.
+            assert!(s.pixels[0..1125].iter().all(|&b| b == 0x42));
+            assert_eq!(s.pixels[1125], 0xee);
+            let last_y = 1099 * bpr as usize;
+            assert!(s.pixels[last_y..last_y + 1125].iter().all(|&b| b == 0x42));
+            // Chroma copies all 563 interleaved Cb/Cr pairs (1126 bytes), including the final Cr byte.
+            let uv0 = y_bytes as usize;
+            assert_eq!(s.pixels[uv0 + 1124], 0x81);
+            assert_eq!(s.pixels[uv0 + 1125], 0x92);
+            assert_eq!(s.pixels[uv0 + 1126], 0xee);
+        }
+
+        // Odd width AND odd height (129x127) aligns both dimensions to even (130x128) on the host.
+        let fds_odd_both = build_image_desc(b"hvc1", 129, 127, b"hvcC", HVCC_MIRROR);
+        let mut w_sta2 = VtWriter::new(cc(b"dsta"), FLAG_REQUEST, &uuid, 6);
+        w_sta2.para(cc(b",fds"), cc(b"=fds"), &fds_odd_both);
+        send_guest_msg(handle, send_addr, &w_sta2.into_bytes(), &[]);
+        let dpba2 = dequeue_guest(queue_addr);
+        let pba2 = find_param(&dpba2, cc(b",pba")).unwrap();
+        let plist2 = PropertyList::parse(pba2.value).unwrap();
+        let dict2: Vec<_> = plist2.dictionary().unwrap().collect();
+        assert_eq!(dict2.iter().find(|(k, _)| *k == "Width").and_then(|(_, v)| plist2.number(*v)), Some(129.0));
+        assert_eq!(dict2.iter().find(|(k, _)| *k == "Height").and_then(|(_, v)| plist2.number(*v)), Some(127.0));
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
+
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
+        server.join().unwrap();
+        assert_eq!(*opened_dims.lock().unwrap(), vec![(1, 1126, 1100), (1, 130, 128)]);
     }
 }

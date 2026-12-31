@@ -12,7 +12,7 @@
 //! Standalone iKernel GSIs select that reader automatically for the latest boot.
 
 mod native;
-pub use native::pull as pull_native;
+pub use native::{pull as pull_native, pull_apple_account, pull_music_window};
 
 use crate::adb::{plain, Adb, BUSYBOX, STAGE};
 use crate::pull::ioslog_health;

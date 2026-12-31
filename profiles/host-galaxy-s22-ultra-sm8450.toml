@@ -1,0 +1,57 @@
+# Host profile for OneiOS on the Galaxy S22 Ultra (SM-S908*, Qualcomm SM8450 / Snapdragon 8 Gen 1).
+# Marks: [F] measured, [I] inferred, [U] unknown.
+# Baseline: SM-S908U1 / b0q / SM8450, 2026-12-15.
+
+[host]
+name = "galaxy-s22-ultra"
+label = "Galaxy S22 Ultra (SM-S908, SM8450)"
+models = ["SM-S908"]
+devices = ["b0q"]
+socs = ["SM8450"]
+platforms = ["taro"]
+takeover = true
+form = "bar"
+firmware = "S908U1UESAGZF3"
+kernel = "5.10.236-android12-9-31998796-abS908U1UESAGZF3"
+
+[cpu]
+topology = "a510-4 + a710-3 + x2-1"
+nvcpu_default = 8
+isa = "armv9.0"
+pac = true
+lse = true
+rcpc = true
+
+[memory]
+mem_total_gb = 10.9
+usable_gb = 10.0
+swap_gb = 0
+
+[gpu]
+chip_name = "Adreno 730"
+kgsl_device = "/dev/kgsl-3d0"
+dri_device = "/dev/dri/card0+renderD128"
+backend = "auto"
+udmabuf = "[F] kernel 5.10 non-GKI: /dev/udmabuf absent"
+
+[panel]
+native_resolution = "1440x3088"
+refresh_hz = 120
+fallback = "1440x3088@120"
+modes_hz = "120/96/60/48/30/24/10"
+corner_radius = "[U] not measured"
+
+[input]
+touch = "[F] sec_touchscreen"
+pen = "[F] sec_e-pen (enable pen=auto after touch works)"
+side_keys = "[F] gpio-keys / pmic_pwrkey / pmic_resin, never grabbed (volume up/down mapping [U])"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
+
+[risk]
+panic_on_rcu_stall = true
+softdog_soft_panic = true
+watchdog_stop_on_reboot = false
+note = "First boot: hosted + 2D path only. Watch RCU/softdog on 5.10."

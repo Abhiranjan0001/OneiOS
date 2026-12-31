@@ -2,6 +2,10 @@
 // Ported from brunostjohn/ios-on-switch-lmao (drivers/NativeKeyStoreEvents/AKSSelectors.h and
 // NativeKeyStoreEvents.cpp, BSD-2-Clause-Patent, commit 9f681c3358 / fdf962b832).
 // Included by OneiOSKeyStore.cpp and host unit tests (keystore/tests/selectors.cpp).
+// At AppleKeyStoreState 25b0619 the component answers 8/32 (lock), 31 (configuration DER), 40 (generation)
+// and 107 (SE support in RM) natively; OneiOS dispatch is reached for 23 (v8 bag UUID), 100/102/103/115
+// (bookkeeping and notify latch) and 139 (memento NotFound). Keeping the other cases in this table is harmless
+// and keeps the host selectors test exhaustive.
 
 namespace oneios_aks {
 

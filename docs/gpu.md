@@ -22,6 +22,32 @@ discrete hardware device and rejects CPU, virtual and known software drivers. Th
 live DRM link and the [hardware readiness message](../runtime/ikernel-gpuhost/PROTOCOL.md) before
 launching iKernel. Failure ends setup and the normal return path restores Android.
 
+The [Camera2 preview service](https://github.com/tiann/iDroid/commit/826e0b9e)
+uses the identity of the process that answered the Reims handshake. Closing
+the handshake socket leaves the preview available. If that process exits,
+IOKit stops advertising `AppleCamera/iDroidCamera` while the supervisor
+returns to Android. NativeMetal and sessions without a GPU host keep
+their existing discovery behavior. Host tests covered peer exit and registry
+lookup. The effect on a live camera session is unverified.
+
+**GPU not supported** means the current GPU and driver cannot supply the hardware Metal features
+the automatic profile requires. On the [Galaxy A34](https://github.com/akshaynexus/OneiOS/issues/614),
+the Mali-G68 MC4 driver lacked `shaderOutputLayer` and allowed 512 compute workgroup invocations
+where Metal2Vulkan requires 1024. The [Galaxy Tab A9](https://github.com/akshaynexus/OneiOS/issues/613)
+reported Vulkan 1.3 and still failed the check. A Vulkan version alone cannot establish support.
+
+OneiOS checks known models and codenames before setup. The automatic runtime profile also
+rejects the [Galaxy A07](https://github.com/akshaynexus/OneiOS/issues/620) (`SM-A075F`, `a07`)
+and [Galaxy A24](https://github.com/akshaynexus/OneiOS/issues/640) (`SM-A245F`, `a24`)
+before launching the GPU host. Other variants still get a hardware check.
+The runtime flags confirmed incompatibilities with `ONEIOS_GPU_UNSUPPORTED` while Android
+is still running. Follow [Mali support in #549](https://github.com/akshaynexus/OneiOS/issues/549)
+for these refusals. If a helper is missing or the check times out, investigate that error separately.
+
+On the [Snapdragon S22](s22.md#galaxy-s22-vulkan-checks), Android's Vulkan 1.1
+declaration describes the system driver. On SCG13 and SM-S9010 with matching SM8450 hardware the app
+defers to the live Metal check because iKernel can use the bundled Turnip driver.
+
 Check for `reims-vgpu: hardware Metal via Vulkan on`, `gpu-host: hardware Metal ready on @oneios-ikernel-gpu`
 and `ikernel: scanout: first flip committed`. A GPU node or a standalone self-test cannot prove a working
 guest display. On the Galaxy S25 Ultra (`SM-S938B`), a macOS iKernel boot reached the visible desktop; WindowServer
@@ -32,6 +58,13 @@ The native GSI scanout window reserves eight callback slots after the standard
 64-bit ANativeWindow operations. Unsupported vendor queries return `-ENOSYS`.
 The host layout test checks the callback offset and total size. An OEM loader
 calling these slots still needs validation on that device.
+
+`phone screenshot` requests one GPU readback from the native Reims SDR compositor.
+It works with compressed scanout buffers because Reims draws into a separate readback target.
+The CLI converts the returned BGRA8 pixels to an opaque sRGB PNG. The capture precedes
+DRM panel calibration and runs only when requested. See the [GPU host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#one-shot-screen-snapshot).
+On the Galaxy S24 Ultra (SM-S928B) with iOS 27.2.1, a 1440x3120 capture showed
+the blue Apple Account accent. The optimized host CLI saved the PNG in 1.44 seconds.
 
 ## Hosted XNU graphics
 **Hosted XNU default Metal runtime: `UniXNU/NativeMetal` (`NativeAdrenoMetalV2`, 2026-12-20).**
@@ -63,18 +96,43 @@ then starts `ikernel --gpu-engine nativemetal` without `ikernel-gpuhost`. `ikern
 and serves `NativeAdrenoABI` v2 (open type `0x4147`, tunnel magic `0x4E544E4C`) directly over
 `/dev/kgsl-3d0` with 32 GiB VBO headroom probing and zero-copy `/dev/udmabuf` IOSurface imports
 (parallel CPU shadow sync fallback for non-IOSurface buffers). Unsupported GPUs/models fall back
-automatically to `reims`. Proof lines on a phone boot:
+automatically to `reims`. Check the engine selection with
 `ikernel: gpu engine: nativemetal (Adreno 740|750, chip_id=0x...)` and
 `ikernel: gpu engine nativemetal ready (...)`, or
 `ikernel: gpu engine: nativemetal requested but unavailable (...); falling back to reims`.
-Host-tested only (not yet phone-booted).
+
+**NativeMetal display startup.** Both [Galaxy S24 Ultra #597](https://github.com/akshaynexus/OneiOS/issues/597)
+(Adreno 750, reported image 24B156) and [Galaxy S23 Ultra #598](https://github.com/akshaynexus/OneiOS/issues/598)
+(Adreno 740, reported image 24C69) reached engine readiness on v0.1.120. The crash stack runs through
+`oneiosInitBLControl` in the loaded Metal bundle and CoreBrightness's legacy `handleCADisplay:`
+path before the `context.display` assertion. iKernel now lets CoreBrightness select its own
+[window-server brightness path](../drivers/brightness/README.md#native-ikernel-display-discovery).
+The default remains `reims`.
+
+Host-tested only, not booted with the fix. Stage the updated `bin/ikernel` with the existing bundle.
+With `ikernel-gpu-engine=nativemetal`, check for `guest ready: first frame` with visible content
+and advancing `ikernel: panel frames` counts without a `backboardd` restart. Check the brightness
+slider, touch and return to One UI on both devices.
 
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.
 For a [bulk-only surface](../runtime/ikernel/PORTING.md#iosurface-attachment-publication),
 QuartzCore can copy an empty attachment dictionary before the first keyed
-write. The Rust IOSurface and IOKit host suites passed. Not booted.
+write. Native iKernel also parses, validates and returns
+`IOSurfacePlaneExtendedPixelsOn{Left,Right,Top,Bottom}` for planar and
+non-planar surfaces in the create and lookup replies (`+0x88..+0x94` per plane
+record, matching iDroid #2732 and #2838) so `videocodecd` and `ImageIO` keep
+the 8-pixel-aligned HEIC tile border padding across cross-process `IOSurface`
+lookup. The Rust IOSurface and IOKit host suites passed. Not booted.
+
+When Camera exports [panorama frames](https://github.com/tiann/iDroid/commit/27741987)
+under one write lock, each Mach port handoff advances the GPU host's generation
+for a clean in-place surface. The public seed changes on writable unlock. Pending
+device writes, downloads and releases keep their own ordering. The lock trap pins
+its mapping and backing even if the client releases it concurrently. Linux host
+tests covered successive exports, invalid requests, busy blocks and release races.
+The pinned Reims wire check passed. The guest `metalsurf --publish` case is unbooted.
 
 A NativeAdreno compositor's framebuffer (drawn by Adreno through KGSL, not by
 a Reims client) reaches the scanout through the GPU host's display: gpulink
@@ -121,6 +179,26 @@ pacing as the S24 Ultra. It bounds work before rendering when a previous
 frame is still queued. Event-bearing swaps keep their fence handling.
 Compare `SwapBegin` paced and timed-out counts, coalesced swaps and KMS
 intervals. Use `ikernel-swap-pacing=0` to restore unrestricted submission.
+
+When the GPU host is not showing the front buffer, a two-buffer compositor can
+need the front back before its next render fence can fire. Within 100 ms of a
+presentation attempt, the native swap worker can retire that front before waiting
+on superseded evented swaps. It requires a valid replacement layout, preserves
+fence order and notifies a reader that missed the front during retirement.
+Host scanout, blank barriers and ordinary unfenced swaps keep their existing path.
+
+For a cold foreground app, iKernel sends `FRAME_THREAD` kind 2 after any
+suspended start. The GPU host verifies the peer's main thread and requests
+ADPF headroom on the hint worker. The 100 ms guest minimum ends early once
+the new app supplies a measured frame. Requests are rate limited to one per
+100 ms. `ikernel-features=-frame-hint` suppresses the request.
+
+With HomeCores active, that app's main thread can use the faster cores in
+its current cpuset for up to 1.5 seconds. Clones and forked children retain
+the original mask. Explicit program affinity takes precedence. Disable
+this placement with `ikernel-features=-home-cores`. Thermal limits and
+the return guard stay in effect. Host tests cover these paths. Cold start
+latency on a phone remains unmeasured.
 
 **Astronomy.** The native GPU host translates AegirPoster's BGR10_XR_sRGB
 requests (555) to BGR10_XR (554) for texture descriptors, views and render
@@ -3371,15 +3449,15 @@ still accept `IOS_METALLIB`. The S24 Ultra boot exercised the installed renderer
 The new guest tests are host-built only. `metalrecord` uses CoreVideo to check both
 planes of a padded recording surface after a Metal store.
 
-### Native Android GPU port, 21 December 2026
+### Native Android GPU port, 26 December 2026
 
-The native GPU stack now follows the [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock).
-[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
-and [Metal2Vulkan e57bd01c](https://github.com/steelbrain/metal2vulkan/commit/e57bd01c3643bb89bf70814d7563ec0b1d899fa2)
+The native GPU stack now follows the [iDroid 1a7bdada lock](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/sources.lock).
+[Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)
+and [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a)
 build together. The [patch inventory](port-handoff/gpu-patches.md) records which Android
 changes moved upstream and which still apply after each manifest. The Vulkan shim now
 links the [adapter](https://github.com/tiann/iDroid/pull/1550), and the Turnip build
-takes iDroid's Gralloc fix before the eleven OneiOS Mesa patches.
+takes iDroid's Gralloc and autotune submission fixes before the eleven OneiOS Mesa patches.
 
 Check the Rust host against the exact Reims headers used by the guest and host library.
 
@@ -3719,7 +3797,7 @@ separate from the Mali ordering change in sibling patch 0029. Reims 0027 and 002
 diagnostic and copied host views.
 
 The December 21 rebase supersedes Metal 0034 (shader cache semantics 2493).
-OneiOS 0018 uses 2510 on top of iDroid b39c8ec7's 2509, invalidating stale pipeline refusals.
+OneiOS 0018 uses semantics 2533 and artifact format 649 after iDroid's 2532 and 648, invalidating stale pipeline refusals.
 Entry 88 includes the scaled-attribute regression previously carried as 0036.
 
 0035 preserves input support if the driver rejects the requested pitch after its format query succeeds.
@@ -3812,6 +3890,28 @@ after it for a `BGRA10_XR` fetch blend. Host-tested only, not booted. On the S26
 screens that showed swapped colours, then check XR content such as HDR photos, the Weather app and
 Lock Screen wallpapers on the S24 Ultra and the S25.
 
+### In-place colour reads and texture tests on Turnip
+
+Three translator patches cut fragment work on Turnip. Each has its own switch, read from the GPU
+host's environment, and is off unless a device row sets it.
+
+- [Userland 0010](../userland/metal/ikernel-patches/metal2vulkan/0010-skip-texture-tests-no-binding-needs.patch),
+  `METAL2VULKAN_PLAIN_TEXTURES=1`: a pipeline leaves out the extended-range and pixel-coordinate
+  tests when no texture or sampler the draw binds needs them.
+- [Userland 0011](../userland/metal/ikernel-patches/metal2vulkan/0011-read-a-colour-input-once.patch),
+  `METAL2VULKAN_FETCH_ONCE=1`: a pass's own colour is read once for the uses that read dominates.
+- [Userland 0012](../userland/metal/ikernel-patches/metal2vulkan/0012-order-every-pipeline-of-an-ordered-subpass.patch),
+  `METAL2VULKAN_RASTER_ORDER=all`: every pipeline of an ordered subpass is ordered, so only a
+  rendering's first in-place read waits on a barrier.
+- [Userland 0013](../userland/metal/ikernel-patches/metal2vulkan/0013-copy-linear-bgra-attachments-on-turnip.patch):
+  on the Adreno 730 with Turnip a BGRA8 render target that its own pass may read is drawn as an optimal image and copied,
+  not laid linear in place. Without it, iOS screenshots on the Galaxy S22 Ultra had red and blue exchanged
+  outside glass. This one has no setting. Other Turnip devices keep the linear image.
+
+The `galaxy-s22-ultra` row sets all three. On SM-S908U1 (Adreno 730, 1440x3088) they cut the mean GPU
+time of a heavy job by 6% in the Today View, 7% while opening apps and 8% while swiping, in an
+off, on, on, off run on 2026-12-20. That was on the previous translator base; this one is not measured.
+
 ### GPU role and utilization
 
 iKernel answers the IOGPU device client's background-role query (trap 13).
@@ -3858,7 +3958,7 @@ capture has no gesture markers to identify the shade precisely.
 Turnip advertises rasterization-order colour attachment access. The
 `unordered-fetch-within-draw` precision note also covers a shader's
 sampled fallback. An input read in an ordered subpass can still use the
-hardware ordering. [Metal 0041](../runtime/ikernel-gpuhost/patches/metal2vulkan/0041-track-ordered-input-writes-by-colour.patch)
+hardware ordering. [Upstream Metal2Vulkan](port-handoff/gpu-patches.md) now includes the behavior from local patch 0041. It
 uses the pipeline's colour write masks to avoid a barrier when foreground
 draws leave a backdrop untouched. A later read of the foreground still
 orders those writes. Loading a target, restarting rendering and sampling

@@ -474,10 +474,48 @@ fn baseband_disabled_reason(config: &Config, env_requested: bool) -> Option<&'st
 }
 
 fn native_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
-    enabled
-        && !simulated
-        && matches!(profile, "galaxy-s25-ultra" | "galaxy-s26-ultra")
-        && crate::session::native_cellular_host(profile, facts)
+    if !enabled || simulated {
+        return false;
+    }
+    match profile {
+        "galaxy-s25-ultra" | "galaxy-s26-ultra" => crate::session::native_cellular_host(profile, facts),
+        // #642: the inherited rmnet link had no DNS. Bind the actual data SIM
+        // via WDS instead of treating a leftover Android bearer as its uplink.
+        "auto" | "redmagic-11-pro-plus" => {
+            onebridges::hw::host_match(facts).is_some_and(|(host, _)| host.name == "redmagic-11-pro-plus")
+        }
+        "galaxy-s23-ultra" => {
+            facts.model.eq_ignore_ascii_case("SM-S918B")
+                && facts.device == "dm3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8550")
+        }
+        // iKernel's opt-in covers the SM-S928 family. Hosted XNU's automatic
+        // radio path in session::native_cellular_host remains SM-S928B only.
+        "galaxy-s24-ultra" => {
+            facts.model.get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case("SM-S928"))
+                && facts.device == "e3q"
+                && facts.soc_model.eq_ignore_ascii_case("SM8650")
+        }
+        _ => false,
+    }
+}
+
+fn pdn_profile(config: &Config) -> Option<&str> {
+    if config.wifi == crate::config::Wifi::Cell {
+        return None;
+    }
+    let profile = config
+        .host
+        .map(|host| host.0.name)
+        .or_else(|| (config.host_device.eq_ignore_ascii_case("auto") && config.require_metal).then_some("auto"))?;
+    // A baseband environment override alone must not take over the data connection of the phones
+    // that have native cellular off by default.
+    if matches!(profile, "auto" | "redmagic-11-pro-plus" | "galaxy-s23-ultra" | "galaxy-s24-ultra")
+        && config.native_cellular != Some(true)
+    {
+        return None;
+    }
+    Some(profile)
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
@@ -591,6 +629,12 @@ fn turnip_render_path(
         };
         env.push(format!("TU_DEBUG={preset}"));
     }
+}
+
+fn springboard_startup_guard(profile: &str, guest: GuestOs, boot_args: &str) -> bool {
+    profile == "galaxy-s25-fe"
+        && guest == GuestOs::Ios
+        && !crate::config::boot_arg_is_zero(boot_args, "oneios-s25-fe-boot-guard")
 }
 
 fn phone_ui_env(env: &mut Vec<String>, profile: &str, settings: &Settings) {
@@ -805,17 +849,16 @@ pub fn main(config: &Config) -> i32 {
         }
     }
     let baseband_sim = std::env::var("ONEIOS_BASEBAND_SIM").is_ok_and(|v| v == "1");
-    // Recheck the physical phone. A forced profile, saved property dump or
-    // inherited environment variable cannot enable cellular changes on the S24.
+    // Recheck the physical phone. A forced profile or saved property dump
+    // alone cannot authorize a host-managed bearer.
     let s25_pdn = !is_macos
         && cfg!(target_os = "android")
         && baseband_enabled
         && !baseband_sim
-        && config.wifi != crate::config::Wifi::Cell
         && !std::env::var("ONEIOS_S25_PDN").is_ok_and(|v| v == "0")
-        && config.host.as_ref().is_some_and(|host| {
+        && pdn_profile(config).is_some_and(|profile| {
             host_read("", "")
-                .is_ok_and(|physical| native_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
+                .is_ok_and(|physical| native_pdn_allowed(profile, &physical, baseband_enabled, baseband_sim))
         });
     // iOS's microphone (mic_link.rs): on by default; ONEIOS_IKERNEL_MIC=0 is the rollback (iOS then has no input).
     let mic_dir = if is_macos || std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") {
@@ -863,6 +906,7 @@ pub fn main(config: &Config) -> i32 {
         s26_slot_preferences_root: (s25_pdn
             && config.host.as_ref().is_some_and(|host| host.0.name == "galaxy-s26-ultra"))
         .then(|| s.root.clone()),
+        native_cellular_apn: config.native_cellular_apn.clone(),
         codec_socket: s.codec_socket(),
         carplay_enabled: !is_macos && (s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1")),
         carplay_socket: if is_macos { String::new() } else { s.carplay_socket() },
@@ -1180,6 +1224,15 @@ struct ChildrenPlan {
     layout: PanelLayout,
 }
 
+fn balanced_iphone_layout(profile: &str, resolution: crate::config::DisplayResolution) -> bool {
+    use crate::config::DisplayResolution;
+    match resolution {
+        DisplayResolution::Auto => profile == "galaxy-s25-ultra",
+        DisplayResolution::Balanced => true,
+        DisplayResolution::Native => false,
+    }
+}
+
 fn run_children(
     config: &Config,
     policy: &Policy,
@@ -1317,7 +1370,7 @@ fn run_children(
             }
         }
     }
-    let balanced_display = config.display_resolution == crate::config::DisplayResolution::Balanced;
+    let balanced_display = balanced_iphone_layout(profile, config.display_resolution);
     let mut argv = options::argv_for_guest_display_with_engine_and_balanced(
         s,
         layout.guest,
@@ -1372,6 +1425,8 @@ fn run_children(
     }
     features_env(&mut ik_env, s);
     phone_ui_env(&mut ik_env, profile, s);
+    let boot_guard = springboard_startup_guard(profile, guest_os, &config.boot_args);
+    set_env_var(&mut ik_env, "ONEIOS_S25_FE_BOOT_GUARD", if boot_guard { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     // AppleAuthStore compat switches reach the ikernel child (proc.rs shim injection, iokit/fairplay.rs) as env:
@@ -1382,6 +1437,16 @@ fn run_children(
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_APPLEID_COMPAT", if appleid_compat { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_FAIRPLAY", if fairplay_on { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_STORE_DOWNLOAD", if store_download { "1" } else { "0" });
+    // The Data store identity hosted board.rs puts on IODeviceTree:/arm-io/data-store (oneios,volume-uuid
+    // and oneios,sha256): native ikernel has no such node in its registry.bin, so pass it by environment for
+    // the native FairPlay identity root and AppleKeyStore deviceKey / bag UUID / ref keys.
+    if let Ok(Some(set)) = crate::imageset::ImageSet::load(&config.image) {
+        let seed = set.role("data-seed").map(|f| crate::imageset::hex(&f.sha256)).unwrap_or_default();
+        if !set.data_uuid.is_empty() && !seed.is_empty() {
+            set_env_var(&mut ik_env, "ONEIOS_DATASTORE_UUID", &set.data_uuid);
+            set_env_var(&mut ik_env, "ONEIOS_DATASTORE_SHA256", &seed);
+        }
+    }
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");
@@ -1434,6 +1499,11 @@ fn run_children(
         End::Stopped => {}
     }
     let n = supervisor::kill_all();
+    match super::vpn_routes::cleanup() {
+        Ok(0) => (),
+        Ok(count) => logi!("ikernel: removed {} private VPN routing rules", count),
+        Err(e) => loge!("ikernel: private VPN routing cleanup failed: {}", e),
+    }
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
     code
@@ -1446,10 +1516,12 @@ fn run_children(
 /// `width * 4` bytes per row, shearing e.g. `1080x2340` stride `4352` (`1088 * 4`) into ~17 diagonal bands (#584).
 /// Enabled automatically whenever `display::is_exynos_drm()` is true or the host row / environment sets
 /// `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1`; explicit `ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=0` disables it as a rollback.
-fn fb_width_from_pitch_enabled(is_macos: bool, row_env: &[&str], env_override: Option<&str>, exynos_drm: bool) -> bool {
-    if is_macos {
-        return false;
-    }
+fn fb_width_from_pitch_enabled(
+    _is_macos: bool,
+    row_env: &[&str],
+    env_override: Option<&str>,
+    exynos_drm: bool,
+) -> bool {
     match env_override {
         Some("0") => false,
         Some("1") => true,
@@ -1517,6 +1589,16 @@ mod tests {
     }
 
     #[test]
+    fn s25_ultra_uses_its_logical_canvas_without_overriding_native_panels() {
+        use crate::config::DisplayResolution::*;
+        for profile in ["galaxy-s24-ultra", "galaxy-s25-ultra", "galaxy-s25", "xiaomi-mi-a3", ""] {
+            assert_eq!(balanced_iphone_layout(profile, Auto), profile == "galaxy-s25-ultra");
+            assert!(!balanced_iphone_layout(profile, Native));
+            assert!(balanced_iphone_layout(profile, Balanced));
+        }
+    }
+
+    #[test]
     fn mi_a3_passes_native_phone_scale_separately_from_panel_ppi() {
         let panel = Panel { width: 720, height: 1560, hz: 60 };
         let mut s = options::Settings::default();
@@ -1577,7 +1659,138 @@ mod tests {
     }
 
     #[test]
-    fn host_pdn_is_exclusive_to_matched_native_s25_and_s26_ultra() {
+    fn automatic_pdn_requires_opted_in_physical_nx809j() {
+        let mut config = Config::default();
+        config.host_device = "auto".into();
+        config.require_metal = true;
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(true);
+        let profile = pdn_profile(&config).unwrap();
+        let mut facts = onebridges::hw::HostFacts {
+            model: "NX809J".into(),
+            device: "NX809J".into(),
+            platform: "canoe".into(),
+            soc_model: "SM8850".into(),
+            soc_manufacturer: "QTI".into(),
+            ..Default::default()
+        };
+        assert!(native_pdn_allowed(profile, &facts, true, false));
+        let named = onebridges::hw::host_match(&facts).unwrap().0.name;
+        assert_eq!(named, "redmagic-11-pro-plus");
+        assert!(native_pdn_allowed(named, &facts, true, false));
+        assert!(!native_pdn_allowed(named, &facts, false, false));
+        assert!(!native_pdn_allowed(named, &facts, true, true));
+        assert!(!native_pdn_allowed(profile, &facts, false, false));
+        assert!(!native_pdn_allowed(profile, &facts, true, true));
+        assert!(!native_pdn_allowed("galaxy-s26-ultra", &facts, true, false));
+        facts.device = "m3q".into();
+        assert!(!native_pdn_allowed(named, &facts, true, false));
+        assert!(!native_pdn_allowed(profile, &facts, true, false));
+        facts.device = "NX809J".into();
+        facts.soc_model = "SM8750".into();
+        assert!(!native_pdn_allowed(profile, &facts, true, false));
+        config.host_device = "none".into();
+        assert_eq!(pdn_profile(&config), None);
+        config.host = onebridges::hw::host_find(named).map(crate::config::Host);
+        config.session_mode = crate::config::SessionMode::Takeover;
+        assert_eq!(pdn_profile(&config), Some(named));
+        config.native_cellular = None;
+        assert!(baseband_enabled(&config, true));
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(false);
+        assert_eq!(pdn_profile(&config), None);
+    }
+
+    #[test]
+    fn host_pdn_requires_matched_opted_in_s23_ultra() {
+        let mut config = Config::default();
+        config.host = onebridges::hw::host_find("galaxy-s23-ultra").map(crate::config::Host);
+        config.session_mode = crate::config::SessionMode::Takeover;
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(false);
+        assert_eq!(pdn_profile(&config), None);
+        config.native_cellular = Some(true);
+        let profile = pdn_profile(&config).unwrap();
+        assert_eq!(profile, "galaxy-s23-ultra");
+        let good = onebridges::hw::HostFacts {
+            model: "SM-S918B".into(),
+            device: "dm3q".into(),
+            soc_model: "SM8550".into(),
+            ..Default::default()
+        };
+        assert!(native_pdn_allowed(profile, &good, true, false));
+        assert!(!native_pdn_allowed(profile, &good, false, false));
+        assert!(!native_pdn_allowed(profile, &good, true, true));
+        assert!(!native_pdn_allowed("galaxy-s25-ultra", &good, true, false));
+        for (model, device, soc) in
+            [("SM-S928B", "dm3q", "SM8550"), ("SM-S918B", "e3q", "SM8550"), ("SM-S918B", "dm3q", "SM8650")]
+        {
+            let facts = onebridges::hw::HostFacts {
+                model: model.into(),
+                device: device.into(),
+                soc_model: soc.into(),
+                ..Default::default()
+            };
+            assert!(!native_pdn_allowed(profile, &facts, true, false));
+        }
+    }
+
+    #[test]
+    fn host_pdn_requires_matched_opted_in_s24_ultra() {
+        let mut config = Config::new();
+        config.set("engine", "ikernel").unwrap();
+        config.set("host-device", "galaxy-s24-ultra").unwrap();
+        config.set("ikernel-root", "/nonexistent/oneios-test/ikernel-root").unwrap();
+        config.finish_with(&|| false).unwrap();
+        assert_eq!(config.session_mode, SessionMode::Takeover);
+        assert!(!baseband_enabled(&config, false));
+        assert!(baseband_enabled(&config, true));
+        assert_eq!(pdn_profile(&config), None);
+        config.set("native-cellular", "0").unwrap();
+        assert!(!baseband_enabled(&config, true));
+        assert_eq!(pdn_profile(&config), None);
+        config.set("native-cellular", "1").unwrap();
+        let enabled = baseband_enabled(&config, false);
+        assert!(enabled);
+        let profile = pdn_profile(&config).unwrap();
+        assert_eq!(profile, "galaxy-s24-ultra");
+        for model in ["SM-S928B", "SM-S928U", "SM-S928U1", "SM-S928W", "SM-S928N", "SM-S9280"] {
+            let good = onebridges::hw::HostFacts {
+                model: model.into(),
+                device: "e3q".into(),
+                soc_model: "SM8650".into(),
+                ..Default::default()
+            };
+            assert_eq!(onebridges::hw::host_match(&good).unwrap().0.name, profile);
+            assert!(native_pdn_allowed(profile, &good, enabled, false));
+            assert!(!native_pdn_allowed(profile, &good, false, false));
+            assert!(!native_pdn_allowed(profile, &good, true, true));
+            assert!(!native_pdn_allowed("galaxy-s25-ultra", &good, true, false));
+        }
+        for (model, device, soc) in [
+            ("SM-S918B", "e3q", "SM8650"),
+            ("SM-S928B", "dm3q", "SM8650"),
+            ("SM-S928B", "e3q", "SM8550"),
+            ("", "e3q", "SM8650"),
+            ("SM-S928B", "", "SM8650"),
+            ("SM-S928B", "e3q", ""),
+        ] {
+            let facts = onebridges::hw::HostFacts {
+                model: model.into(),
+                device: device.into(),
+                soc_model: soc.into(),
+                ..Default::default()
+            };
+            assert!(!native_pdn_allowed(profile, &facts, true, false));
+        }
+        config.set("wifi", "cell").unwrap();
+        assert_eq!(pdn_profile(&config), None);
+        config.set("session-mode", "hosted").unwrap();
+        assert!(!baseband_enabled(&config, true));
+    }
+
+    #[test]
+    fn host_pdn_checks_matched_native_s25_and_s26_ultra() {
         let mut facts = onebridges::hw::HostFacts {
             model: "SM-S938B".into(),
             device: "pa3q".into(),
@@ -2178,6 +2391,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_s25_fe_ios_profile_requests_springboard_startup_recovery() {
+        assert!(springboard_startup_guard("galaxy-s25-fe", GuestOs::Ios, ""));
+        assert!(!springboard_startup_guard("galaxy-s25-fe", GuestOs::Ios, "oneios-s25-fe-boot-guard=0"));
+        assert!(!springboard_startup_guard("galaxy-s25-fe", GuestOs::MacOs, ""));
+        for profile in ["", "auto", "galaxy-s24-exynos", "galaxy-s24-ultra", "galaxy-s25-ultra"] {
+            assert!(!springboard_startup_guard(profile, GuestOs::Ios, "oneios-s25-fe-boot-guard=1"));
+        }
+    }
+
+    #[test]
     fn xclipse_and_adreno_keep_backboardd_on_gpu_while_mali_uses_small_floor() {
         use onebridges::hw::treble::GpuAccel;
         assert!(gpu_runs_window_server(&GpuAccel::KgslAdreno, "galaxy-s24-ultra"));
@@ -2213,7 +2436,8 @@ mod tests {
         // Qualcomm msm_drm (e.g. Galaxy S24 Ultra) and other non-Exynos hosts stay untouched.
         assert!(!fb_width_from_pitch_enabled(false, &[], None, false));
 
-        // macOS guest path stays unchanged.
-        assert!(!fb_width_from_pitch_enabled(true, &["ONEIOS_SCANOUT_FB_WIDTH_FROM_PITCH=1"], Some("1"), true));
+        // macOS uses the same panel-shaped scanout buffers, so it follows the same rule.
+        assert!(fb_width_from_pitch_enabled(true, &[], None, true));
+        assert!(!fb_width_from_pitch_enabled(true, &[], Some("0"), true));
     }
 }

@@ -23,7 +23,14 @@ struct State {
     frames: u64,
     /// made while the guest had no buffer posted
     dropped: u64,
+    /// shutter to the guest's buffer over the last window of frames, logged each `LOG_EVERY`
+    delay_sum_ns: u64,
+    delay_max_ns: u64,
+    window: u64,
 }
+
+/// Frames per latency line in the log.
+const LOG_EVERY: u64 = 150;
 
 /// The device model (`cam_state`).
 pub struct CameraDevice {
@@ -63,13 +70,36 @@ impl CameraDevice {
                     // the guest gets it empty and posts it again.
                     Err(ReadError::Again) => frame = empty,
                     Err(e) => frame = OcFrame { status: e.errno() as u32, ..empty },
-                    Ok(()) => self.state.borrow_mut().frames += 1,
+                    Ok(()) => self.note_delivered(frame.timestamp_ns),
                 }
             }
             part.write_at(0, frame.as_bytes());
             written = OC_FRAME_DATA + frame.bytes;
         }
         dev.push(OC_QUEUE_FRAME, head, written);
+    }
+
+    /// Counts a frame handed to the guest and, every `LOG_EVERY` frames, logs how late it was against the sensor's
+    /// shutter (CLOCK_BOOTTIME) and how many the guest had no buffer for.
+    fn note_delivered(&self, shutter_ns: u64) {
+        let mut s = self.state.borrow_mut();
+        s.frames += 1;
+        let late = crate::util::boottime_ns().saturating_sub(shutter_ns);
+        if shutter_ns != 0 && late < 2_000_000_000 {
+            s.delay_sum_ns += late;
+            s.delay_max_ns = s.delay_max_ns.max(late);
+            s.window += 1;
+        }
+        if s.window >= LOG_EVERY {
+            crate::cam_log!(
+                "camera: guest delivery latency (shutter to the guest's buffer) avg {:.1} ms, worst {:.1} ms over {} frames; {} frames found no guest buffer so far",
+                s.delay_sum_ns as f64 / s.window as f64 / 1e6,
+                s.delay_max_ns as f64 / 1e6,
+                s.window,
+                s.dropped
+            );
+            (s.delay_sum_ns, s.delay_max_ns, s.window) = (0, 0, 0);
+        }
     }
 
     /// The bridge's events, on its thread.

@@ -27,6 +27,13 @@ use crate::{
     trap, vm,
 };
 
+mod memory;
+mod retention;
+mod spawn;
+pub(crate) use memory::{
+    control as memorystatus_control, dirty_control, GET_PRIORITY_LIST as MEMORYSTATUS_GET_PRIORITY_LIST,
+};
+
 const kMaxProcs: usize = 512;
 
 /// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
@@ -114,6 +121,7 @@ pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GI
 /// for every caller, persona(2) and the task's bank voucher alike.
 pub const kNoPersona: u32 = 0xffffffff;
 pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
+pub const kMobilePersona: u32 = 1000;
 
 /// Process metadata for KERN_PROC_PID and proc_info, read in one table lookup.
 /// An exited one stays in the table until its parent reaps it.
@@ -184,7 +192,18 @@ pub fn owns_exit(tid: u32) -> bool {
     EXIT_OWNER.load(Ordering::Acquire) == tid
 }
 
-fn fork_guest() -> libc::pid_t {
+fn fork_guest(child_pid: i32) -> libc::pid_t {
+    fork_guest_inner(child_pid, false)
+}
+
+fn fork_guest_inner(child_pid: i32, inherit_segments: bool) -> libc::pid_t {
+    crate::loader::readahead::before_fork();
+    // Spawn replaces the inherited VM immediately. Only fork duplicates
+    // the caller's System V attachments in the guest table.
+    let Some(_segments) = crate::sysv_shm::before_fork(inherit_segments.then_some(child_pid)) else {
+        set_errno(libc::ENOMEM);
+        return -1;
+    };
     // AIO submission can check a descriptor under the torch lock. Acquire
     // the queue first here too, before taking the per-driver fork locks.
     let aio = crate::bsd_aio::before_fork();
@@ -197,15 +216,19 @@ fn fork_guest() -> libc::pid_t {
     hostlink::volume_before_fork();
     torch::before_fork();
     hostlink::torch_before_fork();
-    trap::necp_before_fork();
+    trap::necp_before_fork(child_pid);
     let native_adreno = crate::native_adreno::before_fork();
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    let fsevents = crate::fsevents::before_fork();
+    crate::bsd_net::utun::before_fork();
     // Snapshot branch sites, RX permissions and their shared-cache pools together.
     let patches = crate::loader::PacgaLockGuard::lock();
     let (child, saved_errno) = aio.fork();
     drop(patches);
+    crate::bsd_net::utun::after_fork(child == 0);
+    fsevents.after_fork(child == 0);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);
@@ -216,6 +239,7 @@ fn fork_guest() -> libc::pid_t {
         // host fork. Reset before any helper can take a shared lock.
         EXIT_OWNER.store(0, Ordering::Relaxed);
         shm::reset_after_fork();
+        crate::loader::readahead::after_fork_child();
     }
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
@@ -226,6 +250,9 @@ fn fork_guest() -> libc::pid_t {
     crate::baseband::after_fork(child == 0);
     battery::after_fork(child == 0);
     crate::bsd::exec_pipes::after_fork(pipes, child == 0);
+    if child < 0 && inherit_segments {
+        crate::sysv_shm::release(child_pid);
+    }
     if child == 0 {
         // fork does not pass memory locks on; a guest exec keeps them (it stays in this host process).
         g_ram_locked.store(false, Ordering::Relaxed);
@@ -434,10 +461,14 @@ struct Proc {
     host_pid: i32,
     host_pgid: i32,
     task: i32,
+    dyld_info: (u64, u64), // address and size of this task's dyld image info
+    dyld_info_final: bool,
     status: i32,
     kill_request: KillRequest, // pending until waitid confirms SIGKILL, cleared with the slot
     suspend_count: AtomicI32,  // > 0: held before entering guest code
     suspend_seq: AtomicU32,
+    held_since: AtomicI64, // RunningBoard pid_suspend is independent of START_SUSPENDED
+    hold_seq: AtomicU32,
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
     // Its process watcher sleeps on this word, but for slot 0's, which sleeps on the table's: see Wakes.
@@ -458,9 +489,10 @@ struct Proc {
     sandbox_bypass: AtomicBool,
     child_exited: AtomicU32, // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX],
+    container_from_env: bool, // HOME hint only, guarded by the process table lock
     pending_container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX], // targeted, never inherited
-    coalition_id: [u64; 2],                                    // resource (0) and jetsam (1) coalition ids (inherited)
-    task_role: i32,                          // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
+    coalition_id: [u64; 2],   // resource (0) and jetsam (1) coalition ids (inherited)
+    task_role: i32,           // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
     task_suppression: TaskSuppressionPolicy, // TASK_SUPPRESSION_POLICY (macOS); reset on exec
     tcp_rx_bytes: AtomicU64,
     tcp_tx_bytes: AtomicU64,
@@ -470,8 +502,8 @@ struct Proc {
     udp_tx_bytes: AtomicU64,
     udp_rx_packets: AtomicU64,
     udp_tx_packets: AtomicU64,
-    jetsam_band: i16,
-    jetsam_assigned: bool,
+    dirty: memory::Dirty,
+    memstat: memory::Status,
     memorystatus_entitled: bool,
     // com.apple.private.persona-mgmt: may spawn into a persona (XNU's PERSONA_MGMT_ENTITLEMENT).
     persona_entitled: bool,
@@ -503,6 +535,7 @@ struct Table {
     backboard_input: AtomicU32,     // 1 once backboardd opened a HID service
     backboard_swaps: AtomicU32,     // 1 once backboardd's swap worker published readiness
     backboard_restarted: AtomicU32, // 1 once startup hang recovery has claimed its single restart
+    springboard_guard: AtomicU32,   // one claim per native session, shared by launchd and all its children
     stack_logs: AtomicU32,          // bumped when a thread asked for its stack has logged it
     events: AtomicU32,              // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],        // shared kernel objects other modules keep (by name below)
@@ -675,6 +708,7 @@ unsafe fn take_task(p: *mut Proc) -> c_int {
     // SAFETY: caller holds g->lock and p is a valid Proc slot.
     unsafe {
         crate::sysv_sem::release((*p).pid); // SEM_UNDO of a process that was killed
+        crate::sysv_shm::release((*p).pid);
         if (*p).task_gone {
             return -1;
         }
@@ -739,6 +773,8 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
             (*s).args = args;
             set_comm(s, path);
             (*s).uuid = uuid;
+            (*s).dyld_info = (0, 0);
+            (*s).dyld_info_final = false;
             (*s).memorystatus_entitled = entitled;
             (*s).persona_entitled = persona_entitled;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
@@ -1010,10 +1046,19 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 // /usr/local/lib/liboneios-ultra-island.dylib. Inject it cleanly at spawn/exec time whenever the
 // dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
+const kVpnAuthDylibPath: &CStr = c"/usr/local/lib/liboneios-vpn-auth.dylib";
+const kBootGuardPath: &CStr = c"/usr/local/lib/liboneios-boot-guard.dylib";
+const kPasscodeDylibPath: &CStr = c"/usr/local/lib/liboneios-passcode.dylib";
+const kFaceIdDylibPath: &CStr = c"/usr/local/lib/liboneios-faceid.dylib";
+const STATUS_BAR_PATH: &CStr = c"/usr/libexec/idroid-status-bar.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
+// SpringBoard can load Ultra Island, the startup guard and the passcode shim together.
+const kServiceDylibSlots: usize = 4;
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
+static HAVE_PASSCODE: AtomicBool = AtomicBool::new(false);
+static HAVE_FACE_ID: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 static NATIVE_SAPD: AtomicBool = AtomicBool::new(false);
@@ -1064,6 +1109,8 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
         | b"/Applications/Music.app/Music"
+        // iOS 27.3 (24C69) has accountsd at the framework's root; App Store sign-in is signed inside it.
+        | b"/System/Library/Frameworks/Accounts.framework/accountsd"
         | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
         | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
         | b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd"
@@ -1117,7 +1164,7 @@ fn classify_service_dylibs(
     sapd_on: bool,
     compat_on: bool,
     avail: CompatAvail,
-    out: &mut [&'static [u8]; 2],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
 ) -> usize {
     let mut n = 0usize;
     if sapd_on && is_system_guest_binary(path) {
@@ -1155,10 +1202,15 @@ fn classify_service_dylibs(
                     | b"calaccessd"
                     | b"com.apple.sbd"
                     | b"ProtectedCloudKeySyncing"
+                    | b"TrustedPeersHelper"
                     | b"ckdiscretionaryd"
                     | b"fileproviderd"
                     | b"apsd"
                     | b"identityservicesd"
+                    // Find My / AirPods MagicPairing keychain sync
+                    | b"searchpartyd"
+                    | b"audioaccessoryd"
+                    | b"cloudpaird"
                     // App Store / StoreKit / AMS / FairPlay installd / Passwords (hosted 0124 + 0136 parity)
                     | b"appstored"
                     | b"itunesstored"
@@ -1167,6 +1219,7 @@ fn classify_service_dylibs(
                     | b"amsengagementd"
                     | b"storekitd"
                     | b"AppStore"
+                    | b"Music"
                     | b"Stocks"
                     | b"StocksWidget"
                     | b"installd"
@@ -1210,7 +1263,208 @@ fn classify_service_dylibs(
     0
 }
 
-fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
+/// Core system infrastructure daemons that never participate in Apple Account / Store / Media
+/// framework flows and must stay untouched by on-demand Mach-O compat scanning.
+fn is_core_compat_excluded(leaf: &[u8]) -> bool {
+    matches!(
+        leaf,
+        b"launchd"
+            | b"xpcproxy"
+            | b"SpringBoard"
+            | b"backboardd"
+            | b"runningboardd"
+            | b"logd"
+            | b"syslogd"
+            | b"securityd"
+            | b"tccd"
+            | b"audiomxd"
+            | b"mediaplaybackd"
+            | b"mediaparserd"
+            | b"videocodecd"
+            | b"cameracaptured"
+            | b"bluetoothd"
+            | b"wifid"
+            | b"configd"
+            | b"mDNSResponder"
+            | b"CommCenter"
+            | b"powerd"
+            | b"timed"
+            | b"distnoted"
+            | b"UserEventAgent"
+            | b"containermanagerd"
+            | b"lsd"
+            | b"pkd"
+            | b"locationd"
+            | b"fairplayd.H2"
+            | b"sapd-ios"
+            | b"oneios-anisetted"
+            | b"oneios-fairplayd"
+    )
+}
+
+/// Classifies a Mach-O `LC_LOAD_*DYLIB` path into `(needs_mescal, needs_appleid)` for on-demand
+/// injection of `libhakios-mescal.dylib` and `liboneios-appleid.dylib` into any Apple system app
+/// or daemon that links Store / Media / Account / iCloud / Find My / AirPods frameworks.
+fn classify_framework_dep(dep: &[u8]) -> (bool, bool) {
+    // Store / Media / Commerce frameworks (direct or umbrella): need Mescal + AppleID store alignment.
+    const STORE_FRAMEWORKS: &[&[u8]] = &[
+        b"/AppleMediaServices.framework/",
+        b"/AppleMediaServicesUI.framework/",
+        b"/AppleMediaServicesKitInternal.framework/",
+        b"/AppleMediaServicesDynamic.framework/",
+        b"/iTunesCloud.framework/",
+        b"/iTunesStore.framework/",
+        b"/StoreServices.framework/",
+        b"/StoreKit.framework/",
+        b"/AppStoreDaemon.framework/",
+        b"/AppStoreComponents.framework/",
+        b"/AppStoreKit.framework/",
+        b"/MediaPlaybackCore.framework/",
+        b"/MusicLibrary.framework/",
+        b"/MusicCoreUI.framework/",
+        b"/PodcastsFoundation.framework/",
+        b"/VideosUI.framework/",
+        b"/VideosUICore.framework/",
+        b"/BookLibrary.framework/",
+        b"/BookLibraryCore.framework/",
+        b"/NewsCore.framework/",
+        b"/Seymour",
+        b"/WeatherKit.framework/",
+        b"/StocksKit.framework/",
+        b"/JetEngine.framework/",
+    ];
+    for fw in STORE_FRAMEWORKS {
+        if dep.windows(fw.len()).any(|w| w == *fw) {
+            return (true, true);
+        }
+    }
+    // Account / Auth / iCloud / Keychain / Find My / AirPods MagicPairing frameworks: need AppleID compat.
+    const ACCOUNT_FRAMEWORKS: &[&[u8]] = &[
+        b"/AuthKit.framework/",
+        b"/AuthKitUI.framework/",
+        b"/Accounts.framework/",
+        b"/AccountsUI.framework/",
+        b"/AccountsDaemon.framework/",
+        b"/AppleAccount.framework/",
+        b"/AppleAccountUI.framework/",
+        b"/CoreCDP.framework/",
+        b"/CoreCDPUI.framework/",
+        b"/CloudKit.framework/",
+        b"/ProtectedCloudStorage.framework/",
+        b"/CloudDocs.framework/",
+        b"/CloudPhotoLibrary.framework/",
+        b"/ApplePushService.framework/",
+        b"/IDS.framework/",
+        b"/FindMy",
+        b"/SPOwner.framework/",
+        b"/SearchParty",
+        b"/AudioAccessoryServices.framework/",
+        b"/PasswordManagerUI.framework/",
+    ];
+    for fw in ACCOUNT_FRAMEWORKS {
+        if dep.windows(fw.len()).any(|w| w == *fw) {
+            return (false, true);
+        }
+    }
+    (false, false)
+}
+
+/// Inspects a 64-bit ARM64 Mach-O (thin or fat) header's load commands for Store/Media/Account
+/// framework dependencies and returns `(needs_mescal, needs_appleid)`. Pure; reads only `buf`.
+fn detect_macho_compat_needs(buf: &[u8]) -> (bool, bool) {
+    use crate::macho;
+
+    let slice = if buf.len() >= 8 {
+        let magic = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if magic == 0xCAFE_BABE {
+            let nfat = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            let mut found = None;
+            for i in 0..nfat.min(16) {
+                let off = 8 + i * 20;
+                let Some(ent) = buf.get(off..off + 20) else { break };
+                let cputype = u32::from_be_bytes([ent[0], ent[1], ent[2], ent[3]]);
+                let file_off = u32::from_be_bytes([ent[8], ent[9], ent[10], ent[11]]) as usize;
+                if cputype == macho::kCpuTypeArm64 {
+                    found = buf.get(file_off..);
+                    break;
+                }
+            }
+            match found {
+                Some(s) => s,
+                None => return (false, false),
+            }
+        } else {
+            buf
+        }
+    } else {
+        return (false, false);
+    };
+
+    if slice.len() < macho::kHeaderSize as usize {
+        return (false, false);
+    }
+    let h = macho::parse_header(slice);
+    if h.magic != macho::kMagic64 || h.cputype != macho::kCpuTypeArm64 {
+        return (false, false);
+    }
+    let cmds = &slice[macho::kHeaderSize as usize..];
+    let limit = (h.sizeofcmds as usize).min(cmds.len()) as u32;
+    let mut off = 0u32;
+    let mut needs_mescal = false;
+    let mut needs_appleid = false;
+    for _ in 0..h.ncmds.min(4096) {
+        let mut cmd = 0u32;
+        let sz = macho::command_at(cmds, limit, off, &mut cmd);
+        if sz == 0 {
+            break;
+        }
+        // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB.
+        if matches!(cmd, 0x0c | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023) && sz >= 24 {
+            let entry = &cmds[off as usize..(off + sz) as usize];
+            let name_off = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            if name_off >= 24 && name_off < entry.len() {
+                let tail = &entry[name_off..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                let (m, a) = classify_framework_dep(&tail[..end]);
+                needs_mescal |= m;
+                needs_appleid |= a;
+                if needs_mescal && needs_appleid {
+                    break;
+                }
+            }
+        }
+        off += sz;
+    }
+    (needs_mescal, needs_appleid)
+}
+
+/// Reads up to 64 KiB of a system guest binary's Mach-O header/load commands to determine
+/// on-demand Mescal / AppleID shim injection without hardcoding every Apple app.
+fn probe_macho_compat_needs(program: &CStr) -> (bool, bool) {
+    let mut hp = [0u8; path::kMax];
+    if path::resolve(program, true, &mut hp, None, None) != 0 {
+        return (false, false);
+    }
+    // SAFETY: hp is NUL-terminated by path::resolve.
+    let fd = unsafe { libc::open(hp.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return (false, false);
+    }
+    let mut buf = [0u8; 65536];
+    let mut got = 0usize;
+    while got < buf.len() {
+        // SAFETY: fd is open and buf[got..] is valid writable memory.
+        let r = unsafe { libc::read(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if r <= 0 {
+            break;
+        }
+        got += r as usize;
+    }
+    unsafe { libc::close(fd) };
+    detect_macho_compat_needs(&buf[..got])
+}
+
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
     let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
@@ -1226,9 +1480,103 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
         camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
         ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
     };
-    let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    let mut n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    // On-demand Mach-O dependency scan for any Apple system app/daemon not already fully covered
+    // by the fast path (e.g., Podcasts, AppleTV, Books, News, Fitness, Maps, Freeform, Mail, FindMy,
+    // Notes, Reminders, Home, Health, and Store/Auth view services).
+    if sapd_on && is_system_guest_binary(path) && !is_core_compat_excluded(program_base(path)) {
+        let has_mescal = out[..n].contains(&kMescalDylibPath.to_bytes());
+        let has_appleid = out[..n].contains(&kAppleIdDylibPath.to_bytes());
+        let want_more_mescal = avail.mescal && !has_mescal;
+        let want_more_appleid = avail.appleid && !has_appleid;
+        if (want_more_mescal || want_more_appleid) && n < out.len() {
+            let (needs_mescal, needs_appleid) = probe_macho_compat_needs(program);
+            if needs_mescal && want_more_mescal && n < out.len() {
+                out[n] = kMescalDylibPath.to_bytes();
+                n += 1;
+            }
+            if needs_appleid && want_more_appleid && n < out.len() {
+                out[n] = kAppleIdDylibPath.to_bytes();
+                n += 1;
+            }
+        }
+    }
+    // nehelper needs the VPN authentication shim independently of Apple ID compatibility.
+    if path == b"/usr/libexec/nehelper" && n < out.len() {
+        if let Some(shim) = wants_vpn_auth_dylib(path, guest_regular_file_exists(kVpnAuthDylibPath)) {
+            out[n] = shim;
+            n += 1;
+        }
+    }
     if sapd_on && n != 0 && out[0] != kCameraZoomDylibPath.to_bytes() && out[0] != kUltraIslandDylibPath.to_bytes() {
         logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
+    }
+    if path == crate::home_cores::kSpringBoard && n < out.len() {
+        // SAFETY: the shared process table lives until the end of the native session.
+        if let Some(t) = unsafe { table_ptr().as_ref() } {
+            if t.springboard_guard.load(Ordering::Relaxed) != 0
+                && claim_springboard_guard(&t.springboard_guard, path, identity::get().os_build())
+            {
+                out[n] = kBootGuardPath.to_bytes();
+                n += 1;
+                logf!("ikernel: S25 FE: arming SpringBoard startup guard once (24C69)");
+            }
+        }
+    }
+    n
+}
+
+fn wants_passcode_dylib(path: &[u8], installed: bool) -> Option<&'static [u8]> {
+    (installed
+        && matches!(
+            strip_cryptex_prefix(path),
+            crate::home_cores::kSpringBoard | b"/Applications/Preferences.app/Preferences"
+        ))
+    .then_some(kPasscodeDylibPath.to_bytes())
+}
+
+fn claim_springboard_guard(ticket: &AtomicU32, program: &[u8], build: &CStr) -> bool {
+    program == crate::home_cores::kSpringBoard
+        && build == c"24C69"
+        && ticket.compare_exchange(1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok()
+}
+
+fn wants_vpn_auth_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && path == b"/usr/libexec/nehelper").then_some(kVpnAuthDylibPath.to_bytes())
+}
+
+fn status_bar_selected(path: &[u8], notch: bool, scale: u32, explicit: bool) -> bool {
+    path == crate::home_cores::kSpringBoard && notch && scale == 2 && !explicit
+}
+
+fn image_dylibs(
+    program: &CStr,
+    env: &[CString],
+    added: &[*const c_char],
+    out: &mut [&'static [u8]; kServiceDylibSlots],
+) -> usize {
+    let path = program.to_bytes();
+    let mut n = service_dylibs(program, out);
+    // Resolve the profile before appending optional UI libraries.
+    if n == 0 && path == crate::home_cores::kSpringBoard {
+        let explicit =
+            env_has_key(added, kDyldInsertPrefix) || env.iter().any(|s| s.to_bytes().starts_with(kDyldInsertPrefix));
+        if status_bar_selected(path, crate::iokit::phone_notch(), identity::display_scale(), explicit)
+            && guest_regular_file_exists(STATUS_BAR_PATH)
+        {
+            out[0] = STATUS_BAR_PATH.to_bytes();
+            n = 1;
+        }
+    }
+    if n < out.len() {
+        if let Some(shim) = wants_passcode_dylib(path, HAVE_PASSCODE.load(Ordering::Relaxed)) {
+            out[n] = shim;
+            n += 1;
+            if n < out.len() && HAVE_FACE_ID.load(Ordering::Relaxed) {
+                out[n] = kFaceIdDylibPath.to_bytes();
+                n += 1;
+            }
+        }
     }
     n
 }
@@ -1347,31 +1695,23 @@ unsafe fn find_env_value(envp: *mut *mut c_char, key_eq: &[u8]) -> Option<*const
     None
 }
 
-/// Copies a NULL-terminated guest string array into the host heap.
-/// `extra`: strings appended to the copy (--guest-env, for every program's environment).
-unsafe fn copy_strings(arr: u64, extra: &[*const c_char]) -> *mut *mut c_char {
-    // SAFETY: forwarded with no dylib insertion.
+/// Append host-provided values to a checked snapshot of the guest strings.
+unsafe fn copy_strings(arr: &[CString], extra: &[*const c_char]) -> *mut *mut c_char {
+    // SAFETY: extra contains live host strings.
     unsafe { copy_env_strings(arr, extra, &[]) }
 }
 
-/// Like `copy_strings`, additionally preserving explicit guest `CA_DISABLE_APT=` overrides and
-/// merging optional `DYLD_INSERT_LIBRARIES` paths without shadowing existing entries.
-unsafe fn copy_env_strings(arr: u64, extra: &[*const c_char], insert_dylibs: &[&[u8]]) -> *mut *mut c_char {
-    let v = arr as *const u64;
-    let mut n = 0usize;
-    // SAFETY: v is null or a NUL-terminated array of guest string pointers.
+/// Preserve explicit guest CA_DISABLE_APT and merge existing library paths.
+unsafe fn copy_env_strings(arr: &[CString], extra: &[*const c_char], insert_dylibs: &[&[u8]]) -> *mut *mut c_char {
+    let n = arr.len();
+    // SAFETY: the snapshot owns each string for the duration of the copy.
     unsafe {
-        if !v.is_null() {
-            while *v.add(n) != 0 {
-                n += 1;
-            }
-        }
         let extra_cap = extra.len() + insert_dylibs.len();
         let r = libc::calloc(n + extra_cap + 1, core::mem::size_of::<*mut c_char>()).cast::<*mut c_char>();
         let mut out_len = 0usize;
         let mut guest_has_ca_disable_apt = false;
-        for i in 0..n {
-            let src = (*v.add(i)) as *const c_char;
+        for item in arr {
+            let src = item.as_ptr();
             if CStr::from_ptr(src).to_bytes().starts_with(b"CA_DISABLE_APT=") {
                 guest_has_ca_disable_apt = true;
             }
@@ -1503,8 +1843,16 @@ pub fn linux_signal_to_darwin(sig: c_int) -> c_int {
     sig
 }
 
-const kSlotNames: [Option<&CStr>; 8] =
-    [Some(c"personas"), Some(c"fileports"), Some(c"audit"), Some(c"necp-offers"), None, None, None, None];
+const kSlotNames: [Option<&CStr>; 8] = [
+    Some(c"personas"),
+    Some(c"fileports"),
+    Some(c"audit"),
+    Some(c"necp-offers"),
+    Some(c"netagent"),
+    Some(c"necp-policies"),
+    Some(c"fsevents"),
+    None,
+];
 
 pub(crate) fn set_pty_owner(number: u32, owner: Option<u32>) {
     // SAFETY: the shared process table is initialized before guest opens.
@@ -1546,6 +1894,7 @@ pub fn shared_slot(name: &CStr, size: usize) -> *mut c_void {
 
 /// Sets up the process table with the first process (pid 1, task 0).
 pub fn init_first(pid: i32) {
+    memory::begin_session();
     let sapd = pid == 1 && std::env::var("ONEIOS_NATIVE_SAPD").as_deref() == Ok("1");
     NATIVE_SAPD.store(sapd, Ordering::Relaxed);
     APPLEID_COMPAT.store(
@@ -1565,12 +1914,30 @@ pub fn init_first(pid: i32) {
         HAVE_LOCATION.store(guest_regular_file_exists(kLocationDylibPath), Ordering::Relaxed);
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
     }
+    // The opt-in guest component is staged before launchd and uses the iPhone iOS 27 UI ABI.
+    HAVE_PASSCODE.store(
+        pid == 1
+            && identity::phone()
+            && identity::get().os_version().to_bytes().starts_with(b"27.")
+            && guest_regular_file_exists(kPasscodeDylibPath),
+        Ordering::Relaxed,
+    );
+    HAVE_FACE_ID.store(
+        HAVE_PASSCODE.load(Ordering::Relaxed)
+            && guest_regular_file_exists(kFaceIdDylibPath)
+            && guest_regular_file_exists(c"/usr/libexec/oneios-faceunlockd"),
+        Ordering::Relaxed,
+    );
     crate::bsd_fs::revision::init();
+    let guard = pid == 1
+        && std::env::var("ONEIOS_S25_FE_BOOT_GUARD").as_deref() == Ok("1")
+        && guest_regular_file_exists(kBootGuardPath);
     let t = shm::make::<Table>(1);
     g.store(t, Ordering::Relaxed);
     // SAFETY: t is freshly allocated from shm, single-threaded start-up.
     unsafe {
         (*t).next_pid = pid + 1;
+        (*t).springboard_guard.store(u32::from(guard), Ordering::Relaxed);
         (*t).pressure_note.store(PRESSURE_NORMAL, Ordering::SeqCst);
         (*t).mem_level.store(80, Ordering::SeqCst); // until the first pressure look, as this level always answered
         shared_slot(c"personas", 32 * 1024);
@@ -1581,6 +1948,9 @@ pub fn init_first(pid: i32) {
         (*p).used = true;
         (*p).started_us = start_time_us();
         (*p).pid = pid;
+        if pid != 1 {
+            (*p).memstat.begin_priority_band();
+        }
         (*p).ppid = 0;
         (*p).pgid = pid;
         (*p).sid = pid;
@@ -1706,6 +2076,49 @@ pub fn task_of_pid(pid: i32) -> c_int {
             (*p).task
         } else {
             -1
+        }
+    }
+}
+
+/// Publish the dyld anchor for this process after mapping the dynamic linker.
+fn set_dyld_info(info: (u64, u64)) {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        (*self_ptr()).dyld_info = info;
+    }
+}
+
+/// dyld may replace the disk image's anchor with the in-cache anchor once.
+pub fn register_dyld_info(addr: u64, size: u64) -> bool {
+    if addr == 0 || addr.checked_add(size).is_none() {
+        return false;
+    }
+    let t = table_ptr();
+    // SAFETY: the table lock protects the live process slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        if (*p).dyld_info_final {
+            return false;
+        }
+        (*p).dyld_info_final = (*p).dyld_info != (0, 0);
+        (*p).dyld_info = (addr, size);
+        true
+    }
+}
+
+pub fn dyld_info_of_pid(pid: i32) -> Option<(u64, u64)> {
+    let t = table_ptr();
+    // SAFETY: the table lock protects the process slot and its lifetime.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            None
+        } else {
+            Some((*p).dyld_info)
         }
     }
 }
@@ -2220,12 +2633,14 @@ pub fn exec_replace(path_in: &CStr, argv_in: *const *const c_char) -> ! {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv_in, envp.as_ptr(), true);
 }
 
 fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *const c_char, replacing: bool) -> ! {
+    ilog!(kLaunch, "ikernel: enter_image pid %d %s", crate::proc::self_pid(), path_in.to_bytes().as_ptr());
     // Copy everything that may live in the old image first.
     let mut path_buf = [0u8; 1024];
     copy_cstr(&mut path_buf, path_in.to_bytes());
@@ -2309,6 +2724,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     let fd0_open = unsafe { libc::fcntl(0, libc::F_GETFD) >= 0 };
     ilog!(kLoad, "exec %s: fd0 %s", path_cstr.as_ptr(), if fd0_open { c"open".as_ptr() } else { c"closed".as_ptr() });
     crate::native_adreno::enter_image(path_cstr);
+    crate::sysv_shm::release(self_pid());
     iosurface::reset();
     gpu::reset();
     loader::reset_and_map_shared_cache(loader::shared_cache_dir());
@@ -2351,6 +2767,14 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         th = thread_prepare();
     }
     guest_signals_on_exec(th);
+    // An exec retains the host thread, but the replacement image gets a
+    // fresh Mach thread object. Do not leak an adopted voucher or touch a
+    // recycled TSD name. terminate verifies both task and generation.
+    // SAFETY: th is the current thread's initialized block.
+    let old = unsafe { (*th).thread_port() };
+    if old.key != 0 {
+        old.terminate(old.name);
+    }
     let thread_port = ipc::ThreadPort::create();
     // SAFETY: th is this thread's live ThreadHost block.
     unsafe {
@@ -2373,6 +2797,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if de != 0 {
         fatal!("cannot load dyld: errno %d", de);
     }
+    set_dyld_info(dyld.all_image_info);
     crate::home_cores::on_exec(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
@@ -2411,6 +2836,10 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     unlock_file_maps();
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
+    wait_pid_hold();
+    // Suspension and backboard startup must not consume the launch budget.
+    crate::loader::readahead::begin_launch(path_cstr, crate::threads::current_process_is_app());
+    gpu::start_launch(path_cstr.to_bytes());
     enter_guest(&r);
 }
 
@@ -2450,6 +2879,7 @@ fn release_task(status: c_int) {
     }
     // Before the parent sees the exit. Siblings asleep in semop find the process ending and take nothing.
     crate::sysv_sem::release(pid);
+    crate::sysv_shm::release(pid);
     if pid == 1 || log_on(Log::kLoad) {
         logf!("ikernel: pid %d (%s) exits, status %#x", pid, path_ptr, status);
     }
@@ -2542,7 +2972,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    const kCore: [&[u8]; 44] = [
+    const kCore: [&[u8]; 45] = [
         b"launchd",
         b"SpringBoard",
         b"backboardd",
@@ -2587,6 +3017,8 @@ fn protected_daemon(path: &[u8]) -> bool {
         b"idroid-dns",
         b"cameracaptured",
         b"ikernel-gpsd",
+        // Its packet pumps carry the utun sockets it hands to other daemons.
+        b"nehelper",
     ];
     for &k in &kCore {
         if base == k {
@@ -2628,6 +3060,7 @@ struct Victim {
     pid: i32,
     host: i32,
     tier: c_int,
+    busy: bool,
     band: i16,
     slot: usize,
     path: [u8; 512],
@@ -2662,88 +3095,9 @@ fn statm_private_kb(text: &[u8], page_kb: c_long) -> c_long {
     (resident - shared).max(0) * page_kb
 }
 
-/// RunningBoard sends both ordinary and assertion-driven priority changes.
-/// Keep its latest band for the lifetime of this guest pid. It only orders
-/// eligible victims, never grants protection from host memory pressure.
-pub(crate) fn set_jetsam_priority(pid: i32, priority: i32) -> Sys {
-    // XNU kern_memorystatus.h: idle-head precedes idle, -1 is the default.
-    // The aging bands up to 20 are reserved and map to idle for normal callers.
-    let band = match priority {
-        -2 => -2,
-        -1 => 180,
-        0..=20 => 0,
-        21..=210 => priority as i16,
-        _ => return Sys::fail(d::EINVAL_),
-    };
-    let t = table_ptr();
-    // SAFETY: the process lock protects credentials, the executable's entitlement
-    // and the target slot. New children get fresh zeroed slots.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let caller = self_ptr();
-        if (*caller).cred.euid != 0 && !(*caller).memorystatus_entitled {
-            return Sys::fail(d::EPERM_);
-        }
-        let p = by_pid(t, pid);
-        if p.is_null() || (*p).exited {
-            return Sys::fail(d::ESRCH_);
-        }
-        if pid == 1 {
-            return Sys::fail(d::EPERM_);
-        }
-        (*p).jetsam_band = band;
-        (*p).jetsam_assigned = true;
-    }
-    Sys::ok(0)
-}
-
-// XNU memorystatus_priority_entry_t: pid, priority, user_data, limit (MiB), state.
-#[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq)]
-pub(crate) struct PriorityEntry {
-    pub pid: i32,
-    pub priority: i32,
-    pub user_data: u64,
-    pub limit: i32,
-    pub state: u32,
-}
-
-// memorystatus_control(MEMORYSTATUS_CMD_GET_PRIORITY_LIST) for one pid. launchd asks it of every job it spawns
-// and wants the entry's size back; the old answer, 0 with nothing written, made it log "failed to query memory
-// status priority" with whatever errno was left over (35 times in one Tab S9 boot). The priority is the band
-// iKernel reclaims by. pid 0, the list of every process, keeps its empty answer.
-pub(crate) fn priority_entry(pid: i32, addr: u64, size: u64) -> Sys {
-    const ENTRY: usize = size_of::<PriorityEntry>();
-    if pid == 0 {
-        return Sys::ok(0);
-    }
-    if addr == 0 || (size as usize) < ENTRY {
-        return Sys::fail(d::EINVAL_);
-    }
-    let t = table_ptr();
-    // SAFETY: the process lock protects the target slot, as in set_jetsam_priority.
-    let entry = unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let p = by_pid(t, pid);
-        if p.is_null() || (*p).exited {
-            return Sys::fail(d::ESRCH_);
-        }
-        PriorityEntry {
-            pid,
-            priority: i32::from(reclaim_band(&*p)),
-            limit: crate::mig::default_task_limit_mb() as i32,
-            ..Default::default()
-        }
-    };
-    if !crate::trap::copy_out(addr, ptr::from_ref(&entry).cast(), ENTRY) {
-        return Sys::fail(d::EFAULT_);
-    }
-    Sys::ok(ENTRY as u64)
-}
-
 fn reclaim_band(p: &Proc) -> i16 {
-    if p.jetsam_assigned {
-        return p.jetsam_band;
+    if let Some(band) = p.memstat.band() {
+        return band;
     }
     // Until the first priority update, use the task role already recorded
     // by setpriority(PRIO_DARWIN_ROLE) or task_policy_set.
@@ -2758,8 +3112,8 @@ fn reclaim_band(p: &Proc) -> i16 {
 fn order_victims(victims: &mut [Victim]) {
     // The pressure path must not allocate a sort buffer. Preserve the old
     // table order on ties and keep WebKit and daemon eligibility unchanged.
-    // Within a tier, a hog (kHogKb) goes first, then bands low to high, larger private memory first.
-    victims.sort_unstable_by_key(|v| (v.tier, v.private_kb < kHogKb, v.band, core::cmp::Reverse(v.private_kb), v.slot));
+    // Within a tier, a hog (kHogKb) goes first, then idle before busy, bands low to high, larger private memory first.
+    victims.sort_unstable_by_key(|v| (v.tier, v.private_kb < kHogKb, v.busy, v.band, core::cmp::Reverse(v.private_kb), v.slot));
 }
 
 #[derive(Clone, Copy)]
@@ -2859,6 +3213,12 @@ fn shed_budget(pct: c_long, tablet: bool) -> usize {
 // available memory has fallen into the One UI return reserve (iDroid #1862).
 fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_int> {
     pressure_tier_of(path, severe, reserve_at_risk, loader::is_macos(), tablet_runtime())
+}
+
+/// Upstream's tier query (proc/memory.rs) with the platform given, the Tab S9's tablet tiers included.
+#[cfg(not(test))]
+fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool) -> Option<c_int> {
+    pressure_tier_of(path, severe, reserve_at_risk, mac, tablet_runtime())
 }
 
 #[cfg(test)]
@@ -2973,6 +3333,10 @@ fn shed_under_pressure() {
             };
         }
     }
+    if identity::ios() {
+        retention::shed(now, total_kb, pct);
+        memory::reap_idle(now)
+    }
     let tablet = tablet_runtime();
     let budget = shed_budget(pct, tablet);
     if budget == 0 {
@@ -2989,7 +3353,7 @@ fn shed_under_pressure() {
             let _h = shm::Hold::new(&(*t).lock);
             for k in 0..kMaxProcs {
                 let p = addr_of!((*t).procs[k]);
-                if !(*p).used || (*p).exited || (*p).host_pid <= 0 || (*p).pid == 1 {
+                if !(*p).used || (*p).exited || (*p).host_pid <= 0 || (*p).pid == 1 || (*p).kill_request.sender != 0 {
                     continue;
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
@@ -2998,6 +3362,7 @@ fn shed_under_pressure() {
                     pid: (*p).pid,
                     host: (*p).host_pid,
                     tier,
+                    busy: (*p).dirty.busy(now),
                     band: reclaim_band(&*p),
                     slot: k,
                     path: [0; 512],
@@ -3044,7 +3409,8 @@ fn shed_under_pressure() {
                 // The task can have gained foreground priority or exec'd a new
                 // program since the snapshot. Recheck under the delivery lock.
                 if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
-                    reclaim_band(p) <= v.band
+                    (v.busy || !p.dirty.busy(now))
+                        && reclaim_band(p) <= v.band
                         && cbuf(&p.path) == cbuf(&v.path)
                         && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.base_tier)
                 })
@@ -3138,6 +3504,17 @@ pub fn poll_children() -> bool {
                 (take_task(p), pid, path_copy, (*p).kill_request, Wakes::of(p, self_ptr()))
             };
             if code == libc::CLD_KILLED && st == libc::SIGKILL && request.sender != 0 {
+                if request.namespace == 1 {
+                    ilog!(
+                        kMemorystatus,
+                        "ikernel: jetsam exit pid %d sender %d namespace %u code %#llx level %d",
+                        pid,
+                        request.sender,
+                        request.namespace,
+                        request.code,
+                        memorystatus_level()
+                    );
+                }
                 // The pressure path already logged the victim and available memory.
                 if request.sender > 0 {
                     logf!(
@@ -3195,24 +3572,13 @@ fn script_fallbacks() -> bool {
 /// The directory posix_spawn's CHDIR actions lead to, in the guest's terms: the child looks for a relative program
 /// there. None without one, or an action's errno.
 ///
-/// # Safety
-/// `fa` is null or the guest's _posix_spawn_file_actions.
-unsafe fn spawn_cwd(fa: u64) -> Result<Option<CString>, c_int> {
+fn spawn_cwd(files: &[u8]) -> Result<Option<CString>, c_int> {
     let mut cwd: Option<CString> = None;
-    if fa == 0 {
-        return Ok(cwd);
-    }
-    // SAFETY: the caller's: a count at +4, then actions of 1040 bytes each from +8.
-    let count = unsafe { ptr::read_unaligned((fa + 4) as *const c_int) }.clamp(0, 256) as usize;
-    for i in 0..count {
-        // SAFETY: as above; a CHDIR action (5) has its path at +8.
-        let dir = unsafe {
-            let act = (fa as *const u8).add(8 + i * 1040);
-            if ptr::read_unaligned(act.cast::<c_int>()) != 5 {
-                continue;
-            }
-            CStr::from_ptr(act.add(8).cast())
-        };
+    for act in files.chunks_exact(1040) {
+        if i32::from_ne_bytes(act[..4].try_into().unwrap()) != 5 {
+            continue;
+        }
+        let dir = CStr::from_bytes_until_nul(&act[8..]).map_err(|_| d::ENAMETOOLONG_)?;
         let (mut host, mut guest) = ([0u8; path::kMax], [0u8; path::kMax]);
         let e = path::resolve(dir, true, &mut host, Some(&mut guest), cwd.as_deref());
         if e != 0 {
@@ -3255,118 +3621,41 @@ unsafe fn script_argv(argv: *mut *mut c_char, target: &Target) -> *mut *mut c_ch
 /// posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 ///             char** argv, char** envp)
 pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
-    // SAFETY: guest passed a NUL-terminated path string in a[1].
-    let requested = unsafe { CStr::from_ptr(a[1] as *const c_char) };
-    // SAFETY: a[2] is null or the guest's _posix_spawn_args_desc, with its file actions at +24.
-    let cwd = match unsafe { spawn_cwd(if a[2] != 0 { *(a[2] as *const u64).add(3) } else { 0 }) } {
+    let requested = match spawn::path(a[1]) {
+        Ok(p) => p,
+        Err(e) => return Sys::fail(e),
+    };
+    let args = match spawn::Args::read(a[2]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let cwd = match spawn_cwd(&args.files) {
         Ok(cwd) => cwd,
         Err(e) => return Sys::fail(e),
     };
-    let target = match exec_target(requested, cwd.as_deref()) {
-        Ok(target) => target,
+    let target = match exec_target(&requested, cwd.as_deref()) {
+        Ok(t) => t,
         Err(e) => return Sys::fail(e),
     };
     let effective_gpath = target.path.as_c_str();
     let gpath = effective_gpath.as_ptr();
-    let mut flags: i16 = 0;
-    let mut fa: u64 = 0;
-    let mut pa: u64 = 0;
-    let mut sigdefault: u32 = 0;
-    let mut sigmask: u32 = 0;
-    let mut spawn_pgroup: i32 = 0;
-    let mut persona: [u32; 4] = [0; 4];
-    let mut have_persona = false;
-    let mut spawn_coal: [u64; 2] = [0; 2];
-    let mut spawn_sandbox = false;
+    let flags = i16::from_ne_bytes(args.attr[..2].try_into().unwrap());
+    let sigdefault = u32::from_ne_bytes(args.attr[4..8].try_into().unwrap());
+    let sigmask = u32::from_ne_bytes(args.attr[8..12].try_into().unwrap());
+    let spawn_pgroup = i32::from_ne_bytes(args.attr[12..16].try_into().unwrap());
+    let spawn_coal = args.coal;
+    let spawn_sandbox = args.sandbox;
+    let have_persona = args.persona.is_some();
+    let persona = args.persona.unwrap_or_default();
+    if have_persona && !persona_spawn_allowed() {
+        // Only root or a holder of com.apple.private.persona-mgmt may spawn into a persona.
+        ilog!(kLoad, "posix_spawn %s: persona refused (not root, no persona-mgmt)", gpath);
+        return Sys::fail(d::EPERM_);
+    }
+    let mut container_from_env = false;
     let mut spawn_container = [0u8; crate::bsd_fs::K_DARWIN_PATH_MAX];
-    if a[2] != 0 {
-        // SAFETY: a[2] is the guest's _posix_spawn_args_desc pointer.
-        unsafe {
-            let desc = a[2] as *const u64;
-            let attr = *desc.add(1);
-            fa = *desc.add(3);
-            pa = *desc.add(5);
-            if *desc.add(8) >= 48 && *desc.add(9) != 0 && vm::range_in_guest(*desc.add(9), 48) {
-                // _posix_spawn_coalition_info: two 24-byte entries (resource, jetsam), psci_id at +0.
-                let ci = *desc.add(9) as *const u8;
-                spawn_coal[0] = ptr::read_unaligned(ci.cast::<u64>());
-                spawn_coal[1] = ptr::read_unaligned(ci.add(24).cast::<u64>());
-            }
-            if *desc.add(6) >= 8 && *desc.add(7) != 0 && !identity::mac() {
-                // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
-                // On macOS, Seatbelt profiles live as .sb files compiled in user space (secinitd /
-                // libsandbox); skipping sandbox_spawnattrs_t lets secinitd + user containermanagerd
-                // assign the user's container and apply App Sandbox after exec.
-                // Data for the "Sandbox" policy is sandbox_spawnattrs_t: container length at +0x0c and
-                // null-terminated container path at +0x50 (_sandbox_spawnattrs_setcontainer).
-                let mx = *desc.add(7) as *const u8;
-                let count = ptr::read_unaligned(mx.add(4).cast::<i32>());
-                let mut i: i32 = 0;
-                while i < count && 8 + (i as u64 + 1) * 144 <= *desc.add(6) {
-                    let ent = mx.add(8 + (i as usize) * 144);
-                    if libc::strncmp(ent.cast(), c"Sandbox".as_ptr(), 128) == 0 {
-                        spawn_sandbox = true;
-                        let sdata = ptr::read_unaligned(ent.add(128).cast::<u64>());
-                        let slen = ptr::read_unaligned(ent.add(136).cast::<u64>());
-                        if sdata != 0 && slen > 0x50 && vm::range_in_guest(sdata, 0x51) {
-                            let clen = ptr::read_unaligned((sdata + 0x0c) as *const u32);
-                            if clen > 0
-                                && (clen as usize) < spawn_container.len()
-                                && 0x50u64 + u64::from(clen) <= slen
-                                && vm::range_in_guest(sdata + 0x50, u64::from(clen))
-                            {
-                                ptr::copy_nonoverlapping(
-                                    (sdata + 0x50) as *const u8,
-                                    spawn_container.as_mut_ptr(),
-                                    clen as usize,
-                                );
-                                spawn_container[clen as usize] = 0;
-                            } else {
-                                let cp = (sdata + 0x50) as *const u8;
-                                if *cp == b'/' {
-                                    let maxn = (slen - 0x50).min(spawn_container.len() as u64);
-                                    if vm::range_in_guest(sdata + 0x50, maxn) {
-                                        let n = libc::strnlen(cp.cast(), maxn as usize);
-                                        if n < spawn_container.len() {
-                                            ptr::copy_nonoverlapping(cp, spawn_container.as_mut_ptr(), n);
-                                            spawn_container[n] = 0;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    i += 1;
-                }
-            }
-            if *desc.add(10) >= 16 && *desc.add(11) != 0 {
-                // _posix_spawn_persona_info: id, flags, uid, gid, ...
-                ptr::copy_nonoverlapping((*desc.add(11)) as *const u8, persona.as_mut_ptr().cast::<u8>(), 16);
-                have_persona = true;
-            }
-            if attr != 0 {
-                // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
-                flags = ptr::read_unaligned(attr as *const i16);
-                sigdefault = ptr::read_unaligned((attr + 4) as *const u32);
-                sigmask = ptr::read_unaligned((attr + 8) as *const u32);
-                spawn_pgroup = ptr::read_unaligned((attr + 12) as *const i32);
-            }
-        }
-        if have_persona {
-            ilog!(
-                kLoad,
-                "posix_spawn %s: persona id %u flags %#x uid %u gid %u",
-                gpath,
-                persona[0],
-                persona[1],
-                persona[2],
-                persona[3]
-            );
-            if !persona_spawn_allowed() {
-                ilog!(kLoad, "posix_spawn %s: persona refused (not root, no persona-mgmt)", gpath);
-                return Sys::fail(d::EPERM_);
-            }
-        }
+    if let Some(name) = &args.container {
+        copy_cstr(&mut spawn_container, name.as_bytes())
     }
     let setexec = (flags & 0x40) != 0;
     let want_setpgroup = (flags & 0x02) != 0 && (flags & 0x400) == 0;
@@ -3414,19 +3703,27 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
     }
 
-    // SAFETY: a[3] and a[4] are guest argv/envp arrays.
-    let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
+    let values = match spawn::strings(a[3]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let env = match spawn::strings(a[4]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    // SAFETY: the snapshot owns argv until the copy is complete.
+    let argv = unsafe { script_argv(copy_strings(&values, &[]), &target) };
+    drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
+    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let tweak = tweak_injector(effective_gpath, &dylib_slots[..ndylibs]);
     let inserts = spawn_inserts(&dylib_slots[..ndylibs], tweak.as_deref());
-    // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[4], &added[..nadded], &inserts) };
-    if dylib_slots[..ndylibs] == [kUltraIslandDylibPath.to_bytes()]
-        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
-    {
+    // SAFETY: added contains live host strings.
+    let envp = unsafe { copy_env_strings(&env, &added[..nadded], &inserts) };
+    drop(env);
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3467,6 +3764,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         if let Some(f) = found.filter(|f| f.len() < spawn_container.len()) {
             copy_cstr(&mut spawn_container, f);
+            container_from_env = true;
         }
     }
 
@@ -3480,6 +3778,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             pid = (*s).pid;
             slot = (*s).task;
             pslot = g_self.load(Ordering::Relaxed) as usize;
+            {
+                let _hold = shm::Hold::new(&(*t).lock);
+                (*s).memstat.apply_spawn(&args, (*s).dirty, steady_now_ns());
+            }
             if have_persona {
                 let _h = shm::Hold::new(&(*t).lock);
                 adopt_persona(s, &persona);
@@ -3495,6 +3797,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
             if spawn_container[0] != 0 {
                 let _h = shm::Hold::new(&(*t).lock);
+                (*s).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*s).container, cbuf(&spawn_container).to_bytes());
             }
         }
@@ -3532,6 +3836,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             ptr::write_bytes(p, 0, 1);
             (*p).used = true;
             (*p).pid = new_pid;
+            (*p).memstat.begin_priority_band();
+            (*p).memstat.apply_spawn(&args, (*p).dirty, steady_now_ns());
             (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
             (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
@@ -3556,9 +3862,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             };
             (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire) || spawn_sandbox, Ordering::Release);
             if spawn_container[0] != 0 {
+                (*p).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*p).container, cbuf(&spawn_container).to_bytes());
             } else {
                 (*p).container = (*s).container;
+                (*p).container_from_env = (*s).container_from_env;
             }
             if have_persona {
                 adopt_persona(p, &persona);
@@ -3578,14 +3887,11 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
 
     // Port actions: special ports for the child (TASK_BOOTSTRAP_PORT, ...).
-    if pa != 0 {
-        // SAFETY: pa points to guest _posix_spawn_port_actions.
-        let count = unsafe { ptr::read_unaligned((pa + 4) as *const c_int) };
-        let limit = count.clamp(0, 4096) as usize; // a job with many services has hundreds (watch ports)
-        for i in 0..limit {
-            // SAFETY: each port action is 24 bytes starting at pa + 8.
+    {
+        for action in args.ports.chunks_exact(24) {
+            // SAFETY: every port action in the checked snapshot has 24 bytes.
             let (ty, port, which) = unsafe {
-                let act = (pa as *const u8).add(8 + i * 24);
+                let act = action.as_ptr();
                 (
                     ptr::read_unaligned(act.cast::<c_int>()),
                     ptr::read_unaligned(act.add(8).cast::<u32>()),
@@ -3622,7 +3928,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         result
     };
 
-    let host = if setexec { 0 } else { fork_guest() };
+    let host = if setexec { 0 } else { fork_guest(pid) };
     if host < 0 {
         let e = errno();
         discard_child(pslot, slot, pid, 0);
@@ -3647,10 +3953,11 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
         if a[0] != 0 {
-            // SAFETY: guest pid_t* out pointer.
-            unsafe { ptr::write_unaligned(a[0] as *mut i32, pid) };
+            // The child is live. A bad optional result cannot undo the spawn.
+            trap::copy_out(a[0], addr_of!(pid).cast(), 4);
         }
         ilog!(kTrap, "  posix_spawn %s -> pid %d (host %d, task %d)", gpath, pid, host, slot);
+        ilog!(kLaunch, "ikernel: posix_spawn %s -> pid %d", gpath, pid);
         return finish(Sys::ok(0));
     }
 
@@ -3684,13 +3991,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     gpu::release_spawn_surface_ram();
     // File actions.
     let mut keep = [false; 1025];
-    if fa != 0 {
-        // SAFETY: fa points to guest _posix_spawn_file_actions.
-        let count = unsafe { ptr::read_unaligned((fa + 4) as *const c_int) };
-        let limit = count.clamp(0, 256) as usize;
-        for i in 0..limit {
-            // SAFETY: each file action is 1040 bytes starting at fa + 8.
-            let act = unsafe { (fa as *const u8).add(8 + i * 1040) };
+    {
+        for action in args.files.chunks_exact(1040) {
+            // OPEN and CHDIR paths were bounded in the same immutable snapshot.
+            let act = action.as_ptr();
             let (ty, fd) =
                 unsafe { (ptr::read_unaligned(act.cast::<c_int>()), ptr::read_unaligned(act.add(4).cast::<c_int>())) };
             if ty == 2 {
@@ -3808,8 +4112,10 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if setexec {
         kevent::reset_after_exec();
     }
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
+    drop(args);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
 
@@ -3860,6 +4166,7 @@ pub fn fork() -> Sys {
         ptr::write_bytes(p, 0, 1);
         (*p).used = true;
         (*p).pid = pid;
+        (*p).memstat.begin_priority_band();
         (*p).ppid = (*s).pid;
         (*p).started_us = start_time_us();
         (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
@@ -3874,7 +4181,10 @@ pub fn fork() -> Sys {
         (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
         (*p).sandbox_bypass.store((*s).sandbox_bypass.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
+        (*p).container_from_env = (*s).container_from_env;
         (*p).task = slot;
+        (*p).dyld_info = (*s).dyld_info;
+        (*p).dyld_info_final = (*s).dyld_info_final;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).args = (*s).args;
         (*p).comm = (*s).comm;
@@ -3887,7 +4197,7 @@ pub fn fork() -> Sys {
     };
     drop(wakes);
     let surfaces = iosurface::inherit_for_fork(slot);
-    let host = fork_guest();
+    let host = fork_guest_inner(pid, true);
     drop(surfaces);
     if host < 0 {
         let e = errno();
@@ -3930,28 +4240,38 @@ pub fn fork() -> Sys {
 
 /// execve(path, argv, envp)
 pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
-    // SAFETY: guest passed a NUL-terminated path string in a[0].
-    let requested = unsafe { CStr::from_ptr(a[0] as *const c_char) };
-    let target = match exec_target(requested, None) {
+    let requested = match spawn::path(a[0]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let target = match exec_target(&requested, None) {
         Ok(target) => target,
         Err(e) => return Sys::fail(e),
     };
     let effective_gpath = target.path.as_c_str();
     let mut path_copy = [0u8; 1024];
     copy_cstr(&mut path_copy, effective_gpath.to_bytes());
-    // SAFETY: a[1] and a[2] are guest argv/envp arrays.
-    let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
+    let values = match spawn::strings(a[1]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    let env = match spawn::strings(a[2]) {
+        Ok(v) => v,
+        Err(e) => return Sys::fail(e),
+    };
+    // SAFETY: the snapshot owns argv until the copy is complete.
+    let argv = unsafe { script_argv(copy_strings(&values, &[]), &target) };
+    drop(values);
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
-    let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
+    let mut dylib_slots = [b"".as_slice(); kServiceDylibSlots];
+    let ndylibs = image_dylibs(effective_gpath, &env, &added[..nadded], &mut dylib_slots);
     let tweak = tweak_injector(effective_gpath, &dylib_slots[..ndylibs]);
     let inserts = spawn_inserts(&dylib_slots[..ndylibs], tweak.as_deref());
-    // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
-    let envp = unsafe { copy_env_strings(a[2], &added[..nadded], &inserts) };
-    if dylib_slots[..ndylibs] == [kUltraIslandDylibPath.to_bytes()]
-        && !g_ultra_island_logged.swap(true, Ordering::Relaxed)
-    {
+    // SAFETY: added contains live host strings.
+    let envp = unsafe { copy_env_strings(&env, &added[..nadded], &inserts) };
+    drop(env);
+    if inserts.contains(&kUltraIslandDylibPath.to_bytes()) && !g_ultra_island_logged.swap(true, Ordering::Relaxed) {
         // SAFETY: envp is the live array returned by copy_env_strings.
         let model = unsafe { find_env_value(envp, b"ONEIOS_ULTRA_MODEL=") };
         logf!(
@@ -3970,6 +4290,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
     trap::reset_sync_after_fork();
+    crate::fsevents::close_pending_reads();
     crate::bsd::exec_pipes::close_marked();
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(cbuf(&path_copy), argv.cast(), envp.cast(), true);
@@ -4115,6 +4436,7 @@ pub fn set_container(pid: i32, path_in: &CStr) -> bool {
         if p.is_null() {
             return false;
         }
+        (*p).container_from_env = false;
         let b = path_in.to_bytes();
         if !b.is_empty() {
             copy_cstr(&mut (*p).container, b);
@@ -4182,22 +4504,45 @@ pub fn issue_container(pid: i32, path_in: &CStr) {
     }
 }
 
+fn same_container(a: &CStr, b: &CStr) -> bool {
+    use crate::bsd::sandbox::normalized;
+    normalized(a.to_bytes()).zip(normalized(b.to_bytes())).is_some_and(|(a, b)| a == b)
+}
+
+pub fn container_expected() -> bool {
+    let t = table_ptr();
+    if t.is_null() {
+        return false;
+    }
+    // SAFETY: the process table lock protects both fields.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        !p.is_null() && (*p).container[0] != 0 && !(*p).container_from_env
+    }
+}
+
 /// Only a matching pending offer may become a new container. Return true
-/// for a consumed foreign offer that needs a separate, releasable handle.
+/// for a consumed foreign container token that needs a separate, releasable handle.
 pub fn consume_container(path_in: &CStr) -> bool {
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = self_ptr();
-        if (*p).pending_container[0] == 0 || cbuf(&(*p).pending_container) != path_in {
-            return false;
+        if (*p).pending_container[0] != 0 && cbuf(&(*p).pending_container) == path_in {
+            if (*p).container[0] == 0
+                && !(*p).sandbox_bypass.load(Ordering::Acquire)
+                && crate::bsd::sandbox::data_container_path(path_in.to_bytes())
+            {
+                copy_cstr(&mut (*p).container, path_in.to_bytes());
+            }
+            if (*p).container[0] != 0 && same_container(cbuf(&(*p).container), path_in) {
+                (*p).container_from_env = false;
+            }
+            (*p).pending_container[0] = 0;
         }
-        (*p).pending_container[0] = 0;
-        if (*p).container[0] == 0 {
-            copy_cstr(&mut (*p).container, path_in.to_bytes());
-        }
-        cbuf(&(*p).container) != path_in
+        (*p).container[0] != 0 && !same_container(cbuf(&(*p).container), path_in)
     }
 }
 
@@ -4217,17 +4562,48 @@ pub fn container_of_pid(pid: i32, out: &mut [u8]) -> bool {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BankIdentity {
+    pub pid: i32,
+    pub persona: u32,
+    pub euid: u32,
+    pub egid: u32,
+    pub uuid: [u8; 16],
+}
+
+/// Snapshot the current bank task without a PID scan or a nested IPC lock.
+pub(crate) fn bank_identity() -> BankIdentity {
+    // SAFETY: the current process is live, and the table lock protects its credentials and executable identity.
+    let mut task = unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let p = &*self_ptr();
+        BankIdentity { pid: p.pid, persona: p.persona, euid: p.cred.euid, egid: p.cred.egid, uuid: p.uuid }
+    };
+    task.persona = effective_persona(task.persona, task.euid);
+    task
+}
+
 pub fn persona_of_pid(pid: i32) -> u32 {
     let t = table_ptr();
     // SAFETY: lock guards procs.
-    let persona = unsafe {
+    let (persona, uid) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
         if p.is_null() {
             return kNoPersona;
         }
-        (*p).persona
+        ((*p).persona, (*p).cred.euid)
     };
+    effective_persona(persona, uid)
+}
+
+fn effective_persona(persona: u32, uid: u32) -> u32 {
+    // Mobile applications need a bank persona when XPC sends their identity to
+    // containermanagerd. launchd can spawn them with uid 501 without explicit
+    // persona attributes; an absent bank persona makes group lookups fail.
+    if persona == kNoPersona && uid == 501 {
+        return kMobilePersona;
+    }
     if persona == kNoPersona && identity::watch() {
         return kSystemPersona;
     }
@@ -4665,6 +5041,23 @@ impl Waited {
 /// waitid(idtype, id, siginfo_t* infop, options). The numbers of bsd/sys/wait.h differ from Linux's. The notification
 /// is copied out before it is consumed, so one that cannot be written can be waited for again, and WNOWAIT leaves it.
 pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
+    wait_child(c, a, None)
+}
+
+#[derive(Clone, Copy)]
+struct WaitOutput {
+    status: u64,
+    usage: u64,
+}
+
+impl WaitOutput {
+    fn write(self, status: i32, usage: &[u8; 144]) -> bool {
+        (self.status == 0 || trap::copy_out(self.status, addr_of!(status).cast(), 4))
+            && (self.usage == 0 || trap::copy_out(self.usage, usage.as_ptr().cast(), usage.len()))
+    }
+}
+
+fn wait_child(c: &mut Ctx, a: &[u64], output: Option<WaitOutput>) -> Sys {
     const NOHANG: u32 = 1;
     const EXITED: u32 = 4;
     const STOPPED: u32 = 8;
@@ -4730,7 +5123,19 @@ pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
                 }
                 let terminal = matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED);
                 let report = !(terminal && autoreap);
-                if report {
+                if let Some(out) = output {
+                    // WNOWAIT keeps the child collectible on a failed write. The actual usage
+                    // of an exited child is available only when wait4 collects it below.
+                    let status = match info.si_code {
+                        libc::CLD_EXITED => info.si_status() << 8,
+                        libc::CLD_DUMPED => info.si_status() | 0x80,
+                        libc::CLD_STOPPED | libc::CLD_TRAPPED => (info.si_status() << 8) | 0x7f,
+                        _ => info.si_status(),
+                    };
+                    if report && !out.write(wait_status_to_darwin(status), &[0; 144]) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                } else if report {
                     let mut out = DarwinSigInfo {
                         signo: 20, // SIGCHLD
                         pid: (*p).pid,
@@ -4765,7 +5170,7 @@ pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
                         live = true;
                         continue;
                     }
-                    return Sys::ok(0);
+                    return Sys::ok(if output.is_some() { (*p).pid as u64 } else { 0 });
                 }
                 let mut st = 0;
                 let mut ru: libc::rusage = core::mem::zeroed();
@@ -4777,16 +5182,22 @@ pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
                 if report {
                     add_usage(&mut (*self_ptr()).children_ru, &ru);
                 }
-                reaped = Some(((*p).host_pid, (*p).pid, take_task(p), report));
+                reaped = Some(((*p).host_pid, (*p).pid, take_task(p), report, st, ru));
                 break;
             }
         }
-        if let Some((host, pid, task, report)) = reaped {
+        if let Some((host, pid, task, report, st, ru)) = reaped {
             if task >= 0 {
                 ipc::task_destroy(task, pid); // when the child could not (killed)
             }
             torch::release_process(host);
             if report {
+                if let Some(out) = output {
+                    if !out.write(wait_status_to_darwin(st), &d::rusage_from_linux(ru)) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    return Sys::ok(pid as u64);
+                }
                 return Sys::ok(0);
             }
             continue;
@@ -4828,85 +5239,16 @@ unsafe fn host_waitid(host: libc::id_t, info: &mut libc::siginfo_t, options: c_i
 
 /// wait4(pid, status*, options, rusage*)
 pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
-    let autoreap = guest_sigchld_autoreap();
-    if autoreap {
-        reap_auto_reaped_children();
-    }
-    let t = table_ptr();
-    let gpid = a[0] as i32;
-    let mut hpid: libc::pid_t = -1;
-    if gpid > 0 {
-        // SAFETY: lock guards procs.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = by_pid(t, gpid);
-            if p.is_null() || (*p).ppid != (*self_ptr()).pid {
-                return Sys::fail(d::ECHILD_);
-            }
-            hpid = (*p).host_pid;
-        }
-    }
-    let options = (a[2] as c_int) & (libc::WNOHANG | libc::WUNTRACED);
-    loop {
-        let mut st: c_int = 0;
-        // SAFETY: an all-zero rusage is valid.
-        let mut ru: libc::rusage = unsafe { core::mem::zeroed() };
-        let mut r: libc::pid_t;
-        loop {
-            // SAFETY: plain wait4(2).
-            r = unsafe { libc::wait4(hpid, &mut st, options, &mut ru) };
-            if r < 0 && errno() == libc::EINTR && (thread_ending() || guest_signal_has_pending(c.th)) {
-                return Sys::fail(d::EINTR_);
-            }
-            if !(r < 0 && errno() == libc::EINTR) {
-                break;
-            }
-        }
-        if r < 0 {
-            return Sys::fail(d::err(errno()));
-        }
-        if r == 0 {
-            return Sys::ok(0);
-        }
-        let mut out_pid: i32 = 0;
-        let mut reap_task: c_int = -1;
-        // SAFETY: lock guards procs.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = by_host_pid(t, r);
-            if !p.is_null() {
-                out_pid = (*p).pid;
-                if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
-                    (*p).exited = true;
-                    (*p).used = false;
-                    reap_task = take_task(p);
-                    if !autoreap {
-                        add_usage(&mut (*self_ptr()).children_ru, &ru); // whether asked for or not
-                    }
-                }
-            }
-        }
-        if reap_task >= 0 {
-            ipc::task_destroy(reap_task, out_pid); // when the child could not (killed)
-        }
-        if libc::WIFEXITED(st) || libc::WIFSIGNALED(st) {
-            torch::release_process(r);
-        }
-        if autoreap && (libc::WIFEXITED(st) || libc::WIFSIGNALED(st)) {
-            continue;
-        }
-        let dst = wait_status_to_darwin(st);
-        // SAFETY: a[1] and a[3] are guest out pointers when non-null.
-        unsafe {
-            if a[1] != 0 {
-                ptr::write_unaligned(a[1] as *mut c_int, dst);
-            }
-            if a[3] != 0 {
-                ptr::write_unaligned(a[3] as *mut [u8; 144], d::rusage_from_linux(ru));
-            }
-        }
-        return Sys::ok(out_pid as u64);
-    }
+    let (kind, id) = match a[0] as i32 {
+        -1 => (0, 0),
+        0 => (2, pgid_of(self_pid())),
+        i32::MIN => return Sys::fail(d::EINVAL_),
+        pid if pid < 0 => (2, -pid),
+        pid => (1, pid),
+    };
+    // Translate Darwin wait4's WNOHANG and WUNTRACED to waitid options.
+    let flags = 4 | (a[2] & 1) | ((a[2] & 2) << 2);
+    wait_child(c, &[kind, id as u64, 0, flags], Some(WaitOutput { status: a[1], usage: a[3] }))
 }
 
 /// Keep only the fixed Darwin exit reason, never pointers into another process.
@@ -5093,6 +5435,21 @@ pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64, r
 }
 
 /// kill(pid, signum, posix)
+/// Called under the process table lock. Group delivery uses the process identity,
+/// while a single-target send honors the calling thread's assumed credential.
+fn may_signal(me: &Proc, from: &Cred, target: &Proc, sig: c_int) -> bool {
+    if me.pid == target.pid {
+        return true;
+    }
+    if target.pid == 1 {
+        return false;
+    }
+    let session = |p: &Proc| if p.sid == 0 { kProcessGroup } else { p.sid };
+    from.euid == 0
+        || (sig == libc::SIGCONT && session(me) == session(target))
+        || [from.ruid, from.euid].iter().any(|uid| *uid == target.cred.ruid || *uid == target.cred.svuid)
+}
+
 pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     let t = table_ptr();
     let gpid = a[0] as i32;
@@ -5116,13 +5473,18 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
         let target_gpgid = if gpid == 0 { unsafe { (*self_ptr()).pgid } } else { gpid.wrapping_neg() };
         let mut targets = [(0i32, 0 as libc::pid_t); kMaxProcs];
         let mut ntargets = 0usize;
+        let mut exists = false;
         // SAFETY: lock guards procs.
         unsafe {
             let _h = shm::Hold::new(&(*t).lock);
             let my_pid = (*self_ptr()).pid;
             for k in 0..kMaxProcs {
                 let p = addr_of_mut!((*t).procs[k]);
-                if !(*p).used || (*p).exited || (*p).pgid != target_gpgid || (*p).host_pid <= 0 {
+                if !(*p).used || (*p).pgid != target_gpgid || (!(*p).exited && (*p).host_pid <= 0) {
+                    continue;
+                }
+                exists = true;
+                if (*p).exited || (*p).pid == 1 || !may_signal(&*self_ptr(), &(*self_ptr()).cred, &*p, sig) {
                     continue;
                 }
                 if sig == libc::SIGCONT && (*p).suspend_count.load(Ordering::Acquire) > 0 {
@@ -5143,7 +5505,7 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
         if ntargets == 0 {
-            return Sys::fail(d::ESRCH_);
+            return Sys::fail(if exists && a.get(2).copied().unwrap_or(0) as u32 != 0 { d::EPERM_ } else { d::ESRCH_ });
         }
         if sig == 0 {
             return Sys::ok(0);
@@ -5167,33 +5529,35 @@ pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         return Sys::ok(0);
     }
-    if sig == libc::SIGKILL {
-        return send_kill(gpid, None, KillRequest::signal()).map_or_else(Sys::fail, |_| Sys::ok(0));
-    }
     let hpid: libc::pid_t = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, gpid);
-        if p.is_null() || (*p).host_pid <= 0 {
+        if p.is_null() {
             return Sys::fail(d::ESRCH_);
+        }
+        if (*p).exited {
+            return Sys::ok(0);
+        }
+        if (*p).host_pid <= 0 {
+            return Sys::fail(d::ESRCH_);
+        }
+        if !may_signal(&*self_ptr(), &*cred(), &*p, sig) {
+            return Sys::fail(d::EPERM_);
+        }
+        if sig == libc::SIGCONT && (*p).suspend_count.load(Ordering::Acquire) > 0 {
+            (*p).suspend_count.store(0, Ordering::Release);
+            shm::wake_all(&(*p).suspend_seq);
         }
         (*p).host_pid
     };
+    if sig == libc::SIGKILL {
+        return send_kill_if(gpid, Some(hpid), KillRequest::signal(), |p| unsafe {
+            may_signal(&*self_ptr(), &*cred(), p, sig)
+        })
+        .map_or_else(|e| Sys::fail(if e == d::EAGAIN_ { d::EPERM_ } else { e }), |_| Sys::ok(0));
+    }
     if sig == 0 {
         return Sys::ok(0);
-    }
-    if sig == libc::SIGCONT {
-        // Also releases a child held by POSIX_SPAWN_START_SUSPENDED.
-        // SAFETY: lock guards lookup; suspend_count/suspend_seq are atomic in shared memory.
-        unsafe {
-            let p = {
-                let _h = shm::Hold::new(&(*t).lock);
-                by_pid(t, gpid)
-            };
-            if !p.is_null() && (*p).suspend_count.load(Ordering::Acquire) > 0 {
-                (*p).suspend_count.store(0, Ordering::Release);
-                shm::wake_all(&(*p).suspend_seq);
-            }
-        }
     }
     if gpid == self_pid() && sig != libc::SIGSTOP && sig != libc::SIGCONT && !guest_signal_is_caught(a[1] as c_int) {
         ilog!(kMissing, "kill(self, %d): guest signal has no handler", a[1] as c_int);
@@ -5376,6 +5740,69 @@ pub fn set_task_suppression_of_pid(pid: i32, sup: TaskSuppressionPolicy) -> bool
     }
 }
 
+/// Check on return to guest code after releasing all iKernel locks. Host helpers keep running.
+#[inline]
+pub(crate) fn pid_held() -> bool {
+    // SAFETY: the current process owns its table slot until exit.
+    !table_ptr().is_null() && unsafe { (*self_ptr()).held_since.load(Ordering::Acquire) != 0 }
+}
+
+pub(crate) fn interrupt_pid_hold() {
+    if pid_held() {
+        // SAFETY: only the futex sequence changes. A terminating thread must leave its wait.
+        unsafe {
+            shm::wake_all(&(*self_ptr()).hold_seq);
+        }
+    }
+}
+
+pub(crate) fn wait_pid_hold() {
+    if !pid_held() {
+        return;
+    }
+    // SAFETY: the sequence lives in shared memory. Read it before testing the held flag
+    // so a concurrent resume before FUTEX_WAIT cannot strand a guest thread.
+    let seq = unsafe { &(*self_ptr()).hold_seq };
+    loop {
+        let ticket = seq.load(Ordering::Acquire);
+        if !pid_held() || thread_ending() {
+            break;
+        }
+        shm::wait(seq, ticket, -1, None);
+    }
+}
+
+pub(crate) fn pid_suspend_resume(pid: i32, suspend: bool) -> Sys {
+    if pid <= 0 {
+        return Sys::fail(d::EPERM_);
+    }
+    let t = table_ptr();
+    // SAFETY: the table lock guards target lifetime and credentials.
+    unsafe {
+        let _hold = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            return Sys::fail(d::ESRCH_);
+        }
+        let from = &*cred();
+        if ![from.ruid, from.euid].iter().any(|&id| id == 0 || id == (*p).cred.euid) {
+            return Sys::fail(d::EPERM_);
+        }
+        if suspend {
+            if (*p).held_since.load(Ordering::Acquire) != 0 {
+                return Sys::fail(d::EPERM_);
+            }
+            (*p).held_since.store(steady_now_ns().max(1), Ordering::Release);
+        } else if (*p).held_since.swap(0, Ordering::AcqRel) != 0 {
+            shm::wake_all(&(*p).hold_seq);
+        } else if (*p).suspend_count.load(Ordering::Acquire) > 0 {
+            (*p).suspend_count.fetch_sub(1, Ordering::Release);
+            shm::wake_all(&(*p).suspend_seq);
+        }
+    }
+    Sys::ok(0)
+}
+
 pub fn suspend_resume(pid: i32, suspend: bool) -> Sys {
     let t = table_ptr();
     // SAFETY: lock guards procs.
@@ -5425,7 +5852,71 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn fork_guest_for_test() -> libc::pid_t {
-        fork_guest()
+        fork_guest(0)
+    }
+
+    #[test]
+    fn pid_hold_has_one_owner_and_does_not_consume_start_suspended() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_first(73);
+        assert_eq!(pid_suspend_resume(0, true), Sys::fail(d::EPERM_));
+        assert_eq!(pid_suspend_resume(72, true), Sys::fail(d::ESRCH_));
+        assert_eq!(suspend_resume(73, true), Sys::ok(0));
+        assert_eq!(pid_suspend_resume(73, true), Sys::ok(0));
+        assert!(pid_held());
+        assert_eq!(pid_suspend_resume(73, true), Sys::fail(d::EPERM_));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                tx.send(pid_held()).unwrap();
+                wait_pid_hold();
+                assert!(!pid_held());
+            });
+            assert!(rx.recv().unwrap());
+            assert_eq!(pid_suspend_resume(73, false), Sys::ok(0));
+        });
+        let count = unsafe { &(*self_ptr()).suspend_count };
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        assert_eq!(pid_suspend_resume(73, false), Sys::ok(0));
+        assert_eq!(count.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn kill_checks_guest_permissions_before_posting() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        init_first(73);
+        let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+        let mut probe = |pid: i32| kill(&mut ctx, &[pid as u64, 0, 1]);
+        // SAFETY: the isolated process owns its synthetic table. Signal zero never sends a host signal.
+        unsafe {
+            let me = self_ptr();
+            let other = addr_of_mut!((*table_ptr()).procs[1]);
+            (*other).used = true;
+            (*other).host_pid = libc::getpid();
+            (*other).pgid = 99;
+            (*other).pid = 1;
+            assert_eq!(probe(1), Sys::fail(d::EPERM_));
+            (*other).pid = 99;
+            assert_eq!(probe(99), Sys::ok(0));
+            (*me).cred.ruid = 501;
+            (*me).cred.euid = 501;
+            assert_eq!(probe(99), Sys::fail(d::EPERM_));
+            assert_eq!(probe(-99), Sys::fail(d::EPERM_));
+            assert_eq!(probe(-100), Sys::fail(d::ESRCH_));
+            (*other).sid = (*me).sid;
+            assert!(may_signal(&*me, &(*me).cred, &*other, libc::SIGCONT));
+            (*other).cred.svuid = 501;
+            assert_eq!(probe(-99), Sys::ok(0));
+            (*other).cred.svuid = 0;
+            (*other).exited = true;
+            assert_eq!(probe(99), Sys::ok(0));
+        }
     }
 
     #[test]
@@ -5448,6 +5939,7 @@ pub(crate) mod tests {
             pid: slot as i32,
             host: 1,
             tier,
+            busy: false,
             band,
             slot,
             path: [0; 512],
@@ -5456,8 +5948,9 @@ pub(crate) mod tests {
         };
         let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
+        victims.push(Victim { busy: true, ..victim(11, 0, 0) });
         order_victims(&mut victims);
-        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 11, 1]);
     }
 
     #[test]
@@ -5483,6 +5976,7 @@ pub(crate) mod tests {
             pid: slot as i32,
             host: 1,
             tier: 1,
+            busy: false,
             band,
             slot,
             path: [0; 512],
@@ -5497,34 +5991,6 @@ pub(crate) mod tests {
         assert_eq!(statm_private_kb(b"500000 200000 50000 10 0 90000 0\n", 4), 600_000);
         assert_eq!(statm_private_kb(b"10 5 9 0 0 0 0", 4), 0);
         assert_eq!(statm_private_kb(b"", 4), 0);
-    }
-
-    #[test]
-    fn a_priority_query_returns_one_entry_with_the_reclaim_band() {
-        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        shm::init();
-        init_first(27);
-        let page = vm::test_guest_page();
-        let query = |pid, addr, size| {
-            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
-            crate::bsd::bsd(&mut ctx, crate::gen::B_memorystatus_control, &[1, pid, 0, addr, size])
-        };
-        let size = size_of::<PriorityEntry>() as u64;
-        assert_eq!(size, 24);
-        // SAFETY: the test owns the guest page and its single process slot.
-        unsafe {
-            let p = self_ptr();
-            (*p).task_role = 1;
-            let addr = page + 1; // guest buffer need not be aligned
-            assert_eq!(query(27, addr, size), Sys::ok(size));
-            let entry = (addr as *const PriorityEntry).read_unaligned();
-            assert_eq!((entry.pid, entry.priority), (27, i32::from(reclaim_band(&*p))));
-            assert_eq!(query(0, 0, 0), Sys::ok(0));
-            assert_eq!(query(27, addr, size - 1), Sys::fail(d::EINVAL_));
-            assert_eq!(query(27, 0, size), Sys::fail(d::EINVAL_));
-            assert_eq!(query(28, addr, size), Sys::fail(d::ESRCH_));
-            assert_eq!(query(27, u64::MAX - 4, size), Sys::fail(d::EFAULT_));
-        }
     }
 
     #[test]
@@ -5562,7 +6028,13 @@ pub(crate) mod tests {
             (*p).task_role = 1;
             assert_eq!(reclaim_band(&*p), 100);
             let addr = page + 1; // guest buffer need not be aligned
-            for (priority, flags, band) in [(0i32, 1, 0), (90, 1, 90), (20, 0, 0), (-1, 0, 180), (-2, 0, -2)] {
+            assert_eq!(request(27, 1, addr, 16), Sys::fail(d::EPERM_));
+            assert_eq!(memorystatus_control(17, 27, 0, 0, 0), Sys::ok(0));
+            assert_eq!(memorystatus_control(16, 27, 1, 0, 0), Sys::ok(0));
+            assert_eq!(memorystatus_control(17, 27, 0, 0, 0), Sys::ok(1));
+            for (priority, flags, band) in
+                [(0i32, 1, 0), (90, 1, 90), (30, 0, 90), (0, 1, 0), (20, 0, 0), (-1, 0, 180), (-2, 0, -2)]
+            {
                 (addr as *mut i32).write_unaligned(priority);
                 assert_eq!(request(27, flags, addr, 16), Sys::ok(0));
                 assert_eq!(reclaim_band(&*p), band);
@@ -5725,7 +6197,7 @@ pub(crate) mod tests {
             // A stale registration points at a different host pipe which is also CLOEXEC.
             assert_eq!(crate::sys::dup3(helper[1], clear.v0 as c_int, libc::O_CLOEXEC), clear.v0 as c_int);
             let marked = [w, duplicate, replaced, guarded, ioctl, watch.v0, watch.v1];
-            let child = fork_guest();
+            let child = fork_guest(0);
             assert!(child >= 0);
             let mut byte = 0u8;
             if child == 0 {
@@ -5824,7 +6296,7 @@ pub(crate) mod tests {
         // clear both exit markers before the first shared lock acquisition.
         unsafe {
             assert_eq!((*self_ptr()).status, 42 << 8);
-            let pid = fork_guest();
+            let pid = fork_guest(0);
             assert!(pid >= 0);
             if pid == 0 {
                 libc::alarm(2);
@@ -5957,11 +6429,12 @@ pub(crate) mod tests {
             camera_zoom: false,
             ultra_island: false,
         };
-        let mut slots: [&'static [u8]; 2] = [b"", b""];
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
 
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [
             b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/System/Library/Frameworks/Accounts.framework/accountsd",
             b"/System/Library/Frameworks/Accounts.framework/Support/accountsd",
             b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
             b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
@@ -5985,8 +6458,12 @@ pub(crate) mod tests {
             b"/System/Library/PrivateFrameworks/CloudDocsDaemon.framework/Support/bird",
             b"/System/Library/PrivateFrameworks/CloudPhotoLibrary.framework/Support/cloudphotod",
             b"/System/Library/PrivateFrameworks/ProtectedCloudStorage.framework/Helpers/ProtectedCloudKeySyncing",
+            b"/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/TrustedPeersHelper.xpc/TrustedPeersHelper",
             b"/System/Library/PrivateFrameworks/ApplePushService.framework/apsd",
             b"/System/Library/PrivateFrameworks/IDS.framework/identityservicesd.app/identityservicesd",
+            b"/usr/libexec/searchpartyd",
+            b"/System/Library/CoreServices/audioaccessoryd",
+            b"/System/Library/PrivateFrameworks/CoreBluetooth.framework/cloudpaird",
             b"/Applications/Preferences.app/Preferences",
             b"/Applications/Setup.app/Setup",
             b"/Applications/Passwords.app/Passwords",
@@ -6000,10 +6477,11 @@ pub(crate) mod tests {
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
             assert!(!wants_store_download_env(path, true, true, true));
         }
-        // storekitd, itunescloudd, and Stocks get both Mescal and AppleID shims.
+        // storekitd, itunescloudd, Music, and Stocks get both Mescal and AppleID shims.
         for path in [
             b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd".as_slice(),
             b"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd",
+            b"/Applications/Music.app/Music",
             b"/Applications/Stocks.app/Stocks",
         ] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 2);
@@ -6052,6 +6530,58 @@ pub(crate) mod tests {
         assert_eq!(classify_service_dylibs(b"/usr/libexec/adid", false, true, all, &mut slots), 0);
     }
 
+    #[test]
+    fn macho_compat_scanner_detects_store_and_account_frameworks_on_demand() {
+        fn build_macho_with_dylibs(dylibs: &[&[u8]]) -> Vec<u8> {
+            let mut cmds = Vec::new();
+            for dep in dylibs {
+                let raw_len = 24 + dep.len() + 1;
+                let cmdsize = (raw_len + 7) & !7;
+                cmds.extend_from_slice(&0x0cu32.to_le_bytes()); // LC_LOAD_DYLIB
+                cmds.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+                cmds.extend_from_slice(&24u32.to_le_bytes()); // name offset
+                cmds.extend_from_slice(&[0u8; 12]);
+                cmds.extend_from_slice(dep);
+                cmds.push(0);
+                cmds.resize(cmds.len() + (cmdsize - raw_len), 0);
+            }
+            let mut out = vec![0u8; 32];
+            out[0..4].copy_from_slice(&crate::macho::kMagic64.to_le_bytes());
+            out[4..8].copy_from_slice(&crate::macho::kCpuTypeArm64.to_le_bytes());
+            out[16..20].copy_from_slice(&(dylibs.len() as u32).to_le_bytes());
+            out[20..24].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cmds);
+            out
+        }
+
+        let podcasts = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/Foundation.framework/Foundation",
+            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices",
+            b"/System/Library/PrivateFrameworks/iTunesCloud.framework/iTunesCloud",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&podcasts), (true, true));
+
+        let appletv = build_macho_with_dylibs(&[b"/System/Library/PrivateFrameworks/VideosUI.framework/VideosUI"]);
+        assert_eq!(detect_macho_compat_needs(&appletv), (true, true));
+
+        let findmy = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/CloudKit.framework/CloudKit",
+            b"/System/Library/PrivateFrameworks/CoreCDP.framework/CoreCDP",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&findmy), (false, true));
+
+        let calculator = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/UIKit.framework/UIKit",
+            b"/System/Library/Frameworks/SwiftUI.framework/SwiftUI",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&calculator), (false, false));
+
+        assert!(is_core_compat_excluded(b"SpringBoard"));
+        assert!(is_core_compat_excluded(b"securityd"));
+        assert!(!is_core_compat_excluded(b"Podcasts"));
+        assert!(!is_core_compat_excluded(b"AppleTV"));
+    }
+
     // set_root changes process-wide state. Keep each fixture that replaces it
     // in a fresh process so it cannot invalidate the path tests' shared root.
     pub(crate) fn isolated_guest_root(name: &str) -> bool {
@@ -6074,11 +6604,10 @@ pub(crate) mod tests {
         let words = |argv: &[&CStr], script: &[&CStr]| {
             let target =
                 Target { path: c"/bin/sh".to_owned(), script_args: script.iter().map(|&w| w.to_owned()).collect() };
-            let mut guest: Vec<u64> = argv.iter().map(|w| w.as_ptr() as u64).collect();
-            guest.push(0);
-            // SAFETY: an array of live strings, ended by a null; what comes back is freed once.
+            let guest: Vec<CString> = argv.iter().map(|s| (*s).to_owned()).collect();
+            // SAFETY: the returned array is freed once.
             unsafe {
-                let out = script_argv(copy_strings(guest.as_ptr() as u64, &[]), &target);
+                let out = script_argv(copy_strings(&guest, &[]), &target);
                 let all = (0..).map(|i| *out.add(i)).take_while(|s| !s.is_null());
                 let all: Vec<String> = all.map(|s| CStr::from_ptr(s).to_str().unwrap().to_owned()).collect();
                 free_strings(out);
@@ -6106,8 +6635,7 @@ pub(crate) mod tests {
                 act[..4].copy_from_slice(&ty.to_ne_bytes());
                 act[8..8 + dir.len()].copy_from_slice(dir);
             }
-            // SAFETY: the array has the layout spawn_cwd reads.
-            unsafe { spawn_cwd(fa.as_ptr() as u64) }
+            spawn_cwd(&fa[8..])
         };
         assert_eq!(actions(&[(1, b"/gone")]), Ok(None), "no CHDIR");
         assert_eq!(actions(&[(5, b"/a"), (2, b""), (5, b"b")]), Ok(Some(c"/a/b".to_owned())));
@@ -6192,6 +6720,123 @@ pub(crate) mod tests {
         assert_eq!(wants_camera_zoom(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true), None);
     }
     #[test]
+    fn post_logo_recovery_is_only_for_the_initial_24c69_springboard() {
+        let program = crate::home_cores::kSpringBoard;
+        let ticket = AtomicU32::new(1);
+        for path in [b"/tmp/SpringBoard".as_slice(), b"/usr/libexec/backboardd"] {
+            assert!(!claim_springboard_guard(&ticket, path, c"24C69"));
+        }
+        for build in [c"", c"24A446", c"24B156"] {
+            assert!(!claim_springboard_guard(&ticket, program, build));
+        }
+        assert!(claim_springboard_guard(&ticket, program, c"24C69"));
+        assert!(!claim_springboard_guard(&ticket, program, c"24C69"));
+        assert!(!claim_springboard_guard(&AtomicU32::new(0), program, c"24C69"));
+    }
+
+    #[test]
+    fn vpn_auth_is_selected_only_for_nehelper() {
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", true), Some(kVpnAuthDylibPath.to_bytes()));
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nehelper", false), None);
+        assert_eq!(wants_vpn_auth_dylib(b"/usr/libexec/nesessionmanager", true), None);
+        assert_eq!(wants_vpn_auth_dylib(b"/tmp/nehelper", true), None);
+    }
+
+    #[test]
+    fn passcode_shim_targets_only_the_stock_phone_ui() {
+        let shim = Some(kPasscodeDylibPath.to_bytes());
+        for path in [
+            crate::home_cores::kSpringBoard,
+            b"/Applications/Preferences.app/Preferences",
+            b"/private/preboot/Cryptexes/OS/Applications/Preferences.app/Preferences",
+            b"/System/Cryptexes/OS/Applications/Preferences.app/Preferences",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), shim);
+            assert_eq!(wants_passcode_dylib(path, false), None);
+        }
+        for path in [
+            b"/System/Library/CoreServices/SpringBoard.app/SpringBoardHelper".as_slice(),
+            b"/private/var/containers/Bundle/Application/UUID/Preferences.app/Preferences",
+            b"/Applications/Other.app/Preferences",
+            b"/usr/sbin/securityd",
+        ] {
+            assert_eq!(wants_passcode_dylib(path, true), None);
+        }
+    }
+
+    #[test]
+    fn passcode_shim_preserves_other_springboard_and_settings_inserts() {
+        if !isolated_guest_root("proc::tests::passcode_shim_preserves_other_springboard_and_settings_inserts") {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("oneios-passcode-test-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("usr/local/lib")).unwrap();
+        std::fs::create_dir_all(base.join("System/Library/Caches/idroid")).unwrap();
+        std::fs::write(
+            base.join("System/Library/Caches/idroid/identity"),
+            b"machine=iPhone18,2\nos_build=24C69\nos_version=27.3\n",
+        )
+        .unwrap();
+        for lib in [kPasscodeDylibPath, kUltraIslandDylibPath] {
+            std::fs::write(base.join(lib.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        }
+        path::set_root(&CString::new(base.to_str().unwrap()).unwrap());
+        shm::init();
+        init_first(1);
+        // SAFETY: init_first installed the table in this isolated test process.
+        unsafe { (*table_ptr()).springboard_guard.store(1, Ordering::Relaxed) };
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
+        let springboard = c"/System/Library/CoreServices/SpringBoard.app/SpringBoard";
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
+        assert_eq!(&slots[..3], &[kUltraIslandDylibPath, kBootGuardPath, kPasscodeDylibPath].map(CStr::to_bytes));
+
+        std::fs::remove_file(base.join(kUltraIslandDylibPath.to_str().unwrap().trim_start_matches('/'))).unwrap();
+        std::fs::create_dir_all(base.join("usr/libexec")).unwrap();
+        std::fs::write(base.join(STATUS_BAR_PATH.to_str().unwrap().trim_start_matches('/')), b"fixture").unwrap();
+        // SAFETY: the isolated test owns the guest identity and has no other guest threads.
+        assert!(unsafe { identity::configure_display(c"720x1560@2") });
+        crate::iokit::set_phone_notch(true);
+        HAVE_FACE_ID.store(true, Ordering::Relaxed);
+        assert_eq!(image_dylibs(springboard, &[], &[], &mut slots), 3);
+        assert_eq!(&slots[..3], &[STATUS_BAR_PATH, kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        let explicit = [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()];
+        assert_eq!(image_dylibs(springboard, &explicit, &[], &mut slots), 2);
+        assert_eq!(&slots[..2], &[kPasscodeDylibPath, kFaceIdDylibPath].map(CStr::to_bytes));
+        HAVE_FACE_ID.store(false, Ordering::Relaxed);
+
+        NATIVE_SAPD.store(true, Ordering::Relaxed);
+        APPLEID_COMPAT.store(true, Ordering::Relaxed);
+        HAVE_APPLEID.store(true, Ordering::Relaxed);
+        let count = image_dylibs(c"/Applications/Preferences.app/Preferences", &[], &[], &mut slots);
+        assert_eq!(&slots[..count], &[kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]);
+        // SAFETY: the snapshot and slots stay live through the copy, and envp is freed once.
+        unsafe {
+            let envp = copy_env_strings(
+                &[c"DYLD_INSERT_LIBRARIES=/usr/lib/libfixture.dylib".to_owned()],
+                &[],
+                &slots[..count],
+            );
+            let value = CStr::from_ptr(find_env_value(envp, kDyldInsertPrefix).unwrap());
+            assert_eq!(
+                value.to_bytes().split(|&b| b == b':').collect::<Vec<_>>(),
+                [b"/usr/lib/libfixture.dylib".as_slice(), kAppleIdDylibPath.to_bytes(), kPasscodeDylibPath.to_bytes()]
+            );
+            free_strings(envp);
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn only_2x_notched_springboard_can_select_the_split_bar() {
+        let sb = crate::home_cores::kSpringBoard;
+        assert!(status_bar_selected(sb, true, 2, false));
+        assert!(!status_bar_selected(sb, true, 2, true));
+        assert!(!status_bar_selected(sb, true, 3, false));
+        assert!(!status_bar_selected(sb, false, 2, false));
+        assert!(!status_bar_selected(b"/Applications/Other.app/SpringBoard", true, 2, false));
+    }
+
+    #[test]
     fn springboard_gets_ultra_island_dylib_merged_cleanly_when_present() {
         if !isolated_guest_root("proc::tests::springboard_gets_ultra_island_dylib_merged_cleanly_when_present") {
             return;
@@ -6204,10 +6849,10 @@ pub(crate) mod tests {
         assert_eq!(wants_ultra_island_dylib(b"/usr/libexec/backboardd", true), None);
 
         // Fresh injection when launchd stripped DYLD_INSERT_LIBRARIES.
-        let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".as_ptr() as u64, 0];
+        let guest_plain = [c"ONEIOS_ULTRA_MODEL=SM-S928B".to_owned()];
         let extra = [c"CA_HEARTBEAT_RATE=120".as_ptr(), kCaDisableAptEnv.as_ptr()];
         unsafe {
-            let envp = copy_env_strings(guest_plain.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
+            let envp = copy_env_strings(&guest_plain, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {
@@ -6233,9 +6878,9 @@ pub(crate) mod tests {
         // Merges into an existing DYLD_INSERT_LIBRARIES without duplicating or shadowing,
         // and preserves an explicit guest CA_DISABLE_APT=0 override.
         let guest_existing =
-            [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib".as_ptr() as u64, c"CA_DISABLE_APT=0".as_ptr() as u64, 0];
+            [c"DYLD_INSERT_LIBRARIES=/usr/lib/libfoo.dylib".to_owned(), c"CA_DISABLE_APT=0".to_owned()];
         unsafe {
-            let envp = copy_env_strings(guest_existing.as_ptr() as u64, &extra, &[kUltraIslandDylibPath.to_bytes()]);
+            let envp = copy_env_strings(&guest_existing, &extra, &[kUltraIslandDylibPath.to_bytes()]);
             let mut entries = Vec::new();
             let mut p = envp;
             while !(*p).is_null() {
@@ -6377,6 +7022,7 @@ pub(crate) mod tests {
         assert!(protected_daemon(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
         assert!(protected_daemon(b"/usr/libexec/containermanagerd"));
         assert!(protected_daemon(b"/usr/libexec/containermanagerd_system"));
+        assert!(protected_daemon(b"/usr/libexec/nehelper"));
         assert!(!protected_daemon(b"/usr/libexec/some-other-daemon"));
 
         assert_eq!(parse_meminfo_kb(b"MemTotal:       11738624 kB\n", b"MemTotal:"), Some(11738624));
@@ -6392,7 +7038,6 @@ pub(crate) mod tests {
         shm::init();
         init_first(42);
         let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
-        let mut status = 0i32;
         let code = 0x123456788badf00du64;
         assert_eq!(terminate_with_payload(0, 15, code, 0, c""), Sys::fail(d::EINVAL_));
         assert_eq!(terminate_with_payload(-2, 15, code, 0, c""), Sys::fail(d::EINVAL_));
@@ -6429,7 +7074,9 @@ pub(crate) mod tests {
             }
             assert_eq!(child_exit_reason(133), Err(d::ENOENT_));
             assert_eq!(send_kill(133, Some(host + 1), KillRequest::jetsam()), Err(d::ESRCH_));
-            assert_eq!(set_jetsam_priority(133, 100), Sys::ok(0));
+            // SAFETY: guest buffer is mapped and belongs to this test.
+            unsafe { buf.cast::<i32>().write(100) };
+            assert_eq!(memorystatus_control(2, 133, 0, buf as u64, 16), Sys::ok(0));
             assert_eq!(
                 send_kill_if(133, Some(host), KillRequest::jetsam(), |p| reclaim_band(p) <= 30),
                 Err(d::EAGAIN_)
@@ -6477,8 +7124,11 @@ pub(crate) mod tests {
                     assert_eq!(b.add(24).cast::<u64>().read_unaligned(), buf as u64 + 32);
                 }
             }
-            assert_eq!(wait4(&mut ctx, &[133, ptr::addr_of_mut!(status) as u64, 0, 0]), Sys::ok(133));
-            assert_eq!(status, libc::SIGKILL);
+            assert_eq!(wait4(&mut ctx, &[133, u64::MAX, 0, 0]), Sys::fail(d::EFAULT_));
+            assert_eq!(wait4(&mut ctx, &[133, 0, 0, u64::MAX]), Sys::fail(d::EFAULT_));
+            assert_eq!(wait4(&mut ctx, &[133, buf as u64, 0, 0]), Sys::ok(133));
+            // SAFETY: buf is still mapped and contains the returned status.
+            assert_eq!(unsafe { buf.cast::<i32>().read() }, libc::SIGKILL);
             assert_eq!(child_exit_reason(133), Err(d::ESRCH_));
         }
         // SAFETY: release the mapping acquired above.
@@ -6902,8 +7552,43 @@ pub(crate) mod tests {
         set_container(0, c"/var/mobile/Containers/Data/Application/TEST");
         assert!(container_of_pid(0, &mut cbuf_out));
         assert_eq!(cbuf(&cbuf_out), c"/var/mobile/Containers/Data/Application/TEST");
+        assert!(container_expected());
+        // SAFETY: simulate launchd providing only a HOME hint under the table lock.
+        unsafe {
+            let _h = shm::Hold::new(&(*table_ptr()).lock);
+            (*self_ptr()).container_from_env = true;
+        }
+        assert!(!container_expected());
+        let alias = c"/private/var/mobile/Containers/Data/Application/TEST/";
+        issue_container(1, alias);
+        assert!(!consume_container(alias));
+        assert!(container_expected());
         set_container(1, c"");
         assert!(!container_of_pid(1, &mut cbuf_out));
+
+        for lookup in [
+            c"/var/containers/Bundle/Application/APP",
+            c"/var/mobile/Containers/Shared/AppGroup/GROUP",
+            c"/var/containers/Data/Application",
+            c"/var/mobile/Containers/Data/Application/../X",
+            c"/Users/test/Library/Containers/App/Data/tmp",
+        ] {
+            issue_container(1, lookup);
+            assert!(!consume_container(lookup));
+            assert!(!container_expected());
+        }
+        let data = c"/var/containers/Data/PluginKitPlugin/APP";
+        set_sandbox_bypass(true);
+        issue_container(1, data);
+        assert!(!consume_container(data));
+        assert!(!container_expected());
+        set_sandbox_bypass(false);
+        assert!(!consume_container(data));
+        assert!(!container_expected());
+        issue_container(1, data);
+        assert!(!consume_container(data));
+        assert!(container_expected());
+        set_container(1, c"");
 
         // issue_container + consume_container: only matching path promotes pending_container -> container
         issue_container(1, c"relative/path"); // ignored (must start with '/')
@@ -6914,6 +7599,11 @@ pub(crate) mod tests {
         consume_container(c"/Users/test/Library/Containers/Other/Data");
         assert!(!container_of_pid(1, &mut cbuf_out));
         consume_container(c"/Users/test/Library/Containers/App/Data");
+        assert!(container_of_pid(1, &mut cbuf_out));
+        assert_eq!(cbuf(&cbuf_out), c"/Users/test/Library/Containers/App/Data");
+        // Foreign container tokens without a matching pending_container still grant an extension handle.
+        assert!(consume_container(c"/Users/test/Library/Containers/Other/Data"));
+        assert!(!consume_container(c"/Users/test/Library/Containers/App/Data"));
         assert!(container_of_pid(1, &mut cbuf_out));
         assert_eq!(cbuf(&cbuf_out), c"/Users/test/Library/Containers/App/Data");
         set_container(1, c"");

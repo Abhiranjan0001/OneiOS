@@ -17,21 +17,35 @@ use crate::darwin as d;
 use crate::gen::*;
 use crate::global::{cbuf, Global};
 use crate::sys::{dup3, errno, set_errno};
-use crate::trap::Sys;
+use crate::trap::{copy_in, copy_out, Sys};
 use crate::{bsd_if, kevent, lock, path, shm, vm};
 
 mod delegation;
+pub(crate) mod netagent;
+pub(crate) mod netsrc;
+pub(crate) mod policy_session;
+mod socket_attrs;
+mod unix_peer;
+pub(crate) mod utun;
 pub(crate) const NECP_OFFER_BYTES: usize = delegation::OFFER_BYTES;
+
+pub(crate) fn policy_check_connected(fd: c_int) -> Result<(), c_int> {
+    policy_session::check_connected(fd)
+}
 
 const INTERFACE_INDEX: u32 = bsd_if::IFINDEX_WIFI;
 const CELL_INTERFACE_INDEX: u32 = bsd_if::IFINDEX_CELL;
 const IP_OUT_IF: c_int = 0x25e0;
 const DARWIN_SO_LINGER: c_int = 0x0080;
 const DARWIN_SO_OOBINLINE: c_int = 0x0100;
+const DARWIN_SO_TIMESTAMP: c_int = 0x0400;
 const DARWIN_SO_LINGER_SEC: c_int = 0x1080;
 const DARWIN_SO_NECP_CLIENTUUID: c_int = 0x1111;
+const DARWIN_SCM_TIMESTAMP: c_int = 0x02;
 const DARWIN_LINGER_TICKS_PER_SECOND: c_int = 100;
-// Darwin arm64 <netinet/in.h> & <netinet6/in6.h> multicast / pktinfo option and cmsg types.
+// Darwin arm64 <netinet/in.h> & <netinet6/in6.h> multicast / pktinfo / ECN option and cmsg types.
+const DARWIN_IP_TOS: c_int = 3;
+const DARWIN_IP_TTL: c_int = 4;
 const DARWIN_IP_RECVDSTADDR: c_int = 7;
 const DARWIN_IP_MULTICAST_IF: c_int = 9;
 const DARWIN_IP_MULTICAST_TTL: c_int = 10;
@@ -42,6 +56,7 @@ const DARWIN_IP_RECVIF: c_int = 20;
 const DARWIN_IP_RECVTTL: c_int = 24;
 const DARWIN_IP_BOUND_IF: c_int = 25;
 const DARWIN_IP_PKTINFO: c_int = 26;
+const DARWIN_IP_RECVTOS: c_int = 27;
 const DARWIN_IP_DONTFRAG: c_int = 28;
 const DARWIN_IP_MULTICAST_IFINDEX: c_int = 66;
 const DARWIN_MCAST_JOIN_GROUP: c_int = 80;
@@ -52,7 +67,10 @@ const DARWIN_IPV6_MULTICAST_HOPS: c_int = 10;
 const DARWIN_IPV6_MULTICAST_LOOP: c_int = 11;
 const DARWIN_IPV6_JOIN_GROUP: c_int = 12;
 const DARWIN_IPV6_LEAVE_GROUP: c_int = 13;
+const DARWIN_IPV6_RECVTCLASS: c_int = 35;
+const DARWIN_IPV6_TCLASS: c_int = 36;
 const DARWIN_IPV6_RECVHOPLIMIT: c_int = 37;
+const DARWIN_IPV6_USE_MIN_MTU: c_int = 42;
 const DARWIN_IPV6_PKTINFO: c_int = 46;
 const DARWIN_IPV6_HOPLIMIT: c_int = 47;
 const DARWIN_IPV6_RECVPKTINFO: c_int = 61;
@@ -64,11 +82,14 @@ const LINUX_IPV6_PKTINFO: c_int = 50;
 const LINUX_IPV6_RECVHOPLIMIT: c_int = 51;
 const LINUX_IPV6_HOPLIMIT: c_int = 52;
 const LINUX_IPV6_DONTFRAG: c_int = 62;
+const LINUX_IPV6_USE_MIN_MTU: c_int = 63;
+const LINUX_IPV6_RECVTCLASS: c_int = 66;
+const LINUX_IPV6_TCLASS: c_int = 67;
 // Per-fd IPv4 receive ancillary flags requested by Darwin guests (backed by Linux IP_PKTINFO).
 const FD_RECV_PKTINFO: u8 = 1 << 0;
 const FD_RECV_IF: u8 = 1 << 1;
 const FD_RECV_DSTADDR: u8 = 1 << 2;
-const INERT_BITS: c_int = 1024;
+const INERT_BITS: c_int = FD_CACHE_BITS;
 const FD_CACHE_BITS: c_int = 4096;
 const UDP_DEFAULT_BUF_BYTES: c_int = 1024 * 1024;
 const DNS_TIMEOUT_MS: u64 = 1200;
@@ -93,6 +114,16 @@ static HAS_LOOPBACK: AtomicBool = AtomicBool::new(false);
 
 fn gp<T>(addr: u64) -> *mut T {
     addr as *mut T
+}
+
+// SAFETY: T must be an ABI record for which every bit pattern is valid.
+unsafe fn read_guest<T: Copy>(addr: u64) -> Option<T> {
+    let mut value = core::mem::MaybeUninit::<T>::uninit();
+    copy_in(value.as_mut_ptr().cast(), addr, size_of::<T>()).then(|| value.assume_init())
+}
+
+fn write_guest<T: Copy>(addr: u64, value: &T) -> bool {
+    copy_out(addr, ptr::from_ref(value).cast(), size_of::<T>())
 }
 
 fn host(r: impl Into<i64>) -> Sys {
@@ -146,6 +177,22 @@ fn set_inert_ctl(fd: c_int, value: bool) {
 
 fn is_inert_ctl(fd: c_int) -> bool {
     (0..INERT_BITS).contains(&fd) && INERT_CTL[(fd >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (fd & 63)) != 0
+}
+
+pub(crate) fn control_send(fd: c_int, vectors: &[iovec]) -> Option<Sys> {
+    if is_inert_ctl(fd) {
+        if netsrc::is_fd(fd) {
+            Some(netsrc::send_vectors(fd, vectors))
+        } else {
+            netagent::send_vectors(fd, vectors)
+        }
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_control_fd(fd: c_int) -> bool {
+    is_inert_ctl(fd)
 }
 
 pub(crate) fn get_socket_int(fd: c_int, opt: c_int) -> Option<c_int> {
@@ -590,7 +637,7 @@ fn loopback(ss: &sockaddr_storage) -> bool {
 }
 
 pub fn net_route_fd(fd: c_int) -> bool {
-    if !HAS_ROUTES.load(Ordering::SeqCst) {
+    if !HAS_ROUTES.load(Ordering::SeqCst) || is_inert_ctl(fd) {
         return false;
     }
     unsafe {
@@ -952,6 +999,7 @@ pub fn necp_route_event() {
 }
 
 pub fn net_fd_closed(fd: c_int) {
+    utun::closed(fd);
     set_inert_ctl(fd, false);
     crate::wifi::fd_closed(fd);
     clear_fd_type_cache(fd);
@@ -982,6 +1030,9 @@ pub fn net_fd_closed(fd: c_int) {
 pub fn necp_duplicated(from: c_int, to: c_int, clofork: bool) {
     if from == to {
         return;
+    }
+    if is_inert_ctl(from) {
+        set_inert_ctl(to, true);
     }
     if !G_HAS_NECP.load(Ordering::SeqCst) && !HAS_BUFFERS.load(Ordering::Acquire) {
         return;
@@ -1015,6 +1066,9 @@ pub fn necp_to_fileport(fd: c_int, key: u64) -> bool {
 }
 
 pub fn necp_from_fileport(key: u64, fd: c_int) {
+    if netagent::is_fd(fd) || netsrc::is_fd(fd) {
+        set_inert_ctl(fd, true);
+    }
     if !G_HAS_NECP.load(Ordering::SeqCst) {
         return;
     }
@@ -1084,8 +1138,19 @@ pub fn necp_clofork(fd: c_int, flags: c_int) -> c_int {
     0
 }
 
-pub fn necp_before_fork() {
+pub fn necp_before_fork(child_pid: i32) {
     G_NECP_LOCK.lock();
+    if child_pid > 0 && G_HAS_NECP.load(Ordering::SeqCst) {
+        // SAFETY: the descriptor list stays locked across fork. The child
+        // discards local fileports and CLOFORK descriptors in necp_reset.
+        for desc in unsafe { necp_list() } {
+            if let Some(mapping) = &desc.policy_session {
+                if desc.fds.iter().any(|fd| !fd.clofork) {
+                    mapping.inherit(child_pid);
+                }
+            }
+        }
+    }
 }
 
 pub fn necp_after_fork() {
@@ -1922,17 +1987,27 @@ struct ConnectxEndpoints {
 
 const _: () = assert!(size_of::<ConnectxEndpoints>() == 40);
 
-// Snapshot the descriptors before binding or connecting. The guest can modify
-// its iovec array while connect blocks, and Linux must only see checked ranges.
-fn connectx_vectors(addr: u64, count: u64) -> Result<Vec<iovec>, c_int> {
+// Check a single snapshot that stays live through any blocking call and retry.
+// Ordinary sendmsg and recvmsg calls use the caller's small stack buffer.
+fn socket_vectors<'a>(
+    addr: u64,
+    count: u64,
+    stack: &'a mut [iovec],
+    heap: &'a mut Vec<iovec>,
+) -> Result<&'a mut [iovec], c_int> {
     if count == 0 {
-        return Ok(Vec::new());
+        return Ok(&mut []);
     }
     if count > 1024 {
         return Err(d::EINVAL_);
     }
-    let mut vectors = vec![iovec { iov_base: ptr::null_mut(), iov_len: 0 }; count as usize];
-    if !crate::bsd_sysctl::copy_in(vectors.as_mut_ptr().cast(), addr, core::mem::size_of_val(vectors.as_slice()))
+    let vectors = if count as usize <= stack.len() {
+        &mut stack[..count as usize]
+    } else {
+        heap.resize(count as usize, iovec { iov_base: ptr::null_mut(), iov_len: 0 });
+        heap.as_mut_slice()
+    };
+    if !copy_in(vectors.as_mut_ptr().cast(), addr, core::mem::size_of_val(vectors))
         || vectors.iter().any(|v| v.iov_len != 0 && !vm::range_in_guest(v.iov_base as u64, v.iov_len as u64))
     {
         return Err(d::EFAULT_);
@@ -1958,6 +2033,12 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let ty = a[1] as c_int;
                 *out = host(socketpair(domain, ty, a[2] as c_int, pair.as_mut_ptr()));
                 if out.err == 0 {
+                    if !write_guest(a[3], &pair) {
+                        close(pair[0]);
+                        close(pair[1]);
+                        *out = Sys::fail(d::EFAULT_);
+                        return true;
+                    }
                     let kind = SocketKind::new(domain, ty);
                     set_inert_ctl(pair[0], false);
                     set_inert_ctl(pair[1], false);
@@ -1965,17 +2046,16 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                     cache_socket_kind(pair[1], kind);
                     clear_fd_net_opts(pair[0]);
                     clear_fd_net_opts(pair[1]);
-                    ptr::copy_nonoverlapping(pair.as_ptr().cast::<u8>(), gp(a[3]), size_of::<[c_int; 2]>());
                 }
             }
             true
         }
         B_connectx => {
             // Argument failures before dst.read leave the socket as it was: still waiting (kevent.h).
-            if !vm::range_in_guest(a[1], size_of::<ConnectxEndpoints>() as u64) {
+            let Some(ep) = (unsafe { read_guest::<ConnectxEndpoints>(a[1]) }) else {
                 *out = Sys::fail(d::EFAULT_);
                 return true;
-            }
+            };
             if a[6] != 0 && !vm::range_in_guest(a[6], size_of::<usize>() as u64) {
                 *out = Sys::fail(d::EFAULT_);
                 return true;
@@ -1985,16 +2065,16 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 return true;
             }
             unsafe {
-                let ep = gp::<ConnectxEndpoints>(a[1]).read_unaligned();
                 let valid_srcif = matches!(
                     ep.srcif,
                     0 | bsd_if::IFINDEX_LO | INTERFACE_INDEX | CELL_INTERFACE_INDEX | bsd_if::IFINDEX_AWDL
-                );
+                ) || utun::interface(ep.srcif).is_some();
                 if !valid_srcif {
                     *out = Sys::fail(d::ENOTSUP_);
                     return true;
                 }
-                let mut vectors = match connectx_vectors(a[4], a[5]) {
+                let mut heap = Vec::new();
+                let vectors = match socket_vectors(a[4], a[5], &mut [], &mut heap) {
                     Ok(vectors) => vectors,
                     Err(e) => {
                         *out = Sys::fail(e);
@@ -2029,7 +2109,15 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 }
                 if e == 0 && ep.srcif != 0 {
                     // Never let a failed scoped bind send a receiver connection via another uplink.
-                    e = bind_socket_to_darwin_if(fd, ep.srcif).err;
+                    e = if ep.srcif >= utun::IFINDEX_BASE {
+                        policy_session::host_endpoint(&dst.storage)
+                            .ok_or(d::EAFNOSUPPORT_)
+                            .and_then(|endpoint| utun::bind_socket(fd, ep.srcif, endpoint.ip))
+                            .err()
+                            .unwrap_or(0)
+                    } else {
+                        bind_socket_to_darwin_if(fd, ep.srcif).err
+                    };
                 }
                 if e == 0 && ep.src != 0 {
                     let mut done = false;
@@ -2063,11 +2151,8 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                             written = sent as usize;
                         }
                     }
-                    if a[6] != 0 {
-                        gp::<usize>(a[6]).write_unaligned(written);
-                    }
-                    if a[7] != 0 {
-                        gp::<u32>(a[7]).write_unaligned(1);
+                    if (a[6] != 0 && !write_guest(a[6], &written)) || (a[7] != 0 && !write_guest(a[7], &1u32)) {
+                        *out = Sys::fail(d::EFAULT_);
                     }
                 }
             }
@@ -2078,9 +2163,39 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let mut addr = Address::default();
                 let is_bind = n == B_bind;
                 let mut e = addr.read(a[1], a[2] as u32, is_bind);
-                if e == d::EAFNOSUPPORT_ && !is_bind && *gp::<u8>(a[1]).add(1) == 32 {
-                    kevent::socket_connecting(fd);
-                    *out = Sys::ok(0); // PF_SYSTEM control socket
+                if e == d::EAFNOSUPPORT_ && read_guest::<u8>(a[1] + 1) == Some(32) {
+                    let mut ctl = [0u8; 32];
+                    let len = (a[2] as usize).min(ctl.len());
+                    if !crate::bsd_sysctl::copy_in(ctl.as_mut_ptr().cast(), a[1], len) {
+                        *out = Sys::fail(d::EFAULT_);
+                    } else if ctl[1] != 32 {
+                        *out = Sys::fail(e);
+                    } else if len >= 8
+                        && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == netsrc::CONTROL_ID
+                        && !is_bind
+                    {
+                        *out = netsrc::connect_control(fd, &ctl[..len]);
+                    } else if len >= 8
+                        && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == utun::CONTROL_ID
+                        && is_bind
+                    {
+                        *out = utun::bind_control(fd, &ctl[..len]);
+                    } else if len >= 8
+                        && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == netagent::CONTROL_ID
+                        && !is_bind
+                    {
+                        *out = netagent::connect_control(fd, &ctl[..len]);
+                    } else if len >= 8
+                        && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == utun::CONTROL_ID
+                        && !is_bind
+                    {
+                        *out = utun::connect(fd, &ctl[..len]);
+                    } else if is_bind {
+                        *out = Sys::fail(d::EINVAL_);
+                    } else {
+                        kevent::socket_connecting(fd);
+                        *out = Sys::ok(0); // Other PF_SYSTEM control sockets.
+                    }
                 } else if e != 0 {
                     *out = Sys::fail(e);
                 } else {
@@ -2104,15 +2219,35 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
             let is_recv = n == B_recvfrom || n == B_recvfrom_nocancel;
             let (dst, len) = if is_recv { (a[4], a[5]) } else { (a[1], a[2]) };
             unsafe {
-                if (!is_recv || dst != 0)
-                    && (!vm::range_in_guest(len, 4)
-                        || !vm::range_in_guest(dst, u64::from(gp::<u32>(len).read_unaligned().min(ADDRESS_MAX))))
-                {
+                let mut room = if is_recv && dst == 0 {
+                    0
+                } else if let Some(room) = address_room(dst, len) {
+                    room
+                } else {
                     *out = Sys::fail(d::EFAULT_);
                     return true;
+                };
+                if !is_recv {
+                    if let Some(result) = utun::control_address(fd, n == B_getpeername, dst, len) {
+                        *out = result;
+                        return true;
+                    }
                 }
                 let mut addr = Address::default();
                 let r = if is_recv {
+                    if a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                        // Nonblocking sockets report a pending error or EAGAIN before a
+                        // bad destination. Peek only on this exceptional path.
+                        if message_flags(a[3] as u32) & MSG_DONTWAIT != 0 || fcntl(fd, F_GETFL) & O_NONBLOCK != 0 {
+                            let mut byte = 0u8;
+                            if recv(fd, ptr::from_mut(&mut byte).cast(), 1, MSG_PEEK | MSG_DONTWAIT) < 0 {
+                                *out = Sys::fail(d::err(errno()));
+                                return true;
+                            }
+                        }
+                        *out = Sys::fail(d::EFAULT_);
+                        return true;
+                    }
                     let mut receive = || {
                         recvfrom(
                             fd,
@@ -2132,21 +2267,26 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                     let r = getpeername(fd, addr.ptr(), &mut addr.len) as ssize_t;
                     if r >= 0 {
                         tcp_endpoints::connected(fd);
+                        necp_socket_path(fd, SocketCheck::StreamReady);
                     }
                     r
                 } else {
-                    getsockname(fd, addr.ptr(), &mut addr.len) as ssize_t
+                    let r = getsockname(fd, addr.ptr(), &mut addr.len) as ssize_t;
+                    if r >= 0 {
+                        necp_socket_path(fd, SocketCheck::StreamReady);
+                    }
+                    r
                 };
                 if r >= 0 && !is_recv {
                     unmap_multipath(fd, &mut addr.storage, &mut addr.len);
                 }
-                if r >= 0 && dst != 0 {
-                    addr.write(gp(dst), gp(len));
+                if r >= 0 && dst != 0 && !addr.copy_to_guest(dst, len, &mut room) {
+                    *out = Sys::fail(d::EFAULT_);
+                    return true;
                 }
                 let res = host(r as i64);
                 *out = if is_recv && (a[3] & 2) == 0 {
-                    let plen = if dst != 0 { u64::from(gp::<u32>(len).read_unaligned()) } else { 0 };
-                    crate::bsd::transfer(fd, false, res, dst, plen)
+                    crate::bsd::transfer(fd, false, res, dst, u64::from(room))
                 } else {
                     res
                 };
@@ -2159,14 +2299,23 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 return true;
             }
             unsafe {
+                let vector = iovec { iov_base: gp(a[1]), iov_len: a[2] as usize };
+                if let Some(res) = control_send(fd, &[vector]) {
+                    *out = res;
+                    return true;
+                }
                 let mut addr = Address::default();
                 let mut e = if a[4] != 0 { addr.read(a[4], a[5] as u32, false) } else { 0 };
                 let mut done = false;
                 if e == 0 && a[4] != 0 {
                     e = lo_route(fd, &mut addr, false, &mut done);
-                    if e == 0 && !lo_routed(&addr) && global_ipv6_unreachable(fd, addr.ptr()) {
-                        e = d::err(ENETUNREACH);
-                    }
+                }
+                if e == 0 && a[2] != 0 && !vm::range_in_guest(a[1], a[2]) {
+                    *out = Sys::fail(d::EFAULT_);
+                    return true;
+                }
+                if e == 0 {
+                    e = check_send_route(fd, (a[4] != 0).then_some(&addr)).err().unwrap_or(0);
                 }
                 let dgram = e == 0 && local_dgram(fd);
                 let sflags = MSG_NOSIGNAL
@@ -2240,6 +2389,18 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
             *out = necp_action(a);
             true
         }
+        B_necp_session_open => {
+            *out = policy_session::open();
+            true
+        }
+        B_necp_session_action => {
+            *out = policy_session::action(a);
+            true
+        }
+        B_netagent_trigger => {
+            *out = netagent::user_trigger(a[0], a[1]);
+            true
+        }
         _ => false,
     }
 }
@@ -2293,6 +2454,11 @@ pub fn darwin_interface_scope(addr: &sockaddr_storage) -> Option<u32> {
     link_local_scope(addr).and_then(bsd_if::net_if_darwin_index_for_linux)
 }
 
+fn address_room(dst: u64, len: u64) -> Option<u32> {
+    let room = unsafe { read_guest::<u32>(len)? };
+    vm::range_in_guest(dst, u64::from(room.min(ADDRESS_MAX))).then_some(room)
+}
+
 impl Address {
     fn ptr(&mut self) -> *mut sockaddr {
         ptr::from_mut(&mut self.storage).cast()
@@ -2305,12 +2471,26 @@ impl Address {
         if !vm::range_in_guest(addr, u64::from(size)) {
             return d::EFAULT_;
         }
-        let src = gp::<u8>(addr);
-        if *src.add(1) == 1 {
-            let room = (size as usize - 2).min(DARWIN_UNIX_PATH);
-            return self.read_local(before_nul(core::slice::from_raw_parts(src.add(2), room)), for_bind);
+        let mut src = [0u8; DARWIN_UNIX_SIZE];
+        if !copy_in(src.as_mut_ptr().cast(), addr, 2) {
+            return d::EFAULT_;
         }
-        self.read_inet(src, size)
+        let len = match src[1] {
+            1 => (size as usize).min(DARWIN_UNIX_SIZE),
+            2 => size_of::<sockaddr_in>(),
+            30 => size_of::<sockaddr_in6>(),
+            _ => return d::EAFNOSUPPORT_,
+        };
+        if len > size as usize {
+            return d::EINVAL_;
+        }
+        if len > 2 && !copy_in(src[2..].as_mut_ptr().cast(), addr + 2, len - 2) {
+            return d::EFAULT_;
+        }
+        if src[1] == 1 {
+            return self.read_local(before_nul(&src[2..len]), for_bind);
+        }
+        self.read_inet(src.as_ptr(), size)
     }
 
     unsafe fn read_inet(&mut self, src: *const u8, size: u32) -> c_int {
@@ -2380,6 +2560,16 @@ impl Address {
             self.len = len;
             0
         }
+    }
+
+    fn copy_to_guest(&mut self, dst: u64, len: u64, room: &mut u32) -> bool {
+        let mut bytes = [0u8; DARWIN_UNIX_SIZE];
+        let capacity = (*room).min(ADDRESS_MAX);
+        *room = capacity;
+        // SAFETY: write copies at most the supplied capacity and reports the full size.
+        unsafe { self.write(bytes.as_mut_ptr(), room) };
+        let n = capacity.min(*room) as usize;
+        (n == 0 || copy_out(dst, bytes.as_ptr().cast(), n)) && write_guest(len, room)
     }
 
     unsafe fn write(&mut self, dst: *mut u8, size: *mut u32) {
@@ -2538,6 +2728,7 @@ fn message_flags(flags: u32) -> c_int {
 
 const DARWIN_SOL_SOCKET: c_int = 0xffff;
 const MAX_PASSED_FDS: usize = 253;
+const CONTROL_MAX: usize = 65536;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -2555,7 +2746,7 @@ fn darwin_cmsg_align(n: usize) -> usize {
 }
 
 const CONTROL_STACK_WORDS: usize = 32; // 256 bytes on stack: zero heap alloc for typical cmsgs
-const MAX_INET_CMSGS: usize = 4;
+const MAX_INET_CMSGS: usize = 6;
 
 const _: () = {
     assert!(size_of::<ip_mreq>() == 8);
@@ -2568,8 +2759,12 @@ const _: () = {
 #[derive(Clone, Copy)]
 enum HostInetCmsg {
     IpPktinfo(in_pktinfo),
+    IpTos(c_int),
+    IpTtl(c_int),
     Ipv6Pktinfo(in6_pktinfo),
     Ipv6Hoplimit(c_int),
+    Ipv6Tclass(c_int),
+    Ipv6Dontfrag(c_int),
 }
 
 unsafe fn control_bytes_to_host(
@@ -2611,12 +2806,39 @@ unsafe fn control_bytes_to_host(
                     if crate::torch::is_writable_fd(fd) {
                         return (d::EPERM_, ptr::null_mut(), 0);
                     }
+                    kevent::prepare_poll_fd(fd);
                     fds[nfds] = fd;
                     nfds += 1;
                 }
             }
             _ if matches!(kind, SocketKind::Local | SocketKind::LocalDatagram) => {
                 return (d::EINVAL_, ptr::null_mut(), 0);
+            }
+            (IPPROTO_IP, DARWIN_IP_TOS) => {
+                let tos = match payload_len {
+                    1 => c_int::from(*payload_ptr),
+                    4 => payload_ptr.cast::<c_int>().read_unaligned(),
+                    _ => return (d::EINVAL_, ptr::null_mut(), 0),
+                };
+                if !(0..=255).contains(&tos) || n_inet >= MAX_INET_CMSGS {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                inet_cmsgs[n_inet] = Some(HostInetCmsg::IpTos(tos));
+                n_inet += 1;
+            }
+            // mDNSResponder can reply to multiple peers from the same socket.
+            // Keep the guest's TTL alongside its per-datagram source and interface.
+            (IPPROTO_IP, DARWIN_IP_TTL) if matches!(kind, SocketKind::Ipv4Datagram | SocketKind::Ipv6Datagram) => {
+                let ttl = match payload_len {
+                    1 => c_int::from(*payload_ptr),
+                    4 => payload_ptr.cast::<c_int>().read_unaligned(),
+                    _ => return (d::EINVAL_, ptr::null_mut(), 0),
+                };
+                if !(1..=255).contains(&ttl) || n_inet >= MAX_INET_CMSGS {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                inet_cmsgs[n_inet] = Some(HostInetCmsg::IpTtl(ttl));
+                n_inet += 1;
             }
             (IPPROTO_IP, DARWIN_IP_PKTINFO) => {
                 if payload_len < size_of::<in_pktinfo>() || n_inet >= MAX_INET_CMSGS {
@@ -2635,8 +2857,18 @@ unsafe fn control_bytes_to_host(
                     return (d::EINVAL_, ptr::null_mut(), 0);
                 }
                 let mut pkt = payload_ptr.cast::<in6_pktinfo>().read_unaligned();
+                // The source may have come directly from NET_RT_IFLIST. Reconcile
+                // its embedded Darwin zone before translating the explicit index.
+                let mut index = pkt.ipi6_ifindex as u32;
+                if Ipv6Addr::from(pkt.ipi6_addr.s6_addr).is_unicast_link_local() {
+                    index = match link_local_zone(&pkt.ipi6_addr.s6_addr, index) {
+                        Ok(i) => i,
+                        Err(e) => return (e, ptr::null_mut(), 0),
+                    };
+                    pkt.ipi6_addr.s6_addr[2..4].fill(0);
+                }
                 // libc declares IPv6 interface indexes as signed on Android and unsigned on Linux.
-                pkt.ipi6_ifindex = match translate_darwin_ifindex_to_linux(pkt.ipi6_ifindex as u32) {
+                pkt.ipi6_ifindex = match translate_darwin_ifindex_to_linux(index) {
                     Ok(i) => i as _,
                     Err(e) => return (e, ptr::null_mut(), 0),
                 };
@@ -2649,6 +2881,28 @@ unsafe fn control_bytes_to_host(
                 }
                 let hl = payload_ptr.cast::<c_int>().read_unaligned();
                 inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Hoplimit(hl));
+                n_inet += 1;
+            }
+            (IPPROTO_IPV6, DARWIN_IPV6_TCLASS) => {
+                if payload_len < size_of::<c_int>() || n_inet >= MAX_INET_CMSGS {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                let tclass = payload_ptr.cast::<c_int>().read_unaligned();
+                if !(-1..=255).contains(&tclass) {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Tclass(tclass));
+                n_inet += 1;
+            }
+            (IPPROTO_IPV6, DARWIN_IPV6_DONTFRAG) => {
+                if payload_len < size_of::<c_int>() || n_inet >= MAX_INET_CMSGS {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                let df = payload_ptr.cast::<c_int>().read_unaligned();
+                if !matches!(df, 0 | 1) {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Dontfrag(df));
                 n_inet += 1;
             }
             // Network.framework attaches SO_TRAFFIC_CLASS to each video packet.
@@ -2669,7 +2923,11 @@ unsafe fn control_bytes_to_host(
         let sz = match item {
             HostInetCmsg::IpPktinfo(_) => size_of::<in_pktinfo>(),
             HostInetCmsg::Ipv6Pktinfo(_) => size_of::<in6_pktinfo>(),
-            HostInetCmsg::Ipv6Hoplimit(_) => size_of::<c_int>(),
+            HostInetCmsg::IpTos(_)
+            | HostInetCmsg::IpTtl(_)
+            | HostInetCmsg::Ipv6Hoplimit(_)
+            | HostInetCmsg::Ipv6Tclass(_)
+            | HostInetCmsg::Ipv6Dontfrag(_) => size_of::<c_int>(),
         };
         total_bytes += CMSG_SPACE(sz as u32) as usize;
     }
@@ -2714,12 +2972,24 @@ unsafe fn control_bytes_to_host(
                 ptr::copy_nonoverlapping(ptr::from_ref(pkt).cast::<u8>(), CMSG_DATA(c), bytes as usize);
                 bytes
             }
-            HostInetCmsg::Ipv6Hoplimit(hl) => {
+            HostInetCmsg::IpTos(val)
+            | HostInetCmsg::IpTtl(val)
+            | HostInetCmsg::Ipv6Hoplimit(val)
+            | HostInetCmsg::Ipv6Tclass(val)
+            | HostInetCmsg::Ipv6Dontfrag(val) => {
                 let bytes = size_of::<c_int>() as u32;
                 (*c).cmsg_len = CMSG_LEN(bytes) as _;
-                (*c).cmsg_level = IPPROTO_IPV6;
-                (*c).cmsg_type = LINUX_IPV6_HOPLIMIT;
-                ptr::copy_nonoverlapping(ptr::from_ref(hl).cast::<u8>(), CMSG_DATA(c), bytes as usize);
+                let (level, ty) = match item {
+                    HostInetCmsg::IpTos(_) => (IPPROTO_IP, IP_TOS),
+                    HostInetCmsg::IpTtl(_) => (IPPROTO_IP, IP_TTL),
+                    HostInetCmsg::Ipv6Hoplimit(_) => (IPPROTO_IPV6, LINUX_IPV6_HOPLIMIT),
+                    HostInetCmsg::Ipv6Tclass(_) => (IPPROTO_IPV6, LINUX_IPV6_TCLASS),
+                    HostInetCmsg::Ipv6Dontfrag(_) => (IPPROTO_IPV6, LINUX_IPV6_DONTFRAG),
+                    _ => unreachable!(),
+                };
+                (*c).cmsg_level = level;
+                (*c).cmsg_type = ty;
+                ptr::copy_nonoverlapping(ptr::from_ref(val).cast::<u8>(), CMSG_DATA(c), bytes as usize);
                 bytes
             }
         };
@@ -2735,14 +3005,54 @@ unsafe fn control_to_host(
     stack: &mut [usize; CONTROL_STACK_WORDS],
     heap: &mut Vec<usize>,
 ) -> (c_int, *mut c_void, usize) {
-    if len < DARWIN_CMSG_HEADER as u32 {
+    if !(DARWIN_CMSG_HEADER..=CONTROL_MAX).contains(&(len as usize)) {
         return (d::EINVAL_, ptr::null_mut(), 0);
     }
-    if !vm::range_in_guest(addr, u64::from(len)) {
+    let mut inline = [0u8; 256];
+    let mut large;
+    let guest = if len as usize <= inline.len() {
+        &mut inline[..len as usize]
+    } else {
+        large = vec![0u8; len as usize];
+        &mut large[..]
+    };
+    if !copy_in(guest.as_mut_ptr().cast(), addr, guest.len()) {
         return (d::EFAULT_, ptr::null_mut(), 0);
     }
-    let guest = core::slice::from_raw_parts(gp::<u8>(addr), len as usize);
     control_bytes_to_host(kind, guest, stack, heap)
+}
+
+// A delegated provider lookup may carry IP_PKTINFO for the guest tunnel even
+// after its socket has been moved to the physical uplink. Keep the per-packet
+// interface and source selection consistent with that socket binding.
+unsafe fn scope_provider_control(fd: c_int, msg: &msghdr) {
+    if !utun::has_routes() || !utun::delegated_to_provider(fd) {
+        return;
+    }
+    let Ok(index @ (bsd_if::IFINDEX_WIFI | bsd_if::IFINDEX_CELL)) = bound_ifindex(fd) else { return };
+    let Some(physical) = bsd_if::net_if_linux_index(index) else { return };
+    let mut c = CMSG_FIRSTHDR(msg);
+    while !c.is_null() {
+        if (*c).cmsg_level == IPPROTO_IP && (*c).cmsg_type == IP_PKTINFO {
+            let p = CMSG_DATA(c).cast::<in_pktinfo>();
+            let mut pkt = p.read_unaligned();
+            if bsd_if::net_if_darwin_index_for_linux(pkt.ipi_ifindex as u32).is_some_and(|i| i >= utun::IFINDEX_BASE) {
+                pkt.ipi_ifindex = physical as c_int;
+                pkt.ipi_spec_dst.s_addr = 0;
+                pkt.ipi_addr.s_addr = 0;
+                p.write_unaligned(pkt);
+            }
+        } else if (*c).cmsg_level == IPPROTO_IPV6 && (*c).cmsg_type == IPV6_PKTINFO {
+            let p = CMSG_DATA(c).cast::<in6_pktinfo>();
+            let mut pkt = p.read_unaligned();
+            if bsd_if::net_if_darwin_index_for_linux(pkt.ipi6_ifindex as u32).is_some_and(|i| i >= utun::IFINDEX_BASE) {
+                pkt.ipi6_ifindex = physical as _;
+                pkt.ipi6_addr.s6_addr = [0; 16];
+                p.write_unaligned(pkt);
+            }
+        }
+        c = CMSG_NXTHDR(msg, c);
+    }
 }
 
 unsafe fn push_darwin_cmsg(
@@ -2770,7 +3080,15 @@ unsafe fn push_darwin_cmsg(
     *at = next;
 }
 
-unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags: u8, truncated: &mut bool) -> u32 {
+// Descriptors that fit remain owned by the caller until all guest writes succeed.
+unsafe fn control_to_guest(
+    msg: &msghdr,
+    dst: *mut u8,
+    room: u32,
+    ip_recv_flags: u8,
+    truncated: &mut bool,
+) -> (u32, Vec<c_int>) {
+    let mut rights = Vec::new();
     let room = room as usize;
     let mut at = 0;
     let mut c = CMSG_FIRSTHDR(msg);
@@ -2794,12 +3112,7 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
                         dst.add(at + DARWIN_CMSG_HEADER),
                         fit * size_of::<c_int>(),
                     );
-                    for i in 0..fit {
-                        let received_fd = *fds.add(i);
-                        set_inert_ctl(received_fd, false);
-                        clear_fd_type_cache(received_fd);
-                        clear_fd_net_opts(received_fd);
-                    }
+                    rights.extend_from_slice(core::slice::from_raw_parts(fds, fit));
                     at = room.min(at + darwin_cmsg_align(clen));
                 }
             }
@@ -2822,6 +3135,20 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
                     push_darwin_cmsg(dst, room, &mut at, IPPROTO_IP, DARWIN_IP_RECVIF, &sdl, truncated);
                 }
             }
+            (SOL_SOCKET, SO_TIMESTAMP) if data_len >= size_of::<timeval>() => {
+                let tv = CMSG_DATA(c).cast::<timeval>().read_unaligned();
+                let dtv = DarwinTimeval { sec: tv.tv_sec as i64, usec: tv.tv_usec as i32, pad: 0 };
+                let bytes = core::slice::from_raw_parts(ptr::from_ref(&dtv).cast::<u8>(), size_of::<DarwinTimeval>());
+                push_darwin_cmsg(dst, room, &mut at, DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP, bytes, truncated);
+            }
+            (IPPROTO_IP, IP_TOS) if data_len >= 1 => {
+                let tos = if data_len >= size_of::<c_int>() {
+                    CMSG_DATA(c).cast::<c_int>().read_unaligned() as u8
+                } else {
+                    *CMSG_DATA(c)
+                };
+                push_darwin_cmsg(dst, room, &mut at, IPPROTO_IP, DARWIN_IP_RECVTOS, &[tos], truncated);
+            }
             (IPPROTO_IP, IP_TTL) if data_len >= 1 => {
                 let ttl = if data_len >= size_of::<c_int>() {
                     CMSG_DATA(c).cast::<c_int>().read_unaligned() as u8
@@ -2840,12 +3167,24 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
                 let hl = CMSG_DATA(c).cast::<c_int>().read_unaligned();
                 push_darwin_cmsg(dst, room, &mut at, IPPROTO_IPV6, DARWIN_IPV6_HOPLIMIT, &hl.to_ne_bytes(), truncated);
             }
+            (IPPROTO_IPV6, LINUX_IPV6_TCLASS) if data_len >= size_of::<c_int>() => {
+                let tclass = CMSG_DATA(c).cast::<c_int>().read_unaligned();
+                push_darwin_cmsg(
+                    dst,
+                    room,
+                    &mut at,
+                    IPPROTO_IPV6,
+                    DARWIN_IPV6_TCLASS,
+                    &tclass.to_ne_bytes(),
+                    truncated,
+                );
+            }
             _ => {}
         }
         c = CMSG_NXTHDR(msg, c);
     }
     *truncated |= msg.msg_flags & MSG_CTRUNC != 0;
-    at as u32
+    (at as u32, rights)
 }
 
 #[repr(C)]
@@ -2870,6 +3209,17 @@ struct DarwinMsghdrX {
 
 const _: () = assert!(size_of::<DarwinMsghdrX>() == 56);
 
+// sendmsg_x and recvmsg_x: IP datagram sockets, and connected utun control sockets. NetworkExtension drains a
+// tunnel only with recvmsg_x; refused, its packets stay queued and the socket's EVFILT_READ fires without end.
+fn takes_datagram_batches(fd: c_int) -> Result<(), c_int> {
+    match get_socket_int(fd, SO_DOMAIN) {
+        None => Err(d::err(errno())),
+        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => Ok(()),
+        Some(AF_UNIX) if utun::is_tunnel(fd) => Ok(()),
+        _ => Err(d::EOPNOTSUPP_),
+    }
+}
+
 // Reuse sendmsg's address, scope and control conversion. Return the
 // completed prefix if the next datagram would block or has a bad vector.
 fn send_datagrams(fd: c_int, addr: u64, count: u64, flags: u32) -> Sys {
@@ -2880,21 +3230,18 @@ fn send_datagrams(fd: c_int, addr: u64, count: u64, flags: u32) -> Sys {
     if !vm::range_in_guest(addr, count * size_of::<DarwinMsghdrX>() as u64) {
         return Sys::fail(d::EFAULT_);
     }
-    match get_socket_int(fd, SO_DOMAIN) {
-        None => return Sys::fail(d::err(errno())),
-        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => {}
-        _ => return Sys::fail(d::EOPNOTSUPP_),
+    if let Err(e) = takes_datagram_batches(fd) {
+        return Sys::fail(e);
     }
     let mut host_flags = message_flags(flags);
     for i in 0..count {
-        // SAFETY: checked the entire array above. Each entry begins with a DarwinMsghdr.
-        let msg = unsafe { gp::<DarwinMsghdrX>(addr).add(i as usize) };
-        let result = socket_message(fd, msg as u64, host_flags, false);
+        let msg = addr + i * size_of::<DarwinMsghdrX>() as u64;
+        let result = socket_message(fd, msg, host_flags, false);
         if result.err != 0 {
             return if i == 0 { result } else { Sys::ok(i) };
         }
-        let len = msg as u64 + offset_of!(DarwinMsghdrX, data_len) as u64;
-        if !crate::bsd_sysctl::copy_out(len, ptr::from_ref(&result.v0).cast(), size_of::<u64>()) {
+        let len = msg + offset_of!(DarwinMsghdrX, data_len) as u64;
+        if !write_guest(len, &result.v0) {
             return if i == 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(i) };
         }
         host_flags |= MSG_DONTWAIT;
@@ -2912,60 +3259,59 @@ fn receive_datagrams(fd: c_int, addr: u64, count: u32, flags: u32) -> Sys {
     if !vm::range_in_guest(addr, u64::from(count) * size_of::<DarwinMsghdrX>() as u64) {
         return Sys::fail(d::EFAULT_);
     }
-    match get_socket_int(fd, SO_DOMAIN) {
-        None => return Sys::fail(d::err(errno())),
-        Some(AF_INET | AF_INET6) if get_socket_int(fd, SO_TYPE) == Some(SOCK_DGRAM) => {}
-        _ => return Sys::fail(d::EOPNOTSUPP_),
+    if let Err(e) = takes_datagram_batches(fd) {
+        return Sys::fail(e);
     }
     let mut received = 0;
     let mut host_flags = message_flags(flags);
-    // SAFETY: the entire header array is in the guest range. DarwinMsghdr is the prefix of every entry.
-    unsafe {
-        for i in 0..count {
-            let msg = gp::<DarwinMsghdrX>(addr).add(i as usize);
-            let msg_flags = &raw mut (*msg).header.flags;
-            let result = if msg_flags.read_unaligned() == 0 {
-                socket_message(fd, msg as u64, host_flags, true)
-            } else {
-                Sys::fail(d::EINVAL_)
-            };
-            if result.err != 0 {
-                return if received == 0 { result } else { Sys::ok(received) };
-            }
-            (&raw mut (*msg).data_len).write_unaligned(result.v0 as usize);
-            received += 1;
-            if msg_flags.read_unaligned() & 0x10 != 0 {
-                break;
-            }
-            host_flags |= MSG_DONTWAIT;
+    for i in 0..count {
+        let msg = addr + u64::from(i) * size_of::<DarwinMsghdrX>() as u64;
+        let Some(mut header) = (unsafe { read_guest::<DarwinMsghdr>(msg) }) else {
+            return if received == 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(received) };
+        };
+        let result = if header.flags == 0 {
+            socket_message_inner(fd, msg, host_flags, true, &mut header)
+        } else {
+            Sys::fail(d::EINVAL_)
+        };
+        if result.err != 0 {
+            return if received == 0 { result } else { Sys::ok(received) };
         }
+        if !write_guest(msg + offset_of!(DarwinMsghdrX, data_len) as u64, &result.v0) {
+            return if received == 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(received) };
+        }
+        received += 1;
+        if header.flags & 0x10 != 0 {
+            break;
+        }
+        host_flags |= MSG_DONTWAIT;
     }
     Sys::ok(received)
 }
 
 fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
-    if !vm::range_in_guest(addr, size_of::<DarwinMsghdr>() as u64) {
+    let Some(mut header) = (unsafe { read_guest::<DarwinMsghdr>(addr) }) else {
         return Sys::fail(d::EFAULT_);
-    }
+    };
+    socket_message_inner(fd, addr, flags, receive, &mut header)
+}
+
+fn socket_message_inner(fd: c_int, addr: u64, flags: c_int, receive: bool, h: &mut DarwinMsghdr) -> Sys {
     unsafe {
-        let header = gp::<DarwinMsghdr>(addr);
-        let h = header.read_unaligned();
-        if !(0..=1024).contains(&h.count) {
-            return Sys::fail(d::EINVAL_);
-        }
-        let count = h.count as usize;
-        if count > 0 && !vm::range_in_guest(h.iov as u64, (count * size_of::<iovec>()) as u64) {
-            return Sys::fail(d::EFAULT_);
-        }
-        for i in 0..count {
-            let v = h.iov.add(i).read_unaligned();
-            if v.iov_len != 0 && !vm::range_in_guest(v.iov_base as u64, v.iov_len as u64) {
-                return Sys::fail(d::EFAULT_);
+        let mut stack = [iovec { iov_base: ptr::null_mut(), iov_len: 0 }; 8];
+        let mut heap = Vec::new();
+        let vectors = match socket_vectors(h.iov as u64, h.count as u64, &mut stack, &mut heap) {
+            Ok(vectors) => vectors,
+            Err(e) => return Sys::fail(e),
+        };
+        if !receive && is_inert_ctl(fd) {
+            if let Some(res) = control_send(fd, vectors) {
+                return res;
             }
         }
         let mut msg: msghdr = zeroed();
-        msg.msg_iov = h.iov;
-        msg.msg_iovlen = count as _;
+        msg.msg_iov = vectors.as_mut_ptr();
+        msg.msg_iovlen = vectors.len() as _;
         // Connected TCP traffic normally supplies neither a peer address nor control data.
         // Keep the scratch buffers out of that path, including the common nonblocking miss.
         let mut peer = None;
@@ -2979,9 +3325,6 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
                 let mut e = peer.read(h.name, h.name_len, false);
                 if e == 0 {
                     e = lo_route(fd, peer, false, &mut false);
-                    if e == 0 && !lo_routed(peer) && global_ipv6_unreachable(fd, peer.ptr()) {
-                        e = d::err(ENETUNREACH);
-                    }
                 }
                 if e != 0 {
                     return Sys::fail(e);
@@ -2993,6 +3336,9 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         let mut control_stack;
         let mut control_heap = Vec::<usize>::new();
         if !receive {
+            if let Err(e) = check_send_route(fd, peer.as_ref()) {
+                return Sys::fail(e);
+            }
             let kind = socket_kind(fd);
             if h.control != 0 && h.control_len != 0 && kind != SocketKind::LoopbackUdp {
                 control_stack = [0usize; CONTROL_STACK_WORDS];
@@ -3004,6 +3350,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
                 if !cptr.is_null() {
                     msg.msg_control = cptr;
                     msg.msg_controllen = clen as _;
+                    scope_provider_control(fd, &msg);
                 }
             }
             let dgram = kind.local_datagram();
@@ -3013,11 +3360,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
                 r = sendmsg(fd, &msg, sflags);
             }
             let size = if r < 0 && h.name != 0 {
-                let mut total = 0usize;
-                for i in 0..count {
-                    total = total.wrapping_add(h.iov.add(i).read_unaligned().iov_len);
-                }
-                total
+                vectors.iter().fold(0usize, |total, v| total.wrapping_add(v.iov_len))
             } else {
                 0
             };
@@ -3032,9 +3375,10 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
                 return Sys::fail(d::EFAULT_);
             }
             let fds = MAX_PASSED_FDS.min(control_room as usize / size_of::<c_int>());
-            // Ensure enough host cmsg room for IP_PKTINFO + IP_TTL or IPV6_PKTINFO + IPV6_HOPLIMIT
+            // Ensure enough host cmsg room for IP_PKTINFO + IP_TTL + IP_TOS or
+            // IPV6_PKTINFO + IPV6_HOPLIMIT + IPV6_TCLASS + SO_TIMESTAMP
             // (Linux cmsghdr is 16 B with 8-byte alignment vs Darwin's 12 B with 4-byte alignment).
-            let host_bytes = (CMSG_SPACE((fds * size_of::<c_int>()) as u32) as usize).max(128);
+            let host_bytes = (CMSG_SPACE((fds * size_of::<c_int>()) as u32) as usize).max(192);
             let words = host_bytes.div_ceil(size_of::<usize>());
             if words <= CONTROL_STACK_WORDS {
                 control_stack = [0usize; CONTROL_STACK_WORDS];
@@ -3049,8 +3393,7 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         let mut r = recvmsg(fd, &mut msg, flags);
         if r < 0 && errno() == EFAULT {
             let mut prepared = false;
-            for i in 0..count {
-                let v = h.iov.add(i).read_unaligned();
+            for v in vectors {
                 if v.iov_len != 0 && crate::memobj::prepare_write(v.iov_base as u64, v.iov_len as u64) {
                     prepared = true;
                 }
@@ -3062,22 +3405,47 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         if r < 0 {
             return Sys::fail(d::err(errno()));
         }
-        if let Some(peer) = &mut peer {
-            peer.len = msg.msg_namelen;
-            peer.write(gp(h.name), &raw mut (*header).name_len);
-        }
+        // Decode rights first. Truncated descriptors close during conversion.
+        // Those that fit are either all delivered or all closed on a copy fault.
         let mut truncated = false;
-        let control_len = if control_room != 0 {
-            control_to_guest(&msg, gp(h.control), control_room, fd_ip_recv_flags(fd), &mut truncated)
+        let mut inline = [0u8; 256];
+        let mut large;
+        let stage = if control_room as usize <= inline.len() {
+            &mut inline[..control_room as usize]
         } else {
-            0
+            large = vec![0u8; (control_room as usize).min(CONTROL_MAX)];
+            &mut large[..]
         };
-        (&raw mut (*header).control_len).write_unaligned(control_len);
-        let flags = (if msg.msg_flags & MSG_OOB != 0 { 0x1 } else { 0 })
+        let (control_len, rights) = if stage.is_empty() {
+            (0, Vec::new())
+        } else {
+            control_to_guest(&msg, stage.as_mut_ptr(), stage.len() as u32, fd_ip_recv_flags(fd), &mut truncated)
+        };
+        h.flags = (if msg.msg_flags & MSG_OOB != 0 { 0x1 } else { 0 })
             | (if msg.msg_flags & MSG_EOR != 0 { 0x8 } else { 0 })
             | (if msg.msg_flags & MSG_TRUNC != 0 { 0x10 } else { 0 })
             | (if truncated { 0x20 } else { 0 });
-        (&raw mut (*header).flags).write_unaligned(flags);
+        let name_ok = peer.as_mut().is_none_or(|peer| {
+            peer.len = msg.msg_namelen;
+            peer.copy_to_guest(h.name, addr + offset_of!(DarwinMsghdr, name_len) as u64, &mut h.name_len)
+        });
+        // Only update the output fields. The caller may have changed its pointers during recvmsg.
+        let result_addr = addr + offset_of!(DarwinMsghdr, control_len) as u64;
+        if !name_ok
+            || (control_len != 0 && !copy_out(h.control, stage.as_ptr().cast(), control_len as usize))
+            || !write_guest(result_addr, &[control_len, h.flags])
+        {
+            for received_fd in rights {
+                close(received_fd);
+            }
+            return Sys::fail(d::EFAULT_);
+        }
+        for received_fd in rights {
+            set_inert_ctl(received_fd, netagent::is_fd(received_fd) || netsrc::is_fd(received_fd));
+            clear_fd_type_cache(received_fd);
+            clear_fd_net_opts(received_fd);
+            crate::fsevents::fd_received(received_fd);
+        }
         Sys::ok(r as u64)
     }
 }
@@ -3161,37 +3529,58 @@ fn socket_bound_device(fd: c_int) -> Result<[u8; IFNAMSIZ], c_int> {
     Ok(device)
 }
 
-fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
-    let size = size_of::<u32>() as u64;
-    // SAFETY: buffer lengths and all guest addresses are checked before access.
-    unsafe {
-        if !get {
-            if a[4] < size {
-                return Sys::fail(d::EINVAL_);
-            }
-            if !vm::range_in_guest(a[3], size) {
-                return Sys::fail(d::EFAULT_);
-            }
-            return bind_socket_to_darwin_if(fd, gp::<u32>(a[3]).read_unaligned());
-        }
-        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-            return Sys::fail(d::EFAULT_);
-        }
-        let len = gp::<socklen_t>(a[4]);
-        if u64::from(len.read_unaligned()) < size {
-            return Sys::fail(d::EINVAL_);
-        }
-        if !vm::range_in_guest(a[3], size) {
-            return Sys::fail(d::EFAULT_);
-        }
-        let index = match bound_ifindex(fd) {
-            Ok(index) => index,
-            Err(err) => return Sys::fail(err),
-        };
-        gp::<u32>(a[3]).write_unaligned(index);
-        len.write_unaligned(size as socklen_t);
-        Sys::ok(0)
+fn option_reply<T: Copy>(a: &[u64], value: &T) -> Sys {
+    let len = size_of::<T>() as socklen_t;
+    if !write_guest(a[3], value) || !write_guest(a[4], &len) {
+        return Sys::fail(d::EFAULT_);
     }
+    Sys::ok(0)
+}
+
+// Validate the caller's capacity before asking the host for a fixed-size option.
+fn fixed_option<T: Copy>(a: &[u64], read: impl FnOnce() -> Result<T, c_int>) -> Sys {
+    let Some(cap) = (unsafe { read_guest::<socklen_t>(a[4]) }) else { return Sys::fail(d::EFAULT_) };
+    if (cap as usize) < size_of::<T>() {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !vm::range_in_guest(a[3], size_of::<T>() as u64) {
+        return Sys::fail(d::EFAULT_);
+    }
+    match read() {
+        Err(e) => Sys::fail(e),
+        Ok(value) => option_reply(a, &value),
+    }
+}
+
+fn integer_option(
+    a: &[u64],
+    get: bool,
+    read: impl FnOnce() -> Result<u32, c_int>,
+    set: impl FnOnce(u32) -> Sys,
+) -> Sys {
+    if get {
+        return fixed_option(a, read);
+    }
+    if a[4] < size_of::<u32>() as u64 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let Some(value) = (unsafe { read_guest::<u32>(a[3]) }) else { return Sys::fail(d::EFAULT_) };
+    set(value)
+}
+
+fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
+    integer_option(
+        a,
+        get,
+        || bound_ifindex(fd),
+        |index| {
+            let result = bind_socket_to_darwin_if(fd, index);
+            if result.err == 0 && index >= utun::IFINDEX_BASE {
+                utun::note_scope();
+            }
+            result
+        },
+    )
 }
 
 /// A Darwin AF_MULTIPATH socket is a dual-stack TCP socket with this option set. It does nothing to a TCP socket and
@@ -3357,24 +3746,17 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
         return host(fd);
     }
     if domain == 32 && protocol == 2 {
-        // Keep the other end of the inert kernel control socket outside the guest's fd range.
-        let mut pair = [0 as c_int; 2];
-        unsafe {
-            if socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair.as_mut_ptr()) != 0 {
-                return Sys::fail(d::err(errno()));
-            }
-            let keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
-            close(pair[1]);
-            if keep < 0 {
-                close(pair[0]);
-                return Sys::fail(d::EMFILE_);
-            }
+        // A control socket has no peer until connect selects a provider.
+        // An unbound datagram descriptor can be replaced by that provider.
+        let fd = unsafe { socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Sys::fail(d::err(errno()));
         }
-        set_inert_ctl(pair[0], true);
-        kevent::socket_waiting(pair[0]);
-        cache_socket_kind(pair[0], SocketKind::LocalDatagram);
-        clear_fd_net_opts(pair[0]);
-        return Sys::ok(pair[0] as u64);
+        set_inert_ctl(fd, true);
+        kevent::socket_waiting(fd);
+        cache_socket_kind(fd, SocketKind::LocalDatagram);
+        clear_fd_net_opts(fd);
+        return Sys::ok(fd as u64);
     }
     let exe = cbuf(unsafe { &*crate::g_exe_path.get() });
     ilog!(kMissing, "socket domain %d type %d protocol %d (%s)", domain, ty, protocol, exe.as_ptr());
@@ -3498,12 +3880,13 @@ fn listen_socket(fd: c_int, backlog: c_int) -> Sys {
 
 // (fd, sockaddr* peer, socklen_t* len)
 fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
-    if dst != 0
-        && (!vm::range_in_guest(len, 4)
-            || !vm::range_in_guest(dst, u64::from(unsafe { gp::<u32>(len).read_unaligned() }.min(ADDRESS_MAX))))
-    {
+    let mut room = if dst == 0 {
+        0
+    } else if let Some(room) = address_room(dst, len) {
+        room
+    } else {
         return Sys::fail(d::EFAULT_);
-    }
+    };
     unsafe {
         let mut peer = Address::default();
         let conn = accept(fd, peer.ptr(), &mut peer.len);
@@ -3540,20 +3923,24 @@ fn accept_socket(fd: c_int, dst: u64, len: u64) -> Sys {
             close(conn);
             return Sys::fail(d::err(ECONNABORTED));
         }
+        if dst != 0 && !peer.copy_to_guest(dst, len, &mut room) {
+            close(conn);
+            return Sys::fail(d::EFAULT_);
+        }
         if loopback(&peer.storage) {
             crate::usb_mux::publish(conn, false);
         }
         set_inert_ctl(conn, false);
         cache_socket_kind(conn, SocketKind::new(peer.storage.ss_family as c_int, SOCK_STREAM));
         clear_fd_net_opts(conn);
+        // An accepted stream is already connected. It must not inherit the
+        // waiting state of a previously closed socket using the same fd.
+        kevent::socket_ready(conn);
         tcp_endpoints::connected(conn);
         // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
         let flags = fcntl(fd, F_GETFL);
         if flags >= 0 && flags & O_NONBLOCK != 0 {
             fcntl(conn, F_SETFL, fcntl(conn, F_GETFL) | O_NONBLOCK);
-        }
-        if dst != 0 {
-            peer.write(gp(dst), gp(len));
         }
         Sys::ok(conn as u64)
     }
@@ -3586,6 +3973,10 @@ fn global_ipv6_unreachable(fd: c_int, sa: *const sockaddr) -> bool {
     if (a6[0] & 0xfe) == 0xfc {
         return false; // ULA fc00::/7
     }
+    // An unscoped host probe cannot see the tunnel's IPv6 routing table.
+    if matches!(bound_ifindex(fd), Ok(index) if index >= utun::IFINDEX_BASE) {
+        return false;
+    }
     // SAFETY: local probe socket closed before return.
     unsafe {
         let p = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
@@ -3604,10 +3995,23 @@ fn global_ipv6_unreachable(fd: c_int, sa: *const sockaddr) -> bool {
     }
 }
 
+// Select and install the guest route before probing the host. A physical
+// IPv4-only uplink can still carry a tunnel with a global IPv6 destination.
+fn check_send_route(fd: c_int, dst: Option<&Address>) -> Result<(), c_int> {
+    let Some(dst) = dst else { return policy_session::check_connected(fd) };
+    policy_session::check(fd, Some(dst))?;
+    if !lo_routed(dst) && global_ipv6_unreachable(fd, ptr::from_ref(&dst.storage).cast()) {
+        return Err(d::err(ENETUNREACH));
+    }
+    Ok(())
+}
+
 fn connect_socket(fd: c_int, dst: &mut Address, web_quic: bool) -> Sys {
-    if !lo_routed(dst) && global_ipv6_unreachable(fd, dst.ptr()) {
-        kevent::socket_ready(fd);
-        return Sys::fail(d::err(ENETUNREACH));
+    if let Err(e) = check_send_route(fd, Some(dst)) {
+        if e == d::err(ENETUNREACH) {
+            kevent::socket_ready(fd);
+        }
+        return Sys::fail(e);
     }
     let guard = if web_quic {
         let Some(cookie) = socket_cookie(fd) else { return Sys::fail(d::err(ENETUNREACH)) };
@@ -3674,23 +4078,29 @@ unsafe fn local_peer_pid(fd: c_int, a: &[u64]) -> Sys {
     Sys::ok(0)
 }
 
-unsafe fn advisory_option(a: &[u64], get: bool) -> Sys {
+fn zero_guest(mut addr: u64, mut len: usize) -> bool {
+    static ZERO: [u8; 4096] = [0; 4096];
+    while len > 0 {
+        let n = len.min(ZERO.len());
+        if !copy_out(addr, ZERO.as_ptr().cast(), n) {
+            return false;
+        }
+        addr += n as u64;
+        len -= n;
+    }
+    true
+}
+
+fn advisory_option(a: &[u64], get: bool) -> Sys {
     if get && a[3] != 0 && a[4] != 0 {
-        if !vm::range_in_guest(a[4], size_of::<u32>() as u64) {
+        let Some(n) = (unsafe { read_guest::<u32>(a[4]) }) else { return Sys::fail(d::EFAULT_) };
+        if !zero_guest(a[3], n.min(4096) as usize) {
             return Sys::fail(d::EFAULT_);
-        }
-        let n = gp::<u32>(a[4]).read_unaligned().min(4096);
-        if n != 0 && !vm::range_in_guest(a[3], u64::from(n)) {
-            return Sys::fail(d::EFAULT_);
-        }
-        if n != 0 {
-            ptr::write_bytes(gp::<u8>(a[3]), 0, n as usize);
         }
     }
     Sys::ok(0)
 }
 
-// Darwin arm64 struct timeval has 32-bit tv_usec + 4-byte padding; Linux uses 64-bit tv_usec.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DarwinTimeval {
@@ -3704,14 +4114,15 @@ const _: () = assert!(size_of::<DarwinTimeval>() == 16);
 /// Maps simple pass-through Darwin `IPPROTO_IP` options to `(linux_opt, is_u8_or_int)`.
 fn translate_simple_ip_opt(darwin_opt: c_int) -> Option<(c_int, bool)> {
     match darwin_opt {
-        3 => Some((IP_TOS, false)),
-        4 => Some((IP_TTL, false)),
+        DARWIN_IP_TOS => Some((IP_TOS, false)),
+        DARWIN_IP_TTL => Some((IP_TTL, false)),
         DARWIN_IP_MULTICAST_IF => Some((IP_MULTICAST_IF, false)),
         DARWIN_IP_MULTICAST_TTL => Some((IP_MULTICAST_TTL, true)),
         DARWIN_IP_MULTICAST_LOOP => Some((IP_MULTICAST_LOOP, true)),
         DARWIN_IP_ADD_MEMBERSHIP => Some((IP_ADD_MEMBERSHIP, false)),
         DARWIN_IP_DROP_MEMBERSHIP => Some((IP_DROP_MEMBERSHIP, false)),
         DARWIN_IP_RECVTTL => Some((IP_RECVTTL, false)),
+        DARWIN_IP_RECVTOS => Some((IP_RECVTOS, false)),
         _ => None,
     }
 }
@@ -3723,8 +4134,10 @@ fn translate_simple_ipv6_opt(darwin_opt: c_int) -> Option<c_int> {
         DARWIN_IPV6_MULTICAST_HOPS => Some(IPV6_MULTICAST_HOPS),
         DARWIN_IPV6_MULTICAST_LOOP => Some(IPV6_MULTICAST_LOOP),
         27 => Some(IPV6_V6ONLY),
-        36 => Some(IPV6_TCLASS),
+        DARWIN_IPV6_RECVTCLASS => Some(LINUX_IPV6_RECVTCLASS),
+        DARWIN_IPV6_TCLASS => Some(LINUX_IPV6_TCLASS),
         DARWIN_IPV6_RECVHOPLIMIT => Some(LINUX_IPV6_RECVHOPLIMIT),
+        DARWIN_IPV6_USE_MIN_MTU => Some(LINUX_IPV6_USE_MIN_MTU),
         DARWIN_IPV6_RECVPKTINFO => Some(LINUX_IPV6_RECVPKTINFO),
         DARWIN_IPV6_DONTFRAG => Some(LINUX_IPV6_DONTFRAG),
         _ => None,
@@ -4062,8 +4475,8 @@ unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
     if a[3] == 0 || a[4] == 0 || !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
         return Sys::fail(d::EFAULT_);
     }
-    let len_ptr = gp::<socklen_t>(a[4]);
-    let cap = len_ptr.read_unaligned() as usize;
+    let Some(cap) = read_guest::<socklen_t>(a[4]) else { return Sys::fail(d::EFAULT_) };
+    let cap = cap as usize;
     let public = a[2] as c_int == DARWIN_TCP_CONNECTION_INFO;
     let copy_len = cap.min(if public {
         size_of::<crate::carplay::DarwinTcpConnectionInfo>()
@@ -4077,6 +4490,12 @@ unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
     let mut raw_len = size_of::<LinuxTcpInfoRaw>() as socklen_t;
     if getsockopt(fd, IPPROTO_TCP, libc::TCP_INFO, ptr::from_mut(&mut raw).cast(), &mut raw_len) < 0 {
         return Sys::fail(d::err(errno()));
+    }
+    // EVFILT_SOCK NOTE_CONNECTED can transition a TCP socket to connected without reading SO_ERROR;
+    // assign the NECP stream flow when Network.framework queries TCP_CONNECTION_INFO / TCP_INFO.
+    if raw.tcpi_state == 1 {
+        tcp_endpoints::connected(fd);
+        necp_socket_path(fd, SocketCheck::StreamReady);
     }
     let mut queued: c_int = 0;
     let _ = ioctl(fd, TIOCOUTQ, ptr::from_mut(&mut queued));
@@ -4114,13 +4533,16 @@ unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
         0
     };
     let info = crate::carplay::translate_tcp_info(&snap, queued_bytes, darwin_iface);
-    if public {
-        let connection = info.connection_info(raw.tcpi_total_retrans);
-        ptr::copy_nonoverlapping(ptr::from_ref(&connection).cast::<u8>(), gp::<u8>(a[3]), copy_len);
-    } else if copy_len > 0 {
-        ptr::copy_nonoverlapping(ptr::from_ref(&info).cast::<u8>(), gp::<u8>(a[3]), copy_len);
+    let copied = copy_len == 0
+        || if public {
+            let connection = info.connection_info(raw.tcpi_total_retrans);
+            copy_out(a[3], ptr::from_ref(&connection).cast(), copy_len)
+        } else {
+            copy_out(a[3], ptr::from_ref(&info).cast(), copy_len)
+        };
+    if !copied || !write_guest(a[4], &(copy_len as socklen_t)) {
+        return Sys::fail(d::EFAULT_);
     }
-    len_ptr.write_unaligned(copy_len as socklen_t);
     Sys::ok(0)
 }
 
@@ -4132,10 +4554,7 @@ fn socket_linger(fd: c_int, a: &[u64], get: bool, ticks: bool) -> Sys {
             if a[4] != size {
                 return Sys::fail(d::EINVAL_);
             }
-            if !vm::range_in_guest(a[3], size) {
-                return Sys::fail(d::EFAULT_);
-            }
-            let mut value = gp::<linger>(a[3]).read_unaligned();
+            let Some(mut value) = read_guest::<linger>(a[3]) else { return Sys::fail(d::EFAULT_) };
             if value.l_onoff == 0 {
                 value.l_linger = 0;
             } else if value.l_linger < 0 {
@@ -4146,27 +4565,17 @@ fn socket_linger(fd: c_int, a: &[u64], get: bool, ticks: bool) -> Sys {
             }
             return host(setsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::from_ref(&value).cast(), size as socklen_t));
         }
-        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-            return Sys::fail(d::EFAULT_);
-        }
-        let len = gp::<socklen_t>(a[4]);
-        if u64::from(len.read_unaligned()) < size {
-            return Sys::fail(d::EINVAL_);
-        }
-        if !vm::range_in_guest(a[3], size) {
-            return Sys::fail(d::EFAULT_);
-        }
-        let mut value: linger = zeroed();
-        let mut written = size as socklen_t;
-        if getsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::from_mut(&mut value).cast(), &mut written) < 0 {
-            return Sys::fail(d::err(errno()));
-        }
-        if ticks {
-            value.l_linger = value.l_linger.saturating_mul(DARWIN_LINGER_TICKS_PER_SECOND);
-        }
-        gp::<linger>(a[3]).write_unaligned(value);
-        len.write_unaligned(written);
-        Sys::ok(0)
+        fixed_option(a, || {
+            let mut value: linger = zeroed();
+            let mut written = size as socklen_t;
+            if getsockopt(fd, SOL_SOCKET, SO_LINGER, ptr::from_mut(&mut value).cast(), &mut written) < 0 {
+                return Err(d::err(errno()));
+            }
+            if ticks {
+                value.l_linger = value.l_linger.saturating_mul(DARWIN_LINGER_TICKS_PER_SECOND);
+            }
+            Ok(value)
+        })
     }
 }
 
@@ -4375,7 +4784,49 @@ fn socket_buffer_option(fd: c_int, a: &[u64], get: bool, domain: c_int) -> Sys {
     Sys::ok(0)
 }
 
+// Keep small option buffers local. For larger values Linux copies to or
+// from the guest directly, so prepare writable snapshots before a get.
+fn host_socket_option(fd: c_int, level: c_int, opt: c_int, a: &[u64], get: bool, capacity: socklen_t) -> Sys {
+    let mut bytes = [0u8; 4096];
+    let n = capacity as usize;
+    let value = if n == 0 {
+        ptr::null_mut()
+    } else if n <= bytes.len() {
+        if !get && !copy_in(bytes.as_mut_ptr().cast(), a[3], n) {
+            return Sys::fail(d::EFAULT_);
+        }
+        bytes.as_mut_ptr().cast()
+    } else {
+        if !vm::range_in_guest(a[3], n as u64) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if get {
+            crate::memobj::prepare_write(a[3], n as u64);
+        }
+        gp(a[3])
+    };
+    if !get {
+        return host(unsafe { setsockopt(fd, level, opt, value, capacity) });
+    }
+    let mut len = capacity;
+    if unsafe { getsockopt(fd, level, opt, value, &mut len) } < 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    let written = n.min(len as usize);
+    if (n <= bytes.len() && written != 0 && !copy_out(a[3], bytes.as_ptr().cast(), written)) || !write_guest(a[4], &len)
+    {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
 fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
+    if let Some(res) = netagent::sockopt(fd, a, get) {
+        return res;
+    }
+    if let Some(res) = utun::sockopt(fd, a[1] as c_int, a[2] as c_int, a[3], a[4], get) {
+        return res;
+    }
     let mut level = a[1] as c_int;
     let mut opt = a[2] as c_int;
     unsafe {
@@ -4388,8 +4839,26 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             // Non-socket descriptors (e.g. eventfd for PF_SYSTEM): advisory options.
             return advisory_option(a, get);
         }
+        if domain == AF_UNIX && level == 0 && matches!(opt, 2 | 3) {
+            return unix_peer::option(fd, a[3], a[4], get);
+        }
+        if level == 0xffff && opt == 0x1109 {
+            if domain != AF_INET && domain != AF_INET6 {
+                return Sys::fail(d::EINVAL_);
+            }
+            return socket_attrs::option(fd, a[3], a[4], get);
+        }
+        if level == 0xffff && opt == 0x1107 {
+            if domain != AF_INET && domain != AF_INET6 {
+                return Sys::fail(d::EINVAL_);
+            }
+            return socket_attrs::delegate_option(fd, a[3], a[4], get);
+        }
         if level == 0xffff && opt == DARWIN_SO_NECP_CLIENTUUID {
-            if domain != AF_INET {
+            // Network.framework registers before connectx, when even an IPv4
+            // destination can have an AF_INET6 socket. The UUID identifies the
+            // socket. Only sample() can assign a path from its connected tuple.
+            if !matches!(domain, AF_INET | AF_INET6) {
                 return Sys::fail(d::ENOPROTOOPT_);
             }
             let stream = match (get_socket_int(fd, SO_TYPE), get_socket_int(fd, SO_PROTOCOL)) {
@@ -4439,6 +4908,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 }
                 DARWIN_SO_OOBINLINE => opt = SO_OOBINLINE,
                 0x200 => opt = SO_REUSEPORT,
+                DARWIN_SO_TIMESTAMP => opt = SO_TIMESTAMP,
                 0x1001..=0x1004 => return socket_buffer_option(fd, a, get, domain),
                 0x1005 => {
                     opt = SO_SNDTIMEO;
@@ -4458,11 +4928,14 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                     }
                     nosigpipe = true;
                 }
-                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / lockdownd. mDNSResponder
-                // sets SO_RANDOMPORT (0x1082; Linux already picks ephemeral ports at random), SO_DELEGATED (0x1107) and
-                // SO_NOWAKEFROMSLEEP (0x10000) on its resolver sockets and logged each refusal, 144 times in one Tab S9 boot.
-                0x1081 | 0x1082 | 0x1086 | 0x1102 | 0x1104 | 0x1106 | 0x1107 | 0x1108 | 0x1109 | 0x1110 | 0x1115
-                | 0x1116 | 0x10000 => {
+                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / mDNSResponder / configd / rapportd / symptomsd / lockdownd:
+                // SO_NOADDRERR (0x1023), SO_RESTRICTIONS (0x1081), SO_RANDOMPORT (0x1082), SO_TRAFFIC_CLASS (0x1086),
+                // SO_DEFUNCTOK (0x1100), SO_OPPORTUNISTIC (0x1102), SO_RECV_ANYIF (0x1104), 0x1106,
+                // SO_DELEGATED_UUID (0x1108), SO_NECP_ATTRIBUTES (0x1109), SO_CFIL_SOCK_ID (0x1110),
+                // SO_MARK_CELLFALLBACK (0x1115), SO_NET_SERVICE_TYPE (0x1116), SO_NECP_LISTENUUID (0x1120),
+                // SO_WANT_KEV_SOCKET_CLOSED (0x1124), SO_NOWAKEFROMSLEEP (0x10000), SO_NOAPNFALLBK (0x20000).
+                0x1023 | 0x1081 | 0x1082 | 0x1086 | 0x1100 | 0x1102 | 0x1104 | 0x1106 | 0x1108 | 0x1109 | 0x1110
+                | 0x1115 | 0x1116 | 0x1120 | 0x1124 | 0x10000 | 0x20000 => {
                     if !get {
                         return Sys::ok(0);
                     }
@@ -4482,64 +4955,20 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                             DARWIN_IP_RECVIF => FD_RECV_IF,
                             _ => FD_RECV_DSTADDR,
                         };
-                        if !get {
-                            if a[4] < size_of::<c_int>() as u64 {
-                                return Sys::fail(d::EINVAL_);
-                            }
-                            if !vm::range_in_guest(a[3], size_of::<c_int>() as u64) {
-                                return Sys::fail(d::EFAULT_);
-                            }
-                            let enabled = gp::<c_int>(a[3]).read_unaligned() != 0;
-                            return set_ip_recv_opt(fd, recv_bit, enabled);
-                        }
-                        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-                            return Sys::fail(d::EFAULT_);
-                        }
-                        let len_ptr = gp::<socklen_t>(a[4]);
-                        if (len_ptr.read_unaligned() as usize) < size_of::<c_int>() {
-                            return Sys::fail(d::EINVAL_);
-                        }
-                        if !vm::range_in_guest(a[3], size_of::<c_int>() as u64) {
-                            return Sys::fail(d::EFAULT_);
-                        }
-                        return match get_ip_recv_opt(fd, recv_bit) {
-                            Ok(val) => {
-                                gp::<c_int>(a[3]).write_unaligned(val);
-                                len_ptr.write_unaligned(size_of::<c_int>() as socklen_t);
-                                Sys::ok(0)
-                            }
-                            Err(e) => Sys::fail(e),
-                        };
+                        return integer_option(
+                            a,
+                            get,
+                            || get_ip_recv_opt(fd, recv_bit).map(|v| v as u32),
+                            |enabled| set_ip_recv_opt(fd, recv_bit, enabled != 0),
+                        );
                     }
                     DARWIN_IP_MULTICAST_IFINDEX => {
-                        if !get {
-                            if a[4] < size_of::<u32>() as u64 {
-                                return Sys::fail(d::EINVAL_);
-                            }
-                            if !vm::range_in_guest(a[3], size_of::<u32>() as u64) {
-                                return Sys::fail(d::EFAULT_);
-                            }
-                            let idx = gp::<u32>(a[3]).read_unaligned();
-                            return set_ip_multicast_ifindex(fd, idx);
-                        }
-                        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-                            return Sys::fail(d::EFAULT_);
-                        }
-                        let len_ptr = gp::<socklen_t>(a[4]);
-                        if (len_ptr.read_unaligned() as usize) < size_of::<u32>() {
-                            return Sys::fail(d::EINVAL_);
-                        }
-                        if !vm::range_in_guest(a[3], size_of::<u32>() as u64) {
-                            return Sys::fail(d::EFAULT_);
-                        }
-                        return match get_ip_multicast_ifindex(fd) {
-                            Ok(idx) => {
-                                gp::<u32>(a[3]).write_unaligned(idx);
-                                len_ptr.write_unaligned(size_of::<u32>() as socklen_t);
-                                Sys::ok(0)
-                            }
-                            Err(e) => Sys::fail(e),
-                        };
+                        return integer_option(
+                            a,
+                            get,
+                            || get_ip_multicast_ifindex(fd),
+                            |idx| set_ip_multicast_ifindex(fd, idx),
+                        );
                     }
                     DARWIN_IP_BOUND_IF => return socket_bound_if(fd, a, get),
                     DARWIN_IP_DONTFRAG => {
@@ -4610,34 +5039,12 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             } else {
                 match opt {
                     DARWIN_IPV6_MULTICAST_IF => {
-                        if !get {
-                            if a[4] < size_of::<u32>() as u64 {
-                                return Sys::fail(d::EINVAL_);
-                            }
-                            if !vm::range_in_guest(a[3], size_of::<u32>() as u64) {
-                                return Sys::fail(d::EFAULT_);
-                            }
-                            let idx = gp::<u32>(a[3]).read_unaligned();
-                            return set_ipv6_multicast_if(fd, idx);
-                        }
-                        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-                            return Sys::fail(d::EFAULT_);
-                        }
-                        let len_ptr = gp::<socklen_t>(a[4]);
-                        if (len_ptr.read_unaligned() as usize) < size_of::<u32>() {
-                            return Sys::fail(d::EINVAL_);
-                        }
-                        if !vm::range_in_guest(a[3], size_of::<u32>() as u64) {
-                            return Sys::fail(d::EFAULT_);
-                        }
-                        return match get_ipv6_multicast_if(fd) {
-                            Ok(idx) => {
-                                gp::<u32>(a[3]).write_unaligned(idx);
-                                len_ptr.write_unaligned(size_of::<u32>() as socklen_t);
-                                Sys::ok(0)
-                            }
-                            Err(e) => Sys::fail(e),
-                        };
+                        return integer_option(
+                            a,
+                            get,
+                            || get_ipv6_multicast_if(fd),
+                            |idx| set_ipv6_multicast_if(fd, idx),
+                        );
                     }
                     DARWIN_IPV6_JOIN_GROUP | DARWIN_IPV6_LEAVE_GROUP => {
                         if get {
@@ -4646,10 +5053,9 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                         if a[4] < size_of::<ipv6_mreq>() as u64 {
                             return Sys::fail(d::EINVAL_);
                         }
-                        if !vm::range_in_guest(a[3], size_of::<ipv6_mreq>() as u64) {
+                        let Some(mreq) = read_guest::<ipv6_mreq>(a[3]) else {
                             return Sys::fail(d::EFAULT_);
-                        }
-                        let mreq = gp::<ipv6_mreq>(a[3]).read_unaligned();
+                        };
                         let linux_opt =
                             if opt == DARWIN_IPV6_JOIN_GROUP { IPV6_ADD_MEMBERSHIP } else { IPV6_DROP_MEMBERSHIP };
                         return set_ipv6_group_membership(fd, linux_opt, mreq);
@@ -4669,88 +5075,39 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             return Sys::fail(d::ENOPROTOOPT_);
         }
         if let Some(req) = ioctl_query {
-            if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64)
-                || !vm::range_in_guest(a[3], size_of::<c_int>() as u64)
-            {
-                return Sys::fail(d::EFAULT_);
-            }
-            let len_ptr = gp::<socklen_t>(a[4]);
-            if (len_ptr.read_unaligned() as usize) < size_of::<c_int>() {
-                return Sys::fail(d::EINVAL_);
-            }
-            let mut val: c_int = 0;
-            if ioctl(fd, req as _, ptr::from_mut(&mut val)) < 0 {
-                return Sys::fail(d::err(errno()));
-            }
-            gp::<c_int>(a[3]).write_unaligned(val);
-            len_ptr.write_unaligned(size_of::<c_int>() as socklen_t);
-            return Sys::ok(0);
+            return fixed_option(a, || {
+                let mut val: c_int = 0;
+                if ioctl(fd, req as _, ptr::from_mut(&mut val)) < 0 {
+                    return Err(d::err(errno()));
+                }
+                Ok(val)
+            });
         }
         if is_timeval {
             if !get {
                 if a[4] != size_of::<DarwinTimeval>() as u64 {
                     return Sys::fail(d::EINVAL_);
                 }
-                if !vm::range_in_guest(a[3], size_of::<DarwinTimeval>() as u64) {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let dtv = gp::<DarwinTimeval>(a[3]).read_unaligned();
+                let Some(dtv) = read_guest::<DarwinTimeval>(a[3]) else { return Sys::fail(d::EFAULT_) };
                 let ltv = timeval { tv_sec: dtv.sec as _, tv_usec: dtv.usec as _ };
                 return host(setsockopt(fd, level, opt, ptr::from_ref(&ltv).cast(), size_of::<timeval>() as socklen_t));
             }
-            if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-                return Sys::fail(d::EFAULT_);
-            }
-            let len_ptr = gp::<socklen_t>(a[4]);
-            if (len_ptr.read_unaligned() as usize) < size_of::<DarwinTimeval>() {
-                return Sys::fail(d::EINVAL_);
-            }
-            if !vm::range_in_guest(a[3], size_of::<DarwinTimeval>() as u64) {
-                return Sys::fail(d::EFAULT_);
-            }
-            let mut ltv: timeval = zeroed();
-            let mut llen = size_of::<timeval>() as socklen_t;
-            if getsockopt(fd, level, opt, ptr::from_mut(&mut ltv).cast(), &mut llen) < 0 {
-                return Sys::fail(d::err(errno()));
-            }
-            let dtv = DarwinTimeval { sec: ltv.tv_sec as i64, usec: ltv.tv_usec as i32, pad: 0 };
-            gp::<DarwinTimeval>(a[3]).write_unaligned(dtv);
-            len_ptr.write_unaligned(size_of::<DarwinTimeval>() as socklen_t);
-            return Sys::ok(0);
-        }
-        if u8_or_int {
-            if !get {
-                if a[4] == 1 {
-                    if !vm::range_in_guest(a[3], 1) {
-                        return Sys::fail(d::EFAULT_);
-                    }
-                    let byte = [gp::<u8>(a[3]).read_unaligned()];
-                    return set_u8_or_int_opt(fd, level, opt, &byte);
+            return fixed_option(a, || {
+                let mut ltv: timeval = zeroed();
+                let mut llen = size_of::<timeval>() as socklen_t;
+                if getsockopt(fd, level, opt, ptr::from_mut(&mut ltv).cast(), &mut llen) < 0 {
+                    return Err(d::err(errno()));
                 }
-            } else {
-                if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-                    return Sys::fail(d::EFAULT_);
-                }
-                let len_ptr = gp::<socklen_t>(a[4]);
-                if len_ptr.read_unaligned() == 1 {
-                    if !vm::range_in_guest(a[3], 1) {
-                        return Sys::fail(d::EFAULT_);
-                    }
-                    let mut byte = [0u8; 1];
-                    return match get_u8_or_int_opt(fd, level, opt, &mut byte) {
-                        Ok(n) => {
-                            gp::<u8>(a[3]).write_unaligned(byte[0]);
-                            len_ptr.write_unaligned(n);
-                            Sys::ok(0)
-                        }
-                        Err(e) => Sys::fail(e),
-                    };
-                }
-            }
+                Ok(DarwinTimeval { sec: ltv.tv_sec as i64, usec: ltv.tv_usec as i32, pad: 0 })
+            });
         }
         if !get {
             if a[4] != 0 && !vm::range_in_guest(a[3], a[4]) {
                 return Sys::fail(d::EFAULT_);
+            }
+            if u8_or_int && a[4] == 1 {
+                let Some(byte) = read_guest::<u8>(a[3]) else { return Sys::fail(d::EFAULT_) };
+                return set_u8_or_int_opt(fd, level, opt, &[byte]);
             }
             // Darwin IP_MULTICAST_IF takes either an IPv4 address or an indexed ip_mreqn.
             // A raw guest en0 index can name a completely different device on Android.
@@ -4761,64 +5118,47 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 }
                 return set_ip_multicast_request(fd, request);
             }
-            let r = setsockopt(fd, level, opt, gp(a[3]), a[4] as socklen_t);
-            if r == 0 && level == IPPROTO_IP && opt == IP_MULTICAST_IF && (0..FD_CACHE_BITS).contains(&fd) {
+            let result = host_socket_option(fd, level, opt, a, false, a[4] as socklen_t);
+            if result.err == 0 && level == IPPROTO_IP && opt == IP_MULTICAST_IF && (0..FD_CACHE_BITS).contains(&fd) {
                 FD_IP_MC_IFINDEX[fd as usize].store(0, Ordering::Relaxed);
             }
-            return host(r);
+            return result;
         }
         if level == SOL_SOCKET && opt == SO_ERROR {
             return socket_error(fd, a);
         }
-        if !vm::range_in_guest(a[4], size_of::<socklen_t>() as u64) {
-            return Sys::fail(d::EFAULT_);
-        }
-        let len_ptr = gp::<socklen_t>(a[4]);
         if out_if || dontfrag || nosigpipe || policy {
-            if !vm::range_in_guest(a[3], size_of::<c_int>() as u64) {
-                return Sys::fail(d::EFAULT_);
-            }
-            if (len_ptr.read_unaligned() as usize) < size_of::<c_int>() {
-                return Sys::fail(d::EINVAL_);
-            }
-            let mut value: c_int = 0;
-            let mut out_len = size_of::<c_int>() as socklen_t;
-            len_ptr.write_unaligned(out_len);
-            if nosigpipe {
-                value = 1;
-            } else if policy {
-                value = 0;
-            } else if out_if {
-                value = match connected_out_if(fd) {
-                    Ok(index) => index as c_int,
-                    Err(err) => return Sys::fail(err),
-                };
-            } else {
-                let r = getsockopt(fd, level, opt, ptr::from_mut(&mut value).cast(), &mut out_len);
-                len_ptr.write_unaligned(out_len);
-                if r < 0 {
-                    return Sys::fail(d::err(errno()));
+            return fixed_option(a, || {
+                if nosigpipe {
+                    return Ok(1i32);
                 }
-                if dontfrag {
-                    value = c_int::from(value == IP_PMTUDISC_DO);
-                } else if value != 0 {
-                    value = d::err(value);
+                if policy {
+                    return Ok(0);
                 }
-            }
-            // Network.framework checks IP_OUT_IF after a nonblocking connect.
-            if out_if && value != 0 {
-                necp_socket_path(fd, SocketCheck::StreamReady);
-            }
-            gp::<c_int>(a[3]).write_unaligned(value);
-            return Sys::ok(0);
+                if out_if {
+                    let index = connected_out_if(fd)?;
+                    if index != 0 {
+                        necp_socket_path(fd, SocketCheck::StreamReady);
+                    }
+                    return Ok(index as c_int);
+                }
+                let mut value: c_int = 0;
+                let mut out_len = size_of::<c_int>() as socklen_t;
+                if getsockopt(fd, level, opt, ptr::from_mut(&mut value).cast(), &mut out_len) < 0 {
+                    return Err(d::err(errno()));
+                }
+                Ok(c_int::from(value == IP_PMTUDISC_DO))
+            });
         }
-        let mut out_len = len_ptr.read_unaligned();
-        if out_len != 0 && !vm::range_in_guest(a[3], u64::from(out_len)) {
-            return Sys::fail(d::EFAULT_);
+        let Some(capacity) = read_guest::<socklen_t>(a[4]) else { return Sys::fail(d::EFAULT_) };
+        if u8_or_int && capacity == 1 {
+            let mut byte = [0u8; 1];
+            return match get_u8_or_int_opt(fd, level, opt, &mut byte) {
+                Ok(_) => option_reply(a, &byte),
+                Err(e) => Sys::fail(e),
+            };
         }
-        let r = getsockopt(fd, level, opt, gp(a[3]), &mut out_len);
-        len_ptr.write_unaligned(out_len);
-        host(r)
+        host_socket_option(fd, level, opt, a, true, capacity)
     }
 }
 
@@ -4837,8 +5177,43 @@ struct NecpClient {
 }
 
 impl NecpClient {
+    // Both client path evaluation and assigned flows use the guest route,
+    // unless the client required a specific interface or owns the tunnel.
+    fn routed_interface(&self, routes: NecpRoutes, remote: Option<IpAddr>) -> u32 {
+        self.routed_interface_with(routes, remote, utun::tunnel_route, || {
+            utun::provider_tree(crate::proc::guest_pid_of_signal_safe(self.pid))
+        })
+    }
+
+    fn routed_interface_with(
+        &self,
+        routes: NecpRoutes,
+        remote: Option<IpAddr>,
+        tunnel_route: impl FnOnce(IpAddr) -> Option<u32>,
+        is_provider: impl FnOnce() -> bool,
+    ) -> u32 {
+        let destination = match self.scope {
+            NecpScope::Ipv4Peer(ip) => Some(IpAddr::from(ip.to_ne_bytes())),
+            NecpScope::Ipv6Peer(ip) => Some(IpAddr::from(ip)),
+            // Network.framework can retain the physical Wi-Fi scope while
+            // the guest's destination route selects a packet tunnel.
+            NecpScope::Primary | NecpScope::Wifi if self.socket_wifi => remote,
+            _ => None,
+        };
+        if let Some(index) = destination.and_then(tunnel_route) {
+            if !is_provider() {
+                return NecpScope::Tunnel(index).interface(routes);
+            }
+        }
+        self.scope.interface(routes)
+    }
+
     fn socket_interface(&self, routes: NecpRoutes) -> u32 {
-        let active = self.scope.interface(routes);
+        self.flow_interface(routes, None)
+    }
+
+    fn flow_interface(&self, routes: NecpRoutes, path: Option<NecpSocketPath>) -> u32 {
+        let active = self.routed_interface(routes, path.and_then(|p| p.remote_ip()));
         if (active == INTERFACE_INDEX && !self.socket_wifi) || (active == CELL_INTERFACE_INDEX && !self.socket_cell) {
             0
         } else {
@@ -4855,6 +5230,8 @@ enum NecpScope {
     WifiLinkLocal,
     Awdl,
     Ipv4Peer(u32),
+    Ipv6Peer([u8; 16]),
+    Tunnel(u32),
     Cellular,
     Unavailable,
 }
@@ -4873,11 +5250,12 @@ impl NecpScope {
             {
                 INTERFACE_INDEX
             }
-            Self::Ipv4Peer(_) => routes.primary,
+            Self::Ipv4Peer(_) | Self::Ipv6Peer(_) => routes.primary,
             Self::Wifi if routes.wifi_addr != 0 => INTERFACE_INDEX,
             Self::Cellular if routes.cell_route_addr != 0 => CELL_INTERFACE_INDEX,
             Self::WifiLinkLocal if routes.wifi_ipv6_ll != [0; 16] => INTERFACE_INDEX,
             Self::Awdl if routes.awdl_ready => bsd_if::IFINDEX_AWDL,
+            Self::Tunnel(index) if routes.tunnel_family_flags(index) != 0 => index,
             _ => 0,
         }
     }
@@ -4885,12 +5263,26 @@ impl NecpScope {
     fn changed(self, old: NecpRoutes, new: NecpRoutes) -> bool {
         let index = self.interface(new);
         index != self.interface(old)
+            || (matches!(self, Self::Primary | Self::Wifi | Self::Ipv4Peer(_) | Self::Ipv6Peer(_) | Self::Tunnel(_))
+                && tunnel_routes_changed(old, new))
+            || (index >= utun::IFINDEX_BASE
+                && (old.tunnel_family_flags(index) != new.tunnel_family_flags(index)
+                    || old.tunnel_ipv4_address(index) != new.tunnel_ipv4_address(index)))
             || (index == CELL_INTERFACE_INDEX
                 && (old.cell_route_addr != new.cell_route_addr || old.cell_route_device != new.cell_route_device))
             || (index == INTERFACE_INDEX
                 && (old.wifi_ipv6_ll != new.wifi_ipv6_ll
+                    || old.wifi_ipv6_routable != new.wifi_ipv6_routable
+                    || old.wifi_ipv6_count != new.wifi_ipv6_count
+                    || old.wifi_ipv6_addrs != new.wifi_ipv6_addrs
                     || (self != Self::WifiLinkLocal && old.wifi_addr != new.wifi_addr)))
     }
+}
+
+fn tunnel_routes_changed(old: NecpRoutes, new: NecpRoutes) -> bool {
+    old.tunnel_route_generation != new.tunnel_route_generation
+        || old.tunnel_families != new.tunnel_families
+        || old.tunnel_ipv4 != new.tunnel_ipv4
 }
 
 #[repr(C)]
@@ -4903,8 +5295,8 @@ struct NecpFlow {
     stream: bool,
     updated: bool,
     path: NecpSocketPath,
-    // Fixed at verified TCP assignment; route changes never relabel the old socket.
-    stream_scope: NecpScope,
+    // Keep the policy that assigned this socket even if its route later changes.
+    assigned_scope: NecpScope,
 }
 
 impl NecpFlow {
@@ -4917,7 +5309,7 @@ impl NecpFlow {
             stream: false,
             updated: false,
             path: NecpSocketPath::default(),
-            stream_scope: NecpScope::Unavailable,
+            assigned_scope: NecpScope::Unavailable,
         }
     }
 
@@ -4933,14 +5325,30 @@ impl NecpFlow {
         self.stream && self.cookie != 0 && self.path.interface == 0
     }
 
-    fn stream_viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
-        let viable = |routes| self.path.stream_viable(self.stream_scope.interface(routes), routes);
-        self.stream && self.cookie != 0 && self.path.interface != 0 && viable(old) != viable(new)
+    fn viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.stream {
+            self.path.stream_viable(active, routes)
+        } else {
+            self.path.viable(active, routes)
+        }
+    }
+
+    fn viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
+        if self.cookie == 0 || self.path.interface == 0 {
+            return false;
+        }
+        // The previous destination route is gone. A tunnel change can reroute
+        // both TCP and connected UDP even when the physical Wi-Fi lease is unchanged.
+        if self.assigned_scope == NecpScope::Wifi && tunnel_routes_changed(old, new) {
+            return true;
+        }
+        let viable = |routes| self.viable(self.assigned_scope.interface(routes), routes);
+        viable(old) != viable(new)
     }
 }
 
 // The connected tuple comes from Linux, never from an unverified NECP
-// parameter. Fields other than the Darwin interface index are network order.
+// parameter. Fields other than the Darwin interface index and IPv6 scope IDs are network order.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct NecpSocketPath {
@@ -4949,57 +5357,121 @@ struct NecpSocketPath {
     remote: u32,
     local_port: u16,
     remote_port: u16,
+    is_ipv6: bool,
+    local6: [u8; 16],
+    remote6: [u8; 16],
+    local_scope6: u32,
+    remote_scope6: u32,
     // Host evidence only; never encoded in the Darwin FLOW TLV.
     cell_device: [u8; IFNAMSIZ],
 }
 
 impl NecpSocketPath {
+    fn remote_ip(&self) -> Option<IpAddr> {
+        if self.is_ipv6 {
+            Some(IpAddr::V6(Ipv6Addr::from(self.remote6)))
+        } else if self.remote != 0 {
+            Some(IpAddr::V4(Ipv4Addr::from(self.remote.to_ne_bytes())))
+        } else {
+            None
+        }
+    }
+
     fn sample(fd: c_int, routes: NecpRoutes, stream_interface: Option<u32>) -> Option<Self> {
-        // SAFETY: both calls provide full IPv4 buffers and validate the family.
+        // Network.framework can use an IPv6 socket for an IPv4 destination (mapped) or
+        // a native IPv6 destination (global, ULA, link-local, loopback, or IPv6 tunnel).
         unsafe {
-            let mut local: sockaddr_in = zeroed();
-            let mut remote: sockaddr_in = zeroed();
-            let size = size_of::<sockaddr_in>() as socklen_t;
+            let mut local: sockaddr_storage = zeroed();
+            let mut remote: sockaddr_storage = zeroed();
+            let size = size_of::<sockaddr_storage>() as socklen_t;
             let mut len = size;
             if getsockname(fd, ptr::from_mut(&mut local).cast(), &mut len) != 0
-                || len != size
-                || local.sin_family as c_int != AF_INET
-                || local.sin_port == 0
+                || len > size
                 || getpeername(fd, ptr::from_mut(&mut remote).cast(), &mut len) != 0
-                || len != size
-                || remote.sin_family as c_int != AF_INET
-                || remote.sin_port == 0
+                || len > size
             {
                 return None;
             }
-            let src = local.sin_addr.s_addr;
-            let dst = remote.sin_addr.s_addr;
-            let interface = if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
-                && Ipv4Addr::from(src.to_ne_bytes()).is_loopback()
+            if let (Some((src, local_port)), Some((dst, remote_port))) =
+                (ipv4_socket_tuple(&local), ipv4_socket_tuple(&remote))
             {
+                if local_port == 0 || remote_port == 0 {
+                    return None;
+                }
+                let bound = if routes.tunnel_families.0 != 0 { bound_ifindex(fd).ok()? } else { 0 };
+                let interface = if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
+                    && Ipv4Addr::from(src.to_ne_bytes()).is_loopback()
+                {
+                    bsd_if::IFINDEX_LO
+                } else if bound >= utun::IFINDEX_BASE {
+                    if routes.tunnel_ipv4_address(bound) != Some(src) {
+                        return None;
+                    }
+                    bound
+                } else if let Some(active) = stream_interface {
+                    verified_stream_interface(src, routes, || {
+                        active == CELL_INTERFACE_INDEX
+                            && verified_cell_endpoint(fd, src, dst, &routes.cell_route_device)
+                    })?
+                } else if src != 0 && src == routes.wifi_addr {
+                    INTERFACE_INDEX
+                } else {
+                    return None;
+                };
+                let cell_device =
+                    if interface == CELL_INTERFACE_INDEX { routes.cell_route_device } else { [0; IFNAMSIZ] };
+                return Some(Self {
+                    interface,
+                    local: src,
+                    remote: dst,
+                    local_port,
+                    remote_port,
+                    cell_device,
+                    ..Default::default()
+                });
+            }
+            let (src6, local_port) = ipv6_socket_tuple(&local)?;
+            let (dst6, remote_port) = ipv6_socket_tuple(&remote)?;
+            if local_port == 0 || remote_port == 0 {
+                return None;
+            }
+            let src = Ipv6Addr::from(src6);
+            let dst = Ipv6Addr::from(dst6);
+            let bound = if routes.tunnel_families.1 != 0 { bound_ifindex(fd).ok()? } else { 0 };
+            let interface = if dst.is_loopback() && src.is_loopback() {
                 bsd_if::IFINDEX_LO
-            } else if let Some(active) = stream_interface {
-                verified_stream_interface(src, routes, || {
-                    active == CELL_INTERFACE_INDEX && verified_cell_endpoint(fd, src, dst, &routes.cell_route_device)
-                })?
-            } else if src != 0 && src == routes.wifi_addr {
+            } else if bound >= utun::IFINDEX_BASE {
+                if routes.tunnel_family_flags(bound) & 8 == 0 {
+                    return None;
+                }
+                bound
+            } else if src.is_unicast_link_local() && routes.wifi_ipv6_ll != [0; 16] && src6 == routes.wifi_ipv6_ll {
+                INTERFACE_INDEX
+            } else if routes.has_wifi_ipv6(src6) {
                 INTERFACE_INDEX
             } else {
                 return None;
             };
-            let cell_device = if interface == CELL_INTERFACE_INDEX { routes.cell_route_device } else { [0; IFNAMSIZ] };
+            let local_scope6 = if src.is_unicast_link_local() { interface } else { 0 };
+            let remote_scope6 = if dst.is_unicast_link_local() { interface } else { 0 };
             Some(Self {
                 interface,
-                local: src,
-                remote: dst,
-                local_port: local.sin_port,
-                remote_port: remote.sin_port,
-                cell_device,
+                local_port,
+                remote_port,
+                is_ipv6: true,
+                local6: src6,
+                remote6: dst6,
+                local_scope6,
+                remote_scope6,
+                ..Default::default()
             })
         }
     }
 
     fn stream_viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.is_ipv6 {
+            return self.viable(active, routes);
+        }
         if self.interface == CELL_INTERFACE_INDEX {
             return active == CELL_INTERFACE_INDEX
                 && self.local != 0
@@ -5012,11 +5484,62 @@ impl NecpSocketPath {
     }
 
     fn viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.is_ipv6 {
+            if self.interface == bsd_if::IFINDEX_LO {
+                return true;
+            }
+            if self.interface == active && active >= utun::IFINDEX_BASE {
+                return routes.tunnel_family_flags(active) & 8 != 0;
+            }
+            if self.interface == INTERFACE_INDEX && active == INTERFACE_INDEX {
+                let src = Ipv6Addr::from(self.local6);
+                return if src.is_unicast_link_local() {
+                    routes.wifi_ipv6_ll != [0; 16] && self.local6 == routes.wifi_ipv6_ll
+                } else {
+                    routes.wifi_ipv6_routable && routes.has_wifi_ipv6(self.local6)
+                };
+            }
+            return false;
+        }
         self.interface == bsd_if::IFINDEX_LO
+            || (self.interface == active && routes.tunnel_ipv4_address(active) == Some(self.local))
             || (self.interface == INTERFACE_INDEX
                 && active == INTERFACE_INDEX
                 && self.local != 0
                 && self.local == routes.wifi_addr)
+    }
+}
+
+fn ipv4_socket_tuple(addr: &sockaddr_storage) -> Option<(u32, u16)> {
+    // SAFETY: sockaddr_storage has sufficient size and alignment for either family.
+    unsafe {
+        match c_int::from(addr.ss_family) {
+            AF_INET => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in>();
+                Some((sin.sin_addr.s_addr, sin.sin_port))
+            }
+            AF_INET6 => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in6>();
+                let ip = Ipv6Addr::from(sin.sin6_addr.s6_addr).to_ipv4_mapped()?;
+                Some((u32::from_ne_bytes(ip.octets()), sin.sin6_port))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn ipv6_socket_tuple(addr: &sockaddr_storage) -> Option<([u8; 16], u16)> {
+    // SAFETY: sockaddr_storage has sufficient size and alignment for AF_INET6.
+    unsafe {
+        if c_int::from(addr.ss_family) != AF_INET6 {
+            return None;
+        }
+        let sin = &*ptr::from_ref(addr).cast::<sockaddr_in6>();
+        let ip = Ipv6Addr::from(sin.sin6_addr.s6_addr);
+        if ip.is_unspecified() || ip.to_ipv4_mapped().is_some() {
+            return None;
+        }
+        Some((sin.sin6_addr.s6_addr, sin.sin6_port))
     }
 }
 
@@ -5245,6 +5768,51 @@ fn socket_cookie(fd: c_int) -> Option<u64> {
     (rc == 0 && len as usize == size_of::<u64>() && value != 0).then_some(value)
 }
 
+/// Return the NECP client identity and its requested flags for this socket's
+/// open description. A duplicated or passed descriptor retains the cookie.
+pub(crate) struct SocketClient {
+    id: [u8; 16],
+    flags: u32,
+    domain: [u8; 253],
+    account: Option<Vec<u8>>,
+}
+
+pub(crate) fn client_for_socket(fd: c_int) -> Option<SocketClient> {
+    if !G_HAS_NECP.load(Ordering::Acquire) {
+        return None;
+    }
+    let cookie = socket_cookie(fd)?;
+    let _hold = lock::Hold::new(&G_NECP_LOCK);
+    // SAFETY: the descriptor list and each shared client table are locked.
+    unsafe {
+        for desc in necp_list() {
+            let _shared = shm::Hold::new(&(*desc.state.0).lock);
+            let state = &(*desc.state.0).inner;
+            let Some(flow) = state.flow[..state.nflows].iter().find(|f| f.cookie == cookie) else { continue };
+            let Some(index) = state.clients().iter().position(|c| c.id == flow.client) else { continue };
+            let mut params = state.parameters[index].data();
+            let mut client = SocketClient { id: flow.client, flags: 0, domain: [0; 253], account: None };
+            while let Some(header) = params.get(..5) {
+                let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
+                let Some((value, next)) = params[5..].split_at_checked(len) else { break };
+                match header[0] {
+                    3 => {
+                        let name = before_nul(value);
+                        let len = name.len().min(client.domain.len());
+                        client.domain[..len].copy_from_slice(&name[..len]);
+                    }
+                    4 if !before_nul(value).is_empty() => client.account = Some(before_nul(value).to_vec()),
+                    250 if value.len() == 4 => client.flags = u32::from_ne_bytes(value.try_into().unwrap()),
+                    _ => (),
+                }
+                params = next;
+            }
+            return Some(client);
+        }
+    }
+    None
+}
+
 // A duplicate can survive fork. Share the results and the eventfd counter's
 // state across that fork, but keep descriptor numbers and flags process-local.
 // An anonymous shared mapping is reclaimed with the last process mapping it.
@@ -5257,6 +5825,8 @@ struct NecpInner {
     flow_updates: bool,
     routes: NecpRoutes,
     dns_hash: u32,
+    policy_generation: u64,
+    agent_generation: u64,
     noffered: usize,
     client: [NecpClient; 4096],
     flow: [NecpFlow; 16384],
@@ -5278,9 +5848,9 @@ impl NecpInner {
         }
         if old != routes {
             // COPY_UPDATED_RESULT may consume the shared client result for just one
-            // flow. Wake every affected assigned stream independently; no fd scan.
+            // flow. Wake every affected assigned socket independently, without an fd scan.
             for flow in &mut self.flow[..self.nflows] {
-                if flow.stream_viability_changed(old, routes) {
+                if flow.viability_changed(old, routes) {
                     flow.updated = true;
                     self.flow_updates = true;
                 }
@@ -5308,8 +5878,9 @@ impl NecpInner {
         };
         let active = client.socket_interface(self.routes);
         let Some(path) = NecpSocketPath::sample(fd, self.routes, Some(active)) else { return };
+        let active = client.flow_interface(self.routes, Some(path));
         if path.stream_viable(active, self.routes) && socket_cookie(fd) == Some(flow.cookie) {
-            self.flow[index].stream_scope = client.scope;
+            self.flow[index].assigned_scope = client.scope;
             self.flow[index].path = path;
             self.flow[index].updated = true;
             self.flow_updates = true;
@@ -5404,6 +5975,7 @@ struct NecpDescriptor {
     fileports: Vec<u64>,
     sockets: Vec<NecpSocketAlias>,
     state: NecpMapped,
+    policy_session: Option<policy_session::Mapping>,
 }
 
 impl NecpDescriptor {
@@ -5580,11 +6152,11 @@ fn necp_socket_uuid(fd: c_int, a: &[u64], get: bool, stream: bool) -> Sys {
 }
 
 fn necp_quic_candidate(fd: c_int, srcif: u32, local: bool) -> bool {
-    !local && matches!(srcif, 0 | INTERFACE_INDEX) && necp_socket_path(fd, SocketCheck::Candidate)
+    !local && necp_socket_path(fd, SocketCheck::Candidate(srcif))
 }
 
 enum SocketCheck {
-    Candidate,
+    Candidate(u32),
     Connected,
     StreamReady,
     WebKit(u64),
@@ -5638,16 +6210,21 @@ fn necp_socket_path(fd: c_int, check: SocketCheck) -> bool {
                 return false;
             };
             let routes = state.routes;
-            let active = client.socket_interface(routes);
-            if matches!(check, SocketCheck::Candidate) {
-                return active == INTERFACE_INDEX && routes.wifi_addr != 0;
+            if let SocketCheck::Candidate(srcif) = check {
+                let active = client.socket_interface(routes);
+                return (srcif == 0 || srcif == active)
+                    && ((active == INTERFACE_INDEX && (routes.wifi_addr != 0 || routes.wifi_ipv6_routable))
+                        || routes.tunnel_ipv4_address(active).is_some()
+                        || (active >= utun::IFINDEX_BASE && routes.tunnel_family_flags(active) & 8 != 0));
             }
             let mut path = NecpSocketPath::sample(fd, routes, None).unwrap_or_default();
-            let verified = path.interface == INTERFACE_INDEX && path.viable(active, routes);
+            let active = client.flow_interface(routes, Some(path));
+            let verified = path.interface != bsd_if::IFINDEX_LO && path.viable(active, routes);
             if matches!(check, SocketCheck::WebKit(_)) && !verified {
                 path = NecpSocketPath::default(); // the rejected connect is undone below
             }
             if state.flow[index].path != path {
+                state.flow[index].assigned_scope = client.scope;
                 state.flow[index].path = path;
                 state.flow[index].updated = true;
                 state.flow_updates = true;
@@ -5725,8 +6302,31 @@ unsafe fn stop_unused_route_watch() {
     }
 }
 
+// During takeover boot, DHCP assigns an IPv4 address to wlan0 ~500-700 ms before NetUplink
+// finishes publishing network-v4 and network-dns. Hold NECP primary satisfaction until the live
+// publisher's network-v4 matches the active uplink IP so early daemons (e.g. amsaccountsd) do not
+// start DNS resolution against an empty resolver table and stall for 30 s. Standalone hosts and
+// unit tests without a live network-dns.lock publisher are unaffected.
+fn necp_uplink_ready(routes: &NecpRoutes, root: &Path) -> bool {
+    if routes.primary == 0 || !dns_publisher_alive(root) {
+        return true;
+    }
+    let active_ip = match routes.primary {
+        INTERFACE_INDEX => routes.wifi_addr,
+        CELL_INTERFACE_INDEX => routes.cell_route_addr,
+        _ => return true,
+    };
+    active_ip != 0 && network_v4_matches_source(root, active_ip)
+}
+
 unsafe fn refresh_route() {
-    let routes = bsd_if::net_necp_interfaces();
+    let mut routes = bsd_if::net_necp_interfaces();
+    let root = Path::new(OsStr::from_bytes(path::root().to_bytes()));
+    if !necp_uplink_ready(&routes, root) {
+        routes.primary = 0;
+    }
+    let policy_generation = policy_session::generation();
+    let agent_generation = netagent::generation();
     // Compute the DNS digest once outside descriptor locks so clients re-evaluate immediately.
     let dns_hash = if routes.primary != 0 { host_dns4_hash() } else { 0 };
     unsafe {
@@ -5735,7 +6335,16 @@ unsafe fn refresh_route() {
             let _hold = shm::Hold::new(&(*state_ptr).lock);
             let state = &mut (*state_ptr).inner;
             state.withdraw_claimed(desc);
-            if !state.install_routes(routes, dns_hash) {
+            let policy_changed =
+                state.policy_generation != policy_generation || state.agent_generation != agent_generation;
+            if policy_changed {
+                state.policy_generation = policy_generation;
+                state.agent_generation = agent_generation;
+                for client in state.clients_mut() {
+                    client.read = false;
+                }
+            }
+            if !state.install_routes(routes, dns_hash) && !policy_changed {
                 continue;
             }
             // A poll saw what no event said (a late address): poll fast again while it settles.
@@ -5752,6 +6361,10 @@ pub(crate) fn necp_opened() -> bool {
 }
 
 fn necp_open() -> Sys {
+    necp_open_with_policy(None)
+}
+
+fn necp_open_with_policy(policy_session: Option<policy_session::Mapping>) -> Sys {
     let _lock = lock::Hold::new(&G_NECP_LOCK);
     unsafe {
         let fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
@@ -5770,6 +6383,7 @@ fn necp_open() -> Sys {
             fileports: Vec::new(),
             sockets: Vec::new(),
             state: NecpMapped(p.cast()),
+            policy_session,
         });
         let first = !G_HAS_NECP.swap(true, Ordering::SeqCst);
         drop(_lock);
@@ -5783,7 +6397,7 @@ fn necp_open() -> Sys {
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU and
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
-const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+const NECP_BASE_RESULT_LEN: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
 // A cellular binding is a requirement, not a preference for whichever interface is primary.
 // Unsupported interface names retain the legacy reporting fallback but cannot authorize a Wi-Fi socket path.
@@ -5803,6 +6417,8 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool, bool) {
     const PROHIBIT_EXPENSIVE: u32 = 0x0004; // XNU NECP_CLIENT_PARAMETER_FLAG_PROHIBIT_EXPENSIVE
     let mut scope = NecpScope::Primary;
     let mut peer = None;
+    let mut mdns_port = false;
+    let mut explicit_source = false;
     let mut constrained = false;
     let mut socket_wifi = true;
     let mut require_cell = false;
@@ -5812,8 +6428,23 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool, bool) {
     while let Some(header) = parameters.get(..5) {
         let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
         let Some((value, next)) = parameters[5..].split_at_checked(len) else { break };
-        match header[0] {
+        let (kind, value) = match header[0] {
+            12 if value.len() >= 29 => (LOCAL_ENDPOINT, &value[1..29]),
+            13 if value.len() >= 29 => (REMOTE_ENDPOINT, &value[1..29]),
+            kind => (kind, value),
+        };
+        match kind {
             BOUND_INTERFACE | REQUIRE_IF_TYPE => {
+                if kind == BOUND_INTERFACE {
+                    if let Some(number) = before_nul(value).strip_prefix(b"utun") {
+                        let index = core::str::from_utf8(number)
+                            .ok()
+                            .and_then(|n| n.parse::<u32>().ok())
+                            .and_then(|unit| unit.checked_add(utun::IFINDEX_BASE))
+                            .unwrap_or(0);
+                        return (NecpScope::Tunnel(index), false, false);
+                    }
+                }
                 constrained = true;
                 let (wifi, cell, require_awdl) = if header[0] == BOUND_INTERFACE {
                     valid_cell &= valid_necp_ifname(value);
@@ -5845,13 +6476,26 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool, bool) {
                 valid_cell &=
                     <[u8; 4]>::try_from(value).is_ok_and(|bytes| u32::from_ne_bytes(bytes) & PROHIBIT_EXPENSIVE == 0);
             }
+            LOCAL_ENDPOINT if value.len() >= 16 && value[..2] == [16, 2] => {
+                explicit_source |= value[4..8] != [0; 4];
+            }
             REMOTE_ENDPOINT if value.len() >= 16 && value[..2] == [16, 2] => {
-                peer = Some(u32::from_ne_bytes(value[4..8].try_into().unwrap()));
+                mdns_port = value[2..4] == 5353u16.to_be_bytes();
+                peer = Some(NecpScope::Ipv4Peer(u32::from_ne_bytes(value[4..8].try_into().unwrap())));
             }
             LOCAL_ENDPOINT | REMOTE_ENDPOINT if value.len() == 28 && value[..2] == [28, 30] => {
                 let addr = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(&value[8..24]).unwrap());
-                if header[0] == REMOTE_ENDPOINT {
-                    peer = addr.to_ipv4_mapped().map(|ip| u32::from_ne_bytes(ip.octets()));
+                if kind == REMOTE_ENDPOINT {
+                    mdns_port = value[2..4] == 5353u16.to_be_bytes() && value[24..28] == [0; 4];
+                    peer = match addr.to_ipv4_mapped() {
+                        Some(ip) => Some(NecpScope::Ipv4Peer(u32::from_ne_bytes(ip.octets()))),
+                        None if !addr.is_unicast_link_local() && !addr.is_multicast() && value[24..28] == [0; 4] => {
+                            Some(NecpScope::Ipv6Peer(addr.octets()))
+                        }
+                        _ => None,
+                    };
+                } else {
+                    explicit_source |= !addr.is_unspecified() || value[24..28] != [0; 4];
                 }
                 let index = u32::from_ne_bytes(value[24..28].try_into().unwrap());
                 let index = if addr.is_unicast_link_local() {
@@ -5886,39 +6530,167 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool, bool) {
     }
     if scope == NecpScope::Primary && !constrained {
         if let Some(ip) = peer {
-            scope = NecpScope::Ipv4Peer(ip);
+            // Table 208 and NET_RT_DUMP put Bonjour on the Wi-Fi link even
+            // when cellular is primary. Never turn a DNS lookup or a caller's
+            // explicit choice of source, interface or tunnel into that route.
+            scope = if ip == NecpScope::Ipv4Peer(u32::from_ne_bytes([224, 0, 0, 251]))
+                && mdns_port
+                && !explicit_source
+                && socket_wifi
+                && parameters.is_empty()
+            {
+                NecpScope::Wifi
+            } else {
+                ip
+            };
         }
     }
     let valid = parameters.is_empty() && scope != NecpScope::WifiLinkLocal;
     (scope, socket_wifi && valid, allow_cell && valid_cell && valid)
 }
 
-fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
-    let up = active_if != 0;
-    let mut n = 0usize;
+#[derive(Default)]
+struct NecpRouteResult {
+    policy: u32,
+    required: u32,
+    delegate: u32,
+    tunnel_families: u32,
+    has_ipv6: bool,
+}
+
+fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, route: NecpRouteResult) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NECP_BASE_RESULT_LEN + 35);
     let mut put = |ty: u8, value: &[u8]| {
-        out[n] = ty;
-        out[n + 1..n + 5].copy_from_slice(&(value.len() as u32).to_ne_bytes());
-        out[n + 5..n + 5 + value.len()].copy_from_slice(value);
-        n += 5 + value.len();
+        out.push(ty);
+        out.extend_from_slice(&(value.len() as u32).to_ne_bytes());
+        out.extend_from_slice(value);
     };
     let flags = match (active_if, scope) {
         (0, _) => 0u32,
+        (i, _) if i >= utun::IFINDEX_BASE => {
+            if route.tunnel_families != 0 {
+                0x20 | route.tunnel_families
+            } else {
+                0
+            }
+        }
         (_, NecpScope::Awdl | NecpScope::WifiLinkLocal) => 0x2a, // IS_DIRECT | HAS_IPV6 | SATISFIED
+        _ if route.has_ipv6 => 0x2c,                             // HAS_IPV4 | HAS_IPV6 | SATISFIED
         _ => 0x24,                                               // HAS_IPV4 | SATISFIED
     };
     put(7, &flags.to_ne_bytes());
     put(1, id); // CLIENT_ID
-    put(2, &1u32.to_ne_bytes()); // POLICY_RESULT: pass
-    if up {
-        put(5, &active_if.to_ne_bytes()); // INTERFACE_INDEX
+    let policy = if route.policy == 0 { 1 } else { route.policy };
+    put(2, &policy.to_ne_bytes());
+    if active_if != 0 {
+        if matches!(policy, 6 | 12) {
+            put(3, &active_if.to_ne_bytes()); // tunnel or socket scope parameter
+        }
+        // XNU preserves a required scope when an IP_TUNNEL policy routes
+        // through a different interface. The direct path follows it.
+        let original = policy == 6 && route.required != 0 && route.required != active_if;
+        let index = if original { route.required } else { active_if };
+        put(5, &index.to_ne_bytes());
         put(10, &mtu.to_ne_bytes()); // EFFECTIVE_MTU
-        let mut iface = [0u8; 8];
-        iface[..4].copy_from_slice(&1u32.to_ne_bytes());
-        iface[4..8].copy_from_slice(&active_if.to_ne_bytes());
-        put(8, &iface); // INTERFACE: generation, index
+        for index in [if original { route.required } else { 0 }, active_if, route.delegate] {
+            if index != 0 {
+                let mut iface = [0u8; 8];
+                iface[..4].copy_from_slice(&1u32.to_ne_bytes());
+                iface[4..].copy_from_slice(&index.to_ne_bytes());
+                put(8, &iface); // INTERFACE: generation, index
+            }
+        }
     }
-    n
+    out
+}
+
+fn client_flags(mut params: &[u8]) -> u32 {
+    while let Some(header) = params.get(..5) {
+        let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
+        let Some((value, next)) = params[5..].split_at_checked(len) else { break };
+        if header[0] == 250 && value.len() == 4 {
+            return u32::from_ne_bytes(value.try_into().unwrap());
+        }
+        params = next;
+    }
+    0
+}
+
+// The policy engine selects agents; XNU reports their UUID and generation as
+// individual NETAGENT TLVs. Reporting an agent does not assert it: that is an
+// explicit NECP_CLIENT_ACTION_AGENT operation.
+fn client_result(state: &NecpInner, c: NecpClient, routes: NecpRoutes) -> Vec<u8> {
+    let index = state.clients().iter().position(|v| v.id == c.id);
+    let params = index.map_or(&[][..], |i| state.parameters[i].data());
+    let pid = crate::proc::guest_pid_of_signal_safe(c.pid);
+    let decision = if policy_session::generation() != 0 && pid > 0 {
+        policy_session::evaluate_client(pid, client_flags(params), params)
+    } else {
+        policy_session::Decision::default()
+    };
+    let mut active = decision.interface.unwrap_or_else(|| c.routed_interface(routes, None));
+    let mut policy = decision.routing_result;
+    for (uuid, scoped) in &decision.agents {
+        if *scoped || netagent::lookup(*uuid).is_some_and(|agent| agent.flags & 0x40 != 0) {
+            let index = netagent::interface_for_agent(*uuid).unwrap_or(0);
+            if index == 0 || (matches!(policy, 6 | 12) && active != index) {
+                active = 0;
+                break;
+            }
+            active = index;
+            if policy == 0 {
+                policy = 12;
+            }
+        }
+    }
+    if decision.denied {
+        active = 0;
+        policy = 3;
+    }
+    let mtu = if active != 0 { bsd_if::net_if_mtu(active) } else { 1500 };
+    let tun = utun::interface(active);
+    let required = match c.scope {
+        NecpScope::Wifi | NecpScope::WifiLinkLocal | NecpScope::Awdl | NecpScope::Tunnel(_) => {
+            c.scope.interface(routes)
+        }
+        _ => 0,
+    };
+    let delegate = tun.as_ref().map_or(0, |i| i.delegate_index());
+    let route = NecpRouteResult {
+        policy,
+        required,
+        delegate,
+        tunnel_families: routes.tunnel_family_flags(active),
+        has_ipv6: active == INTERFACE_INDEX && routes.wifi_ipv6_routable,
+    };
+    let mut out = necp_result(&c.id, active, c.scope, mtu, route);
+    let mut agents: Vec<[u8; 16]> = decision.agents.iter().map(|(id, _)| *id).collect();
+    for index in [if policy == 6 && required != active { required } else { 0 }, active, delegate] {
+        let name = match index {
+            0 => continue,
+            bsd_if::IFINDEX_WIFI => Some(b"en0".as_slice()),
+            bsd_if::IFINDEX_CELL => Some(b"pdp_ip0".as_slice()),
+            bsd_if::IFINDEX_AWDL => Some(bsd_if::IFNAME_AWDL.to_bytes()),
+            bsd_if::IFINDEX_LO => Some(b"lo0".as_slice()),
+            _ => tun.as_ref().filter(|i| i.index == index).map(|i| before_nul(&i.name)),
+        };
+        if let Some(name) = name {
+            for id in netagent::interface_agents(name) {
+                if !agents.contains(&id) {
+                    agents.push(id);
+                }
+            }
+        }
+    }
+    for uuid in agents {
+        if let Some(agent) = netagent::lookup(uuid) {
+            out.push(6);
+            out.extend_from_slice(&20u32.to_ne_bytes());
+            out.extend_from_slice(&agent.generation.to_ne_bytes());
+            out.extend_from_slice(&uuid);
+        }
+    }
+    out
 }
 
 // XNU necp_client_fillout_flow_tlvs wraps the ID, flags, interface and
@@ -5939,18 +6711,32 @@ fn necp_socket_result(flow: NecpFlow, active: u32, routes: NecpRoutes) -> [u8; N
         at += 5 + value.len();
     };
     put(16, &flow.id);
-    let viable = if flow.stream { path.stream_viable(active, routes) } else { path.viable(active, routes) };
+    let viable = flow.viable(active, routes);
     let flags: u32 = 0x40 | if viable { 0x80 } else { 0 }; // ASSIGNED, VIABLE
     put(7, &flags.to_ne_bytes());
     let mut interface = [0u8; 8];
     interface[4..].copy_from_slice(&path.interface.to_ne_bytes());
     put(8, &interface);
-    for (ty, ip, port) in [(200, path.local, path.local_port), (201, path.remote, path.remote_port)] {
-        let mut address = [0u8; 28];
-        address[..2].copy_from_slice(&[16, 2]);
-        address[2..4].copy_from_slice(&port.to_ne_bytes());
-        address[4..8].copy_from_slice(&ip.to_ne_bytes());
-        put(ty, &address);
+    if path.is_ipv6 {
+        for (ty, ip6, port, scope) in [
+            (200, path.local6, path.local_port, path.local_scope6),
+            (201, path.remote6, path.remote_port, path.remote_scope6),
+        ] {
+            let mut address = [0u8; 28];
+            address[..2].copy_from_slice(&[28, 30]); // Darwin sizeof(sockaddr_in6), AF_INET6
+            address[2..4].copy_from_slice(&port.to_ne_bytes());
+            address[8..24].copy_from_slice(&ip6);
+            address[24..28].copy_from_slice(&scope.to_ne_bytes());
+            put(ty, &address);
+        }
+    } else {
+        for (ty, ip, port) in [(200, path.local, path.local_port), (201, path.remote, path.remote_port)] {
+            let mut address = [0u8; 28];
+            address[..2].copy_from_slice(&[16, 2]);
+            address[2..4].copy_from_slice(&port.to_ne_bytes());
+            address[4..8].copy_from_slice(&ip.to_ne_bytes());
+            put(ty, &address);
+        }
     }
     out
 }
@@ -5960,7 +6746,8 @@ fn necp_copy_result(
     sockets: &[NecpSocketAlias],
     action: u64,
     want: [u8; 16],
-    buf: &mut [u8],
+    capacity: usize,
+    emit: impl FnOnce(&[u8]) -> bool,
 ) -> Sys {
     let wildcard = want == [0; 16];
     let routes = state.routes;
@@ -6002,22 +6789,17 @@ fn necp_copy_result(
     if action != 4 && c.read && !(state.flow_updates && flows.iter().any(|f| selected(f) && f.updated)) {
         return Sys::ok(0);
     }
-    let active = c.scope.interface(routes);
-    let mtu = if active != 0 { bsd_if::net_if_mtu(active) } else { 1500 };
-    let mut base = [0u8; NECP_RESULT_MAX];
-    let n = necp_result(&c.id, active, c.scope, mtu, &mut base);
+    let mut result = client_result(state, c, routes);
     let assigned = |f: &NecpFlow| selected(f) && f.cookie != 0 && f.path.interface != 0;
-    let needed = n + flows.iter().filter(|f| assigned(f)).count() * NECP_SOCKET_FLOW_LEN;
-    if buf.len() >= needed {
-        buf[..n].copy_from_slice(&base[..n]);
-        let mut at = n;
+    let needed = result.len() + flows.iter().filter(|f| assigned(f)).count() * NECP_SOCKET_FLOW_LEN;
+    if capacity >= needed {
+        result.reserve(needed - result.len());
         for flow in flows.iter().filter(|f| assigned(f)) {
-            buf[at..at + NECP_SOCKET_FLOW_LEN].copy_from_slice(&necp_socket_result(
-                *flow,
-                c.socket_interface(routes),
-                routes,
-            ));
-            at += NECP_SOCKET_FLOW_LEN;
+            result.extend_from_slice(&necp_socket_result(*flow, c.flow_interface(routes, Some(flow.path)), routes));
+        }
+        // Keep the client and flow updates pending until the caller has a complete copy.
+        if !emit(&result) {
+            return Sys::fail(d::EFAULT_);
         }
     } else if action != 26 {
         return Sys::fail(d::EINVAL_); // keep an unread result readable for a larger copy
@@ -6033,7 +6815,7 @@ fn necp_copy_result(
         }
         state.flow_updates = state.flow[..state.nflows].iter().any(|f| f.updated);
     }
-    if buf.len() >= needed {
+    if capacity >= needed {
         Sys::ok(needed as u64)
     } else {
         Sys::fail(d::EINVAL_)
@@ -6041,6 +6823,16 @@ fn necp_copy_result(
 }
 
 const NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST: u32 = 0x0200;
+const NECP_INTERFACE_FLAG_IPV6_ROUTABLE: u32 = 0x2000;
+
+fn necp_wifi_interface(mtu: u32, ipv6_routable: bool) -> NecpInterface {
+    // HAS_DNS | IPV4_ROUTABLE plus en0's multicast and optional IPv6 capability.
+    let mut flags = 0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST;
+    if ipv6_routable {
+        flags |= NECP_INTERFACE_FLAG_IPV6_ROUTABLE;
+    }
+    necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, flags, mtu)
+}
 
 // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
 // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
@@ -6080,9 +6872,10 @@ fn necp_action(a: &[u64]) -> Sys {
         let Some(owner) = necp_descriptor(fd) else {
             return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::err(ENODEV) });
         };
+        if owner.policy_session.is_some() {
+            return Sys::fail(d::err(ENODEV));
+        }
         let state_ptr = owner.state.0;
-        let id = gp::<u8>(a[2]);
-        let buf = gp::<u8>(a[4]);
         let size = a[5] as usize;
         if a[2] != 0 && a[3] != 0 && !vm::range_in_guest(a[2], a[3]) {
             return Sys::fail(d::EFAULT_);
@@ -6095,18 +6888,10 @@ fn necp_action(a: &[u64]) -> Sys {
             if a[2] == 0 || a[3] != 4 || size < size_of::<NecpInterface>() {
                 return Sys::fail(d::EINVAL_);
             }
-            let req_index = id.cast::<u32>().read_unaligned();
+            let Some(req_index) = read_guest::<u32>(a[2]) else { return Sys::fail(d::EFAULT_) };
             let iface = if req_index == INTERFACE_INDEX {
-                // Keep COPY_INTERFACE consistent with en0's IFF_MULTICAST for Bonjour browsers.
-                necp_interface(
-                    b"en0",
-                    INTERFACE_INDEX,
-                    1,
-                    3,
-                    0,
-                    0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST,
-                    bsd_if::net_if_mtu(INTERFACE_INDEX),
-                )
+                let (mtu, ipv6_routable) = bsd_if::necp_wifi_details();
+                necp_wifi_interface(mtu, ipv6_routable)
             } else if req_index == CELL_INTERFACE_INDEX {
                 // IFRTYPE_FUNCTIONAL_CELLULAR (5), EXPENSIVE | HAS_DNS | IPV4_ROUTABLE (0x1401)
                 necp_interface(
@@ -6131,11 +6916,15 @@ fn necp_action(a: &[u64]) -> Sys {
                     NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST,
                     bsd_if::net_if_mtu(req_index),
                 )
+            } else if let Some(tun) = utun::necp_interface(req_index) {
+                tun
             } else {
                 return Sys::fail(d::ENOENT_);
             };
-            ptr::write_bytes(buf, 0, size);
-            ptr::copy_nonoverlapping(ptr::from_ref(&iface).cast::<u8>(), buf, size_of::<NecpInterface>());
+            let n = size_of::<NecpInterface>();
+            if !write_guest(a[4], &iface) || !zero_guest(a[4] + n as u64, size - n) {
+                return Sys::fail(d::EFAULT_);
+            }
             return Sys::ok(0);
         }
         let action = a[1];
@@ -6215,6 +7004,46 @@ fn necp_action(a: &[u64]) -> Sys {
                 }
                 result = Sys::ok(params.len() as u64);
             }
+            7 => {
+                // AGENT: the client explicitly triggers, asserts or unasserts
+                // an agent. The assertion survives until unassert or removal.
+                if size == 0 || size > 10 * 1024 || a[4] == 0 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                if state.find_mut(want).is_none() {
+                    return Sys::fail(d::ENOENT_);
+                }
+                let mut bytes = vec![0u8; size];
+                if !copy_in(bytes.as_mut_ptr().cast(), a[4], size) {
+                    return Sys::fail(d::EFAULT_);
+                }
+                let mut rest = bytes.as_slice();
+                let mut acted = false;
+                while let Some(header) = rest.get(..5) {
+                    let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
+                    let Some((value, next)) = rest[5..].split_at_checked(len) else { break };
+                    if len >= 16 && matches!(header[0], 130..=132) {
+                        let uuid = value[..16].try_into().unwrap();
+                        if let Err(e) = netagent::client_action(uuid, want, header[0] - 117) {
+                            return Sys::fail(e);
+                        }
+                        acted = true;
+                    }
+                    rest = next;
+                }
+                if !acted {
+                    return Sys::fail(d::EINVAL_);
+                }
+            }
+            8 => {
+                // COPY_AGENT takes the agent UUID in the ID field.
+                if size == 0 || a[4] == 0 || a[2] == 0 {
+                    return Sys::fail(d::EINVAL_);
+                }
+                if let Err(e) = netagent::copy_agent(want, a[4], size) {
+                    return Sys::fail(e);
+                }
+            }
             18 => {
                 // REMOVE_FLOW
                 let mut nf = 0;
@@ -6234,8 +7063,9 @@ fn necp_action(a: &[u64]) -> Sys {
                 if size == 0 || a[4] == 0 {
                     return Sys::fail(d::EINVAL_);
                 }
-                result =
-                    necp_copy_result(state, &owner.sockets, action, want, core::slice::from_raw_parts_mut(buf, size));
+                result = necp_copy_result(state, &owner.sockets, action, want, size, |bytes| {
+                    copy_out(a[4], bytes.as_ptr().cast(), bytes.len())
+                });
             }
             17 => {
                 // ADD_FLOW
@@ -6250,7 +7080,10 @@ fn necp_action(a: &[u64]) -> Sys {
                     Ok(i) => i,
                     Err(e) => return Sys::fail(e),
                 };
-                ptr::copy_nonoverlapping(state.flow[index].id.as_ptr(), buf.add(16), 16);
+                if !write_guest(a[4] + 16, &state.flow[index].id) {
+                    state.nflows = index; // add_flow appended exactly this entry.
+                    return Sys::fail(d::EFAULT_);
+                }
             }
             _ => return Sys::fail(d::ENOTSUP_),
         }
@@ -6265,6 +7098,241 @@ mod throughput;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn socket_vector_snapshot_survives_rewrites_and_checks_every_entry() {
+        with_guest_page(|page| unsafe {
+            let vectors = page.cast::<iovec>();
+            let valid = iovec { iov_base: page.add(128).cast(), iov_len: 4 };
+            let invalid = iovec { iov_base: ptr::null_mut(), iov_len: 4 };
+            let mut stack = [valid; 1];
+            let mut heap = Vec::new();
+            for count in [1, 2] {
+                vectors.write(valid);
+                vectors.add(1).write(valid);
+                let saved = socket_vectors(page as u64, count, &mut stack, &mut heap).unwrap();
+                vectors.add(count as usize - 1).write(invalid);
+                assert_eq!(saved.last().unwrap().iov_base, valid.iov_base);
+                assert_eq!(socket_vectors(page as u64, count, &mut stack, &mut heap).err(), Some(d::EFAULT_));
+            }
+            assert_eq!(socket_vectors(0, 1025, &mut stack, &mut heap).err(), Some(d::EINVAL_));
+        });
+    }
+
+    #[test]
+    fn socket_metadata_faults_return_efault_and_leave_queued_data_available() {
+        use std::os::fd::AsRawFd;
+        let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let fd = receiver.as_raw_fd();
+        sender.send(b"x").unwrap();
+        let fault = Sys::fail(d::EFAULT_);
+        with_guest_page(|page| {
+            with_guest_page(|bad| unsafe {
+                let addr = page as u64;
+                let blocked = bad as u64;
+                let mut result = Sys::ok(0);
+                let mut header: DarwinMsghdr = zeroed();
+                header.iov = bad.cast();
+                header.count = 1;
+                page.cast::<DarwinMsghdr>().write(header);
+                assert_eq!(mprotect(bad.cast(), vm::kPage as usize, PROT_NONE), 0);
+                assert_eq!(socket_message(fd, blocked, MSG_DONTWAIT, true), fault);
+                assert_eq!(socket_message(fd, addr, MSG_DONTWAIT, true), fault);
+                assert_eq!(Address::default().read(blocked, 16, false), d::EFAULT_);
+                assert_eq!(Address::default().read(blocked, 1, false), d::EINVAL_);
+                assert!(net_call(B_connectx, &[fd as u64, blocked, 0, 0, 0, 0, 0, 0], &mut result));
+                assert_eq!(result, fault);
+                assert!(net_call(B_recvfrom, &[fd as u64, addr + 128, 1, 0x80, addr + 64, blocked], &mut result));
+                assert_eq!(result, fault);
+                assert_eq!(accept_socket(fd, addr + 64, blocked), fault);
+                assert!(net_call(B_socketpair, &[1, SOCK_STREAM as u64, 0, blocked], &mut result));
+                assert_eq!(result, fault);
+                let mut stack = [0usize; CONTROL_STACK_WORDS];
+                let mut heap = Vec::new();
+                for (size, error) in [(16, d::EFAULT_), (65537, d::EINVAL_)] {
+                    assert_eq!(control_to_host(SocketKind::Local, blocked, size, &mut stack, &mut heap).0, error);
+                }
+                let mut data = [0u8; 1];
+                receiver.set_nonblocking(true).unwrap();
+                assert_eq!(receiver.recv(&mut data).unwrap(), 1);
+                assert_eq!(data, *b"x");
+
+                assert_eq!(mprotect(bad.cast(), vm::kPage as usize, PROT_READ), 0);
+                assert!(write_guest(addr + 1, &4u32));
+                assert!(net_call(B_getsockname, &[fd as u64, blocked, addr + 1], &mut result));
+                assert_eq!(result, fault);
+                assert!(write_guest(addr + 1, &1u32));
+                page.add(65).write(0x55);
+                assert!(net_call(B_getsockname, &[fd as u64, addr + 64, addr + 1], &mut result));
+                assert_eq!(result, Sys::ok(0));
+                assert_eq!(read_guest::<u32>(addr + 1), Some(2));
+                assert_eq!(page.add(64).read(), 2);
+                assert_eq!(page.add(65).read(), 0x55);
+            })
+        });
+    }
+
+    #[test]
+    fn socket_options_check_lengths_and_protected_pages() {
+        use std::os::fd::AsRawFd;
+        let (socket, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        let fd = socket.as_raw_fd();
+        with_guest_page(|page| {
+            with_guest_page(|bad| unsafe {
+                let len = page as u64 + 1;
+                let value = page as u64 + 9;
+                let blocked = bad as u64;
+                let fault = Sys::fail(d::EFAULT_);
+                let args = |dst, size| [fd as u64, 0xffff, 0x1008, dst, size];
+                assert!(write_guest(len, &4u32));
+                assert!(write_guest(blocked, &4u32));
+                assert_eq!(mprotect(bad.cast(), vm::kPage as usize, PROT_NONE), 0);
+                assert_eq!(socket_option(fd, &args(value, blocked), true), fault);
+                assert_eq!(socket_linger(fd, &args(blocked, 8), false, true), fault);
+                assert_eq!(socket_bound_if(fd, &args(blocked, 4), false), fault);
+                assert_eq!(host_socket_option(fd, SOL_SOCKET, SO_REUSEADDR, &args(blocked, 4), false, 4), fault);
+                assert_eq!(mprotect(bad.cast(), vm::kPage as usize, PROT_READ), 0);
+                assert_eq!(socket_option(fd, &args(blocked, len), true), fault);
+                assert_eq!(host_socket_option(fd, SOL_SOCKET, SO_TYPE, &args(blocked, len), true, 4), fault);
+                assert_eq!(host_socket_option(fd, SOL_SOCKET, SO_TYPE, &args(value, blocked), true, 4), fault);
+                assert_eq!(host_socket_option(fd, SOL_SOCKET, SO_TYPE, &args(value, len), true, 4), Sys::ok(0));
+                assert_eq!(read_guest::<c_int>(value), Some(SOCK_DGRAM));
+                assert_eq!(socket_linger(fd, &args(value, len), true, true), Sys::fail(d::EINVAL_));
+                assert!(write_guest(len, &8u32));
+                assert_eq!(socket_linger(fd, &args(blocked, len), true, true), fault);
+            })
+        });
+    }
+
+    #[test]
+    fn recvmsg_copy_fault_closes_undelivered_rights() {
+        use std::os::fd::AsRawFd;
+        let (sender, receiver) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        with_guest_page(|header_page| {
+            with_guest_page(|data| unsafe {
+                let header = header_page.cast::<DarwinMsghdr>();
+                let vector = data.cast::<iovec>();
+                let control = data.add(32);
+                vector.write(iovec { iov_base: data.add(64).cast(), iov_len: 1 });
+                for fail_header in [false, true] {
+                    let mut pipe = [-1; 2];
+                    assert_eq!(pipe2(pipe.as_mut_ptr(), O_NONBLOCK | O_CLOEXEC), 0);
+                    control.cast::<DarwinCmsg>().write(DarwinCmsg {
+                        len: 16,
+                        level: DARWIN_SOL_SOCKET,
+                        ty: SCM_RIGHTS,
+                    });
+                    control.add(12).cast::<c_int>().write(pipe[1]);
+                    header.write(DarwinMsghdr {
+                        name: 0,
+                        name_len: 0,
+                        iov: vector,
+                        count: 1,
+                        control: control as u64,
+                        control_len: 16,
+                        flags: 0,
+                    });
+                    assert_eq!(socket_message(sender.as_raw_fd(), header as u64, MSG_DONTWAIT, false), Sys::ok(1));
+                    close(pipe[1]);
+                    if !fail_header {
+                        (*header).control = header_page.add(128) as u64;
+                    }
+                    assert_eq!(mprotect(header_page.cast(), vm::kPage as usize, PROT_READ), 0);
+                    assert_eq!(
+                        socket_message(receiver.as_raw_fd(), header as u64, MSG_DONTWAIT, true),
+                        Sys::fail(d::EFAULT_)
+                    );
+                    // The pipe reaches EOF only after the last copy of the write end is closed.
+                    let mut byte = 0u8;
+                    assert_eq!(read(pipe[0], ptr::from_mut(&mut byte).cast(), 1), 0);
+                    close(pipe[0]);
+                    assert_eq!(mprotect(header_page.cast(), vm::kPage as usize, PROT_READ | PROT_WRITE), 0);
+                }
+            })
+        });
+    }
+
+    #[test]
+    fn datagram_payload_bounds_preserve_pending_data_and_would_block() {
+        use std::os::fd::AsRawFd;
+        let (a, b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut result = Sys::ok(0);
+        let bad = [b.as_raw_fd() as u64, u64::MAX, 4, 0, 0, 0];
+        assert!(net_call(B_sendto_nocancel, &bad, &mut result));
+        assert_eq!(result, Sys::fail(d::EFAULT_));
+        assert!(net_call(B_recvfrom, &bad, &mut result));
+        assert_eq!(result, Sys::fail(d::EAGAIN_));
+        a.send(b"test").unwrap();
+        assert!(net_call(B_recvfrom_nocancel, &bad, &mut result));
+        assert_eq!(result, Sys::fail(d::EFAULT_));
+        let mut data = [0; 4];
+        assert_eq!(b.recv(&mut data).unwrap(), 4);
+        assert_eq!(&data, b"test");
+    }
+
+    #[test]
+    fn unix_peer_pid_reports_guest_identity_for_connected_sockets() {
+        // SAFETY: all descriptors are private to this test, and the guest page
+        // contains separate option value and size buffers.
+        with_guest_page(|page| unsafe {
+            let value = page.cast::<i32>();
+            let size = page.add(16).cast::<u32>();
+            let query = |fd, expected| {
+                value.write(-1);
+                size.write(4);
+                let result = unix_peer::option_with_mapper(fd, value as u64, size as u64, true, |host| {
+                    assert_eq!(host, getpid());
+                    12345
+                });
+                assert_eq!(result, expected);
+                if expected.err == 0 {
+                    assert_eq!(value.read(), 12345);
+                    assert_eq!(size.read(), 4);
+                }
+            };
+            let mut pair = [-1; 2];
+            assert_eq!(socketpair(AF_UNIX, SOCK_STREAM, 0, pair.as_mut_ptr()), 0);
+            query(pair[0], Sys::ok(0));
+            query(pair[1], Sys::ok(0));
+            size.write(4);
+            assert_eq!(
+                unix_peer::option_with_mapper(pair[0], value as u64, size as u64, true, |_| -1),
+                Sys::fail(d::err(ESRCH))
+            );
+            assert_eq!(
+                unix_peer::option_with_mapper(pair[0], value as u64, size as u64, false, |_| 1),
+                Sys::fail(d::ENOPROTOOPT_)
+            );
+            close(pair[0]);
+            close(pair[1]);
+
+            let listener = socket(AF_UNIX, SOCK_STREAM, 0);
+            assert!(listener >= 0);
+            size.write(4);
+            assert_eq!(
+                unix_peer::option_with_mapper(listener, value as u64, size as u64, true, |_| 1),
+                Sys::fail(d::err(ENOTCONN))
+            );
+            let mut addr: sockaddr_un = zeroed();
+            addr.sun_family = AF_UNIX as sa_family_t;
+            let name = format!("oneios-peer-test-{}", getpid());
+            ptr::copy_nonoverlapping(name.as_ptr(), addr.sun_path.as_mut_ptr().add(1).cast(), name.len());
+            let addr_len = (offset_of!(sockaddr_un, sun_path) + 1 + name.len()) as socklen_t;
+            assert_eq!(bind(listener, ptr::from_ref(&addr).cast(), addr_len), 0);
+            assert_eq!(listen(listener, 1), 0);
+            let client = socket(AF_UNIX, SOCK_STREAM, 0);
+            assert!(client >= 0);
+            assert_eq!(connect(client, ptr::from_ref(&addr).cast(), addr_len), 0);
+            let server = accept(listener, ptr::null_mut(), ptr::null_mut());
+            assert!(server >= 0);
+            query(server, Sys::ok(0));
+            query(client, Sys::ok(0));
+            close(server);
+            close(client);
+            close(listener);
+        });
+    }
 
     fn necp_scope(parameters: &[u8]) -> NecpScope {
         necp_policy(parameters).0
@@ -6282,6 +7350,122 @@ mod tests {
         // Steady for 30 s with the watch up: 30 s.
         assert_eq!(route_period(true, 70 * s, 100 * s), 30 * s);
         assert_eq!(route_period(true, s, 100 * s), 30 * s);
+    }
+
+    #[test]
+    fn necp_wifi_scoped_flows_follow_tunnel_routes_without_looping_the_provider() {
+        let routes = NecpRoutes {
+            primary: INTERFACE_INDEX,
+            wifi_addr: u32::from_ne_bytes([192, 168, 1, 5]),
+            tunnel_families: (1, 0),
+            ..Default::default()
+        };
+        let client = NecpClient {
+            id: [0; 16],
+            read: false,
+            scope: NecpScope::Wifi,
+            socket_wifi: true,
+            socket_cell: false,
+            pid: 0,
+        };
+        let remote = IpAddr::from([203, 0, 113, 1]);
+        let tunnel = utun::IFINDEX_BASE;
+        let lookup = |ip| {
+            assert_eq!(ip, IpAddr::from([203, 0, 113, 1]));
+            Some(tunnel)
+        };
+        assert_eq!(client.routed_interface_with(routes, Some(remote), lookup, || false), tunnel);
+        assert_eq!(client.routed_interface_with(routes, Some(remote), lookup, || true), INTERFACE_INDEX);
+        assert_eq!(client.routed_interface_with(routes, Some(remote), |_| None, || false), INTERFACE_INDEX);
+        assert_eq!(client.routed_interface_with(routes, None, |_| panic!("no destination"), || false), INTERFACE_INDEX);
+        let explicit = NecpClient { scope: NecpScope::Tunnel(tunnel), socket_wifi: false, ..client };
+        assert_eq!(
+            explicit.routed_interface_with(routes, Some(remote), |_| panic!("explicit tunnel"), || false),
+            tunnel
+        );
+    }
+
+    #[test]
+    fn necp_wifi_flows_report_tunnel_removal_with_unchanged_uplink() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        utun::install_test_split_tunnel();
+        let (tunnel_families, tunnel_route_generation, tunnel_ipv4) = utun::necp_routes();
+        let wifi = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
+        let routes = NecpRoutes { tunnel_families, tunnel_route_generation, tunnel_ipv4, ..wifi };
+        let fd = necp_open();
+        assert_eq!(fd.err, 0);
+        let fd = fd.v0 as c_int;
+        // SAFETY: the isolated child owns the NECP descriptor and its shared mapping.
+        unsafe {
+            let guard = lock::Hold::new(&G_NECP_LOCK);
+            let state = &mut (*necp_descriptor(fd).unwrap().state.0).inner;
+            let id = [0x10; 16];
+            state.client[0] = NecpClient {
+                id,
+                scope: NecpScope::Wifi,
+                socket_wifi: true,
+                socket_cell: false,
+                read: true,
+                pid: getpid(),
+            };
+            state.nclients.store(1, Ordering::SeqCst);
+            state.routes = routes;
+            // Read UDP first. Consuming the client result must not hide the
+            // second datagram or either TCP stream from COPY_UPDATED_RESULT.
+            let ids = [[0x11; 16], [0x13; 16], [0x15; 16], [0x17; 16]];
+            for (i, flow_id) in ids.into_iter().enumerate() {
+                let mut flow = NecpFlow::new(flow_id, id, false);
+                flow.stream = i >= 2;
+                flow.assigned_scope = NecpScope::Wifi;
+                flow.cookie = i as u64 + 1;
+                flow.path = NecpSocketPath {
+                    interface: utun::IFINDEX_BASE,
+                    local: tunnel_ipv4[0],
+                    remote: u32::from_ne_bytes([10, 1, 0, 1]),
+                    ..Default::default()
+                };
+                assert!(flow.viable(state.client[0].flow_interface(routes, Some(flow.path)), routes));
+                state.flow[i] = flow;
+            }
+            state.nflows = ids.len();
+            utun::init(); // replace the isolated tunnel registry with an empty one
+            assert!(state.install_routes(wifi, 0));
+            assert!(!state.client[0].read);
+            for flow_id in ids {
+                let size = NECP_BASE_RESULT_LEN + NECP_SOCKET_FLOW_LEN;
+                assert_eq!(
+                    necp_copy_result(state, &[], 16, flow_id, size, |bytes| {
+                        assert_eq!(bytes[NECP_BASE_RESULT_LEN + 31], 0x40);
+                        true
+                    }),
+                    Sys::ok(size as u64)
+                );
+            }
+            assert!(!state.flow_updates);
+            assert!(!state.install_routes(wifi, 0));
+            assert_eq!(necp_copy_result(state, &[], 16, ids[1], 0, |_| panic!("duplicate update")), Sys::ok(0));
+            drop(guard);
+            net_fd_closed(fd);
+            close(fd);
+        }
+    }
+
+    #[test]
+    fn necp_keeps_explicit_utun_scope_as_addresses_change() {
+        let params = [b"\x09\x06\0\0\0".as_slice(), b"utun5\0"].concat();
+        let (scope, wifi, _) = necp_policy(&params);
+        assert_eq!(scope, NecpScope::Tunnel(utun::IFINDEX_BASE + 5));
+        assert!(!wifi);
+        let offline = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
+        let v4 = NecpRoutes { tunnel_families: (1 << 5, 0), ..offline };
+        let dual_stack = NecpRoutes { tunnel_families: (1 << 5, 1 << 5), ..offline };
+        assert_eq!(scope.interface(offline), 0);
+        assert_eq!(scope.interface(v4), utun::IFINDEX_BASE + 5);
+        assert!(scope.changed(v4, offline));
+        assert!(scope.changed(v4, dual_stack));
+        assert_eq!(dual_stack.tunnel_family_flags(scope.interface(dual_stack)), 12);
     }
 
     #[test]
@@ -6487,6 +7671,46 @@ mod tests {
             test(page.cast());
             munmap(page, vm::kPage as usize);
         }
+    }
+
+    #[test]
+    fn netsrc_libinfo_query_queues_the_selected_source() {
+        use crate::bsd::bsd;
+        use crate::trap::Ctx;
+        use std::os::fd::FromRawFd;
+
+        with_guest_page(|page| unsafe {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let sock = open_socket(32, SOCK_DGRAM, 2);
+            assert_eq!(sock.err, 0);
+            let fd = sock.v0;
+            let _socket = std::os::fd::OwnedFd::from_raw_fd(fd as c_int);
+            let p = page as u64;
+            assert!(write_guest(p + 4, b"com.apple.netsrc\0"));
+            assert_eq!(bsd(&mut ctx, B_ioctl, &[fd, 0xc0644e03, p]), Sys::ok(0));
+            let id = read_guest::<u32>(p).unwrap();
+            assert!(write_guest(p, &[32u8, 32, 2, 0]));
+            assert!(write_guest(p + 4, &id));
+            assert!(write_guest(p + 8, &[0u8; 24]));
+            let mut out = Sys::default();
+            assert!(net_call(B_connect, &[fd, p, 32], &mut out));
+            assert_eq!(out, Sys::ok(0));
+
+            // libinfo uses send/recv on the connected control socket for each candidate.
+            let mut req = [0u8; 36];
+            req[0] = 2;
+            req[8..10].copy_from_slice(&[16, 2]);
+            req[12..16].copy_from_slice(&[127, 0, 0, 1]);
+            assert!(write_guest(p, &req));
+            assert!(net_call(B_sendto, &[fd, p, 36, 0, 0, 0], &mut out));
+            assert_eq!(out, Sys::ok(36));
+            assert!(net_call(B_recvfrom, &[fd, p, 64, 0x80, 0, 0], &mut out));
+            assert_eq!(out, Sys::ok(56));
+            let rep = read_guest::<[u8; 56]>(p).unwrap();
+            assert_eq!(&rep[..8], &[16, 2, 0, 0, 127, 0, 0, 1]);
+            assert_eq!(&rep[40..], &[0x60, 0, 0, 0, 4, 0, 35, 0, 4, 0, 35, 0, 1, 0, 0, 0]);
+            net_fd_closed(fd as c_int);
+        });
     }
 
     #[test]
@@ -6714,6 +7938,9 @@ mod tests {
     fn resolver_socket_hints_are_accepted_and_read_back_as_zero() {
         use std::net::UdpSocket;
         use std::os::fd::AsRawFd;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::proc::init_first(1);
 
         // SAFETY: the value and socklen_t occupy separate words of this mapped guest page.
         with_guest_page(|page| unsafe {
@@ -6726,8 +7953,8 @@ mod tests {
                 assert!(net_call(syscall, &[fd, 0xffff, opt, buf, size], &mut result));
                 result
             };
-            // SO_RANDOMPORT, SO_DELEGATED, SO_NOWAKEFROMSLEEP as mDNSResponder sets them.
-            for opt in [0x1082, 0x1107, 0x10000] {
+            // SO_RANDOMPORT and SO_NOWAKEFROMSLEEP as mDNSResponder sets them (SO_DELEGATED has its own handler).
+            for opt in [0x1082, 0x10000] {
                 value.write(1);
                 assert_eq!(call(B_setsockopt, opt, page as u64, 4), Sys::ok(0), "set {opt:#x}");
                 value.write(-1);
@@ -6837,6 +8064,39 @@ mod tests {
                 assert_eq!(cork, value);
             }
         });
+    }
+
+    #[test]
+    fn bonjour_necp_follows_the_wifi_multicast_route_only_for_unscoped_mdns() {
+        let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, cell_route_addr: 1, ..Default::default() };
+        let both = NecpRoutes { wifi_addr: u32::from_ne_bytes([192, 168, 2, 10]), ..cell };
+        let mdns = Ipv4Addr::new(224, 0, 0, 251);
+        let mut v4 = [0; 16];
+        v4[..2].copy_from_slice(&[16, 2]);
+        v4[4..8].copy_from_slice(&mdns.octets());
+        let mut mapped = [0; 28];
+        mapped[..2].copy_from_slice(&[28, 30]);
+        mapped[8..24].copy_from_slice(&mdns.to_ipv6_mapped().octets());
+        for addr in [v4.as_mut_slice(), mapped.as_mut_slice()] {
+            let remote = |addr: &[u8]| [&[201, addr.len() as u8, 0, 0, 0][..], addr].concat();
+            addr[2..4].copy_from_slice(&53u16.to_be_bytes());
+            assert_eq!(necp_scope(&remote(addr)).interface(both), CELL_INTERFACE_INDEX);
+            addr[2..4].copy_from_slice(&5353u16.to_be_bytes());
+            let query = remote(addr);
+            let scope = necp_scope(&query);
+            assert_eq!(scope.interface(both), INTERFACE_INDEX);
+            assert_eq!(scope.interface(cell), 0);
+            assert!(scope.changed(both, cell));
+            let scoped = |constraint: &[u8]| necp_scope(&[query.as_slice(), constraint].concat());
+            assert_eq!(scoped(b"\x09\x08\0\0\0pdp_ip0\0"), NecpScope::Cellular);
+            assert_eq!(scoped(b"\x09\x06\0\0\0utun5\0"), NecpScope::Tunnel(utun::IFINDEX_BASE + 5));
+            assert_eq!(scoped(b"\x09\x04\0\0\0lo0\0"), NecpScope::Primary);
+            assert_ne!(scoped(b"\x64\x04\0\0\0en0\0"), NecpScope::Wifi);
+            let mut source = [0; 21];
+            source[..7].copy_from_slice(&[200, 16, 0, 0, 0, 16, 2]);
+            source[9..13].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+            assert_ne!(scoped(&source), NecpScope::Wifi);
+        }
     }
 
     #[test]
@@ -6954,10 +8214,9 @@ mod tests {
         assert!(wifi.changed(ready, joined));
         assert!(!NecpScope::Primary.changed(joined, ready));
 
-        let mut result = [0; NECP_RESULT_MAX];
-        necp_result(&[0; 16], wifi.interface(ready), wifi, 1500, &mut result);
+        let result = necp_result(&[0; 16], wifi.interface(ready), wifi, 1500, Default::default());
         assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
-        necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, NecpScope::Awdl, 1420, &mut result);
+        let result = necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, NecpScope::Awdl, 1420, Default::default());
         assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
         assert_eq!(&darwin_sockaddr_dl(bsd_if::IFINDEX_AWDL)[8..13], b"awdl0");
     }
@@ -7723,7 +8982,8 @@ mod tests {
             let cell = details.read();
             net_fd_closed(necp.v0 as c_int);
             close(necp.v0 as c_int);
-            assert_eq!((wifi.index, wifi.ty, wifi.flags), (4, 3, 0x1600));
+            // The host may provide routable IPv6. Both exact flag sets are tested below.
+            assert_eq!((wifi.index, wifi.ty, wifi.flags & !NECP_INTERFACE_FLAG_IPV6_ROUTABLE), (4, 3, 0x1600));
             assert_eq!((cell.index, cell.ty, cell.flags), (5, 5, 0x1401));
 
             let udp = open_socket(2, SOCK_DGRAM, 0);
@@ -7816,7 +9076,7 @@ mod tests {
 
     // ADD starts the real Network.framework route watcher, including the
     // process worker. Keep it and its guest identity in a fresh test process.
-    fn isolated_necp_monitor() -> bool {
+    pub(super) fn isolated_necp_monitor() -> bool {
         const CHILD: &str = "IKERNEL_TEST_NECP_MONITOR";
         let name = std::thread::current().name().unwrap().to_owned();
         if std::env::var(CHILD).as_deref() == Ok(&name) {
@@ -7835,14 +9095,32 @@ mod tests {
         false
     }
 
+    fn necp_test_destination(ip: Ipv4Addr, port: u16, mapped: bool) -> [u8; 28] {
+        let mut dst = [0; 28];
+        dst[2..4].copy_from_slice(&port.to_be_bytes());
+        if mapped {
+            dst[..2].copy_from_slice(&[28, 30]);
+            dst[8..24].copy_from_slice(&ip.to_ipv6_mapped().octets());
+        } else {
+            dst[..2].copy_from_slice(&[16, 2]);
+            dst[4..8].copy_from_slice(&ip.octets());
+        }
+        dst
+    }
+
     #[test]
     fn necp_udp_flow_reports_only_assigned_endpoints_and_preserves_unread_results() {
-        use std::os::fd::AsRawFd;
         if !isolated_necp_monitor() {
             return;
         }
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        necp_udp_fixture(Ipv4Addr::LOCALHOST.into());
+        necp_udp_fixture(Ipv6Addr::UNSPECIFIED.into());
+    }
+
+    fn necp_udp_fixture(bind_ip: IpAddr) {
+        use std::os::fd::AsRawFd;
+        let sender = UdpSocket::bind((bind_ip, 0)).unwrap();
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let fd = sender.as_raw_fd();
         let monitor = necp_open();
@@ -7869,13 +9147,16 @@ mod tests {
             assert!(!necp_quic_candidate(fd, 0, true));
             let base = action(4, client, out as u64, 512);
             assert_eq!(base.err, 0);
-            assert!(base.v0 <= NECP_RESULT_MAX as u64);
+            assert!(base.v0 <= NECP_BASE_RESULT_LEN as u64);
             assert_eq!(action(16, flow, out as u64, 512), Sys::ok(0));
             let dst = page.add(96);
-            let [hi, lo] = peer.local_addr().unwrap().port().to_be_bytes();
-            dst.cast::<[u8; 8]>().write([16, 2, hi, lo, 127, 0, 0, 1]);
+            let port = peer.local_addr().unwrap().port();
+            let [hi, lo] = port.to_be_bytes();
+            let address = necp_test_destination(Ipv4Addr::LOCALHOST, port, bind_ip.is_ipv6());
+            dst.cast::<[u8; 28]>().write(address);
+            let dst_len = u32::from(address[0]);
             let ep = page.add(144).cast::<ConnectxEndpoints>();
-            ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len: 16 });
+            ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len });
             let mut result = Sys::fail(d::EINVAL_);
             assert!(net_call(B_connectx, &[fd as u64, ep as u64, 0, 0, 0, 0, 0, 0], &mut result));
             assert_eq!(result, Sys::ok(0));
@@ -7921,6 +9202,13 @@ mod tests {
     }
 
     #[test]
+    fn necp_stream_assigns_ipv4_mapped_ipv6_socket() {
+        if isolated_necp_monitor() {
+            necp_tcp_fixture_family(Ipv4Addr::LOCALHOST, bsd_if::IFINDEX_LO, AF_INET6);
+        }
+    }
+
+    #[test]
     fn necp_tcp_assigns_only_connected_owned_streams() {
         if isolated_necp_monitor() {
             necp_tcp_fixture(Ipv4Addr::LOCALHOST, bsd_if::IFINDEX_LO);
@@ -7928,6 +9216,10 @@ mod tests {
     }
 
     fn necp_tcp_fixture(ip: Ipv4Addr, interface: u32) {
+        necp_tcp_fixture_family(ip, interface, AF_INET);
+    }
+
+    fn necp_tcp_fixture_family(ip: Ipv4Addr, interface: u32, family: c_int) {
         use std::net::{TcpListener, TcpStream};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         #[derive(PartialEq)]
@@ -7974,7 +9266,7 @@ mod tests {
                 assert_eq!(action(17, client, request, 36), Sys::ok(0));
                 let blocking = matches!(mode, Completion::Synchronous | Completion::LateRegistration);
                 let flags = SOCK_STREAM | SOCK_CLOEXEC | if blocking { 0 } else { SOCK_NONBLOCK };
-                let fd = socket(AF_INET, flags, 0);
+                let fd = socket(family, flags, 0);
                 assert!(fd >= 0);
                 let sock = OwnedFd::from_raw_fd(fd);
                 let attach =
@@ -8007,10 +9299,10 @@ mod tests {
                 } else {
                     listener.local_addr().unwrap().port()
                 };
-                let [hi, lo] = port.to_be_bytes();
-                dst.cast::<[u8; 4]>().write([16, 2, hi, lo]);
-                dst.add(4).cast::<[u8; 4]>().write(ip.octets());
-                ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len: 16 });
+                let address = necp_test_destination(ip, port, family == AF_INET6);
+                dst.cast::<[u8; 28]>().write(address);
+                let dst_len = u32::from(address[0]);
+                ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len });
                 let mut r = Sys::ok(0);
                 assert!(net_call(B_connectx, &[fd as u64, ep as u64, 0, 0, 0, 0, 0, 0], &mut r));
                 assert_eq!(r, if blocking { Sys::ok(0) } else { Sys::fail(d::EINPROGRESS_) });
@@ -8126,9 +9418,9 @@ mod tests {
             assert_eq!(written.read(), 1);
             assert_eq!(peer.recv(&mut data).unwrap(), 1);
             assert_eq!(data, [42]);
-            let expected = NECP_RESULT_MAX + NECP_SOCKET_FLOW_LEN;
+            let expected = NECP_BASE_RESULT_LEN + NECP_SOCKET_FLOW_LEN;
             assert_eq!(action(16, flow, client + 256, 512), Sys::ok(expected as u64));
-            let result = page.add(256 + NECP_RESULT_MAX);
+            let result = page.add(256 + NECP_BASE_RESULT_LEN);
             assert_eq!(result.add(31).read(), 0xc0);
             assert_eq!(result.add(44).read(), INTERFACE_INDEX as u8);
             assert_eq!(result.add(57).cast::<[u8; 4]>().read(), ip.octets());
@@ -8347,7 +9639,7 @@ mod tests {
                 let mut f = NecpFlow::new(id, client_id, false);
                 f.stream = true;
                 f.cookie = i as u64 + 1;
-                f.stream_scope = NecpScope::Primary;
+                f.assigned_scope = NecpScope::Primary;
                 f.path = NecpSocketPath {
                     interface: INTERFACE_INDEX,
                     local: 1,
@@ -8364,10 +9656,16 @@ mod tests {
                 state.sync(fd);
                 assert!(state.signalled);
                 for (i, &id) in ids.iter().enumerate() {
-                    let mut out = [0; NECP_RESULT_MAX + NECP_SOCKET_FLOW_LEN];
-                    assert_eq!(necp_copy_result(state, &[], 16, id, &mut out), Sys::ok(out.len() as u64));
-                    assert_eq!(out[NECP_RESULT_MAX + 31], flags);
-                    assert_eq!(out[NECP_RESULT_MAX + 44], INTERFACE_INDEX as u8);
+                    let mut out = [0; NECP_BASE_RESULT_LEN + NECP_SOCKET_FLOW_LEN];
+                    assert_eq!(
+                        necp_copy_result(state, &[], 16, id, out.len(), |bytes| {
+                            out.copy_from_slice(bytes);
+                            true
+                        }),
+                        Sys::ok(out.len() as u64)
+                    );
+                    assert_eq!(out[NECP_BASE_RESULT_LEN + 31], flags);
+                    assert_eq!(out[NECP_BASE_RESULT_LEN + 44], INTERFACE_INDEX as u8);
                     state.sync(fd);
                     assert_eq!(state.signalled, i == 0);
                 }
@@ -8489,9 +9787,15 @@ mod tests {
             }
             state.routes = routes;
             state.assign_stream(i, fd, getpid());
-            let mut out = [0; NECP_RESULT_MAX + NECP_SOCKET_FLOW_LEN];
-            assert_eq!(necp_copy_result(state, &[], 16, flow, &mut out), Sys::ok(out.len() as u64));
-            let record = &out[NECP_RESULT_MAX..];
+            let mut out = [0; NECP_BASE_RESULT_LEN + NECP_SOCKET_FLOW_LEN];
+            assert_eq!(
+                necp_copy_result(state, &[], 16, flow, out.len(), |bytes| {
+                    out.copy_from_slice(bytes);
+                    true
+                }),
+                Sys::ok(out.len() as u64)
+            );
+            let record = &out[NECP_BASE_RESULT_LEN..];
             assert_eq!(record[31], 0xc0);
             assert_eq!(record[44], expected_if as u8);
             assert_eq!(&record[55..57], &local.port().to_be_bytes());
@@ -8526,22 +9830,78 @@ mod tests {
     }
 
     #[test]
+    fn necp_ip_tunnel_reports_original_direct_and_delegate_interfaces() {
+        let tun = utun::IFINDEX_BASE + 4;
+        let route = NecpRouteResult {
+            policy: 6,
+            required: INTERFACE_INDEX,
+            delegate: CELL_INTERFACE_INDEX,
+            tunnel_families: 4,
+            has_ipv6: false,
+        };
+        let result = necp_result(&[1; 16], tun, NecpScope::Wifi, 1380, route);
+        let mut records = result.as_slice();
+        let mut seen = Vec::new();
+        while !records.is_empty() {
+            let len = u32::from_ne_bytes(records[1..5].try_into().unwrap()) as usize;
+            let value = &records[5..5 + len];
+            if records[0] != 1 {
+                seen.push((records[0], u32::from_ne_bytes(value[len - 4..].try_into().unwrap())));
+            }
+            records = &records[5 + len..];
+        }
+        assert_eq!(
+            seen,
+            [
+                (7, 0x24),
+                (2, 6),
+                (3, tun),
+                (5, INTERFACE_INDEX),
+                (10, 1380),
+                (8, INTERFACE_INDEX),
+                (8, tun),
+                (8, CELL_INTERFACE_INDEX)
+            ]
+        );
+    }
+
+    #[test]
+    fn necp_tunnel_flow_expires_with_its_source() {
+        let mut routes = NecpRoutes { tunnel_families: (16, 0), ..Default::default() };
+        let tun = utun::IFINDEX_BASE + 4;
+        routes.tunnel_ipv4[4] = u32::from_ne_bytes([198, 18, 0, 1]);
+        let path = NecpSocketPath { interface: tun, local: routes.tunnel_ipv4[4], ..Default::default() };
+        assert!(path.viable(tun, routes));
+        assert!(!path.viable(INTERFACE_INDEX, routes));
+        let old = routes;
+        routes.tunnel_ipv4[4] = u32::from_ne_bytes([198, 18, 0, 2]);
+        assert!(!path.viable(tun, routes));
+        assert!(NecpScope::Tunnel(tun).changed(old, routes));
+        let mut param = [0; 34];
+        param[..8].copy_from_slice(&[13, 29, 0, 0, 0, 32, 16, 2]);
+        param[10..14].copy_from_slice(&[192, 0, 2, 1]);
+        let scope = necp_scope(&param);
+        assert_eq!(scope, NecpScope::Ipv4Peer(u32::from_ne_bytes([192, 0, 2, 1])));
+        assert!(scope.changed(routes, NecpRoutes { tunnel_route_generation: 1, ..routes }));
+    }
+
+    #[test]
     fn necp_interface_layout_and_result_tlvs() {
         assert_eq!(size_of::<NecpInterface>(), 48);
         assert_eq!(offset_of!(NecpInterface, index), 24);
-        let iface = necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, 0x1600, 1500);
+        let iface = necp_wifi_interface(1500, false);
         assert_eq!(&iface.name[..4], b"en0\0");
-        assert_eq!((iface.index, iface.ty, iface.mtu), (4, 3, 1500));
+        assert_eq!((iface.index, iface.ty, iface.flags, iface.mtu), (4, 3, 0x1600, 1500));
+        let dual = necp_wifi_interface(1420, true);
+        assert_eq!((dual.index, dual.ty, dual.flags, dual.mtu), (4, 3, 0x3600, 1420));
 
         let cell_iface = necp_interface(b"pdp_ip0", CELL_INTERFACE_INDEX, 1, 5, 0, 0x1401, 1420);
         assert_eq!(&cell_iface.name[..8], b"pdp_ip0\0");
         assert_eq!((cell_iface.index, cell_iface.ty, cell_iface.flags, cell_iface.mtu), (5, 5, 0x1401, 1420));
 
         let client_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
-        let mut out = [0u8; NECP_RESULT_MAX];
-
-        let n_down = necp_result(&client_id, 0, NecpScope::Primary, 1500, &mut out);
-        assert_eq!(n_down, 3 * 5 + 16 + 4 + 4);
+        let out = necp_result(&client_id, 0, NecpScope::Primary, 1500, Default::default());
+        assert_eq!(out.len(), 3 * 5 + 16 + 4 + 4);
         assert_eq!(out[0], 7); // FLAGS first
         assert_eq!(u32::from_ne_bytes(out[1..5].try_into().unwrap()), 4);
         assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0);
@@ -8550,8 +9910,8 @@ mod tests {
         assert_eq!(out[30], 2); // POLICY_RESULT
         assert_eq!(u32::from_ne_bytes(out[35..39].try_into().unwrap()), 1);
 
-        let n_up = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, &mut out);
-        assert_eq!(n_up, NECP_RESULT_MAX);
+        let out = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, Default::default());
+        assert_eq!(out.len(), NECP_BASE_RESULT_LEN);
         assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0x24);
         assert_eq!(out[39], 5); // INTERFACE_INDEX
         assert_eq!(u32::from_ne_bytes(out[44..48].try_into().unwrap()), INTERFACE_INDEX);
@@ -8561,8 +9921,8 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(out[62..66].try_into().unwrap()), 1);
         assert_eq!(u32::from_ne_bytes(out[66..70].try_into().unwrap()), INTERFACE_INDEX);
 
-        let n_cell = necp_result(&client_id, CELL_INTERFACE_INDEX, NecpScope::Primary, 1420, &mut out);
-        assert_eq!(n_cell, NECP_RESULT_MAX);
+        let out = necp_result(&client_id, CELL_INTERFACE_INDEX, NecpScope::Primary, 1420, Default::default());
+        assert_eq!(out.len(), NECP_BASE_RESULT_LEN);
         assert_eq!(u32::from_ne_bytes(out[44..48].try_into().unwrap()), CELL_INTERFACE_INDEX);
         assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1420);
         assert_eq!(u32::from_ne_bytes(out[66..70].try_into().unwrap()), CELL_INTERFACE_INDEX);
@@ -8668,12 +10028,37 @@ mod tests {
         assert!(readable(fd));
         assert!(readable(alias));
 
+        with_guest_page(|page| unsafe {
+            let addr = page as u64;
+            assert!(write_guest(addr, &[7u8; 16]));
+            assert_eq!(mprotect(page.cast(), vm::kPage as usize, PROT_READ), 0);
+            assert_eq!(necp_action(&[fd as u64, 17, addr, 16, addr + 64, 36]), Sys::fail(d::EFAULT_));
+            let _lock = lock::Hold::new(&G_NECP_LOCK);
+            let desc = necp_descriptor(fd).unwrap();
+            assert_eq!((*desc.state.0).inner.nflows, 0);
+        });
+
         {
             let _lock = lock::Hold::new(&G_NECP_LOCK);
             unsafe {
                 let desc = necp_descriptor(alias).unwrap();
                 let state = &mut (*desc.state.0).inner;
-                state.client[0].read = true;
+                with_guest_page(|page| {
+                    let copy = |state: &mut NecpInner| {
+                        necp_copy_result(state, &[], 16, [7u8; 16], vm::kPage as usize, |bytes| {
+                            copy_out(page as u64, bytes.as_ptr().cast(), bytes.len())
+                        })
+                    };
+                    assert_eq!(mprotect(page.cast(), vm::kPage as usize, PROT_READ), 0);
+                    assert_eq!(copy(state), Sys::fail(d::EFAULT_));
+                    state.sync(alias);
+                    assert!(readable(fd));
+                    assert_eq!(mprotect(page.cast(), vm::kPage as usize, PROT_READ | PROT_WRITE), 0);
+                    let result = copy(state);
+                    assert_eq!(result.err, 0);
+                    assert!(result.v0 > 0);
+                    assert_eq!(copy(state), Sys::ok(0));
+                });
                 state.sync(alias);
             }
         }
@@ -8699,6 +10084,7 @@ mod tests {
         assert_eq!(translate_simple_ip_opt(DARWIN_IP_ADD_MEMBERSHIP), Some((IP_ADD_MEMBERSHIP, false)));
         assert_eq!(translate_simple_ip_opt(DARWIN_IP_DROP_MEMBERSHIP), Some((IP_DROP_MEMBERSHIP, false)));
         assert_eq!(translate_simple_ip_opt(DARWIN_IP_RECVTTL), Some((IP_RECVTTL, false)));
+        assert_eq!(translate_simple_ip_opt(DARWIN_IP_RECVTOS), Some((IP_RECVTOS, false)));
         assert_eq!(translate_simple_ip_opt(999), None);
 
         // IPPROTO_IPV6 simple mappings.
@@ -8706,9 +10092,11 @@ mod tests {
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_MULTICAST_HOPS), Some(IPV6_MULTICAST_HOPS));
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_MULTICAST_LOOP), Some(IPV6_MULTICAST_LOOP));
         assert_eq!(translate_simple_ipv6_opt(27), Some(IPV6_V6ONLY));
-        assert_eq!(translate_simple_ipv6_opt(36), Some(IPV6_TCLASS));
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_RECVTCLASS), Some(LINUX_IPV6_RECVTCLASS));
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_TCLASS), Some(LINUX_IPV6_TCLASS));
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_RECVHOPLIMIT), Some(LINUX_IPV6_RECVHOPLIMIT));
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_RECVPKTINFO), Some(LINUX_IPV6_RECVPKTINFO));
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_DONTFRAG), Some(LINUX_IPV6_DONTFRAG));
         assert_eq!(translate_simple_ipv6_opt(999), None);
 
         // Interface index translation and ipv6_mreq translation.
@@ -8802,6 +10190,91 @@ mod tests {
     }
 
     #[test]
+    fn bonjour_unicast_replies_keep_their_ttl_and_source_on_a_shared_socket() {
+        use std::os::fd::AsRawFd;
+        let receiver = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        sender.connect(receiver.local_addr().unwrap()).unwrap();
+        sender.set_ttl(42).unwrap();
+        let fd = sender.as_raw_fd();
+        let rx = receiver.as_raw_fd();
+        // SAFETY: the header, iovec, data and controls are disjoint guest slots.
+        // Both UDP endpoints stay on loopback and every receive is nonblocking.
+        with_guest_page(|page| unsafe {
+            clear_fd_type_cache(fd);
+            clear_fd_type_cache(rx);
+            let one: c_int = 1;
+            assert_eq!(setsockopt(rx, IPPROTO_IP, IP_RECVTTL, ptr::from_ref(&one).cast(), 4), 0);
+            let header = page.cast::<DarwinMsghdr>();
+            let iov = page.add(64).cast::<iovec>();
+            iov.write(iovec { iov_base: page.add(96).cast(), iov_len: 1 });
+            let controls = page.add(128);
+            let send = move |ttl: &[u8]| {
+                let mut at = 0;
+                let mut truncated = false;
+                let mut pkt = [0u8; 12];
+                pkt[..4].copy_from_slice(&bsd_if::IFINDEX_LO.to_ne_bytes());
+                pkt[4..8].copy_from_slice(&Ipv4Addr::LOCALHOST.octets());
+                push_darwin_cmsg(controls, 64, &mut at, IPPROTO_IP, DARWIN_IP_PKTINFO, &pkt, &mut truncated);
+                if !ttl.is_empty() {
+                    push_darwin_cmsg(controls, 64, &mut at, IPPROTO_IP, DARWIN_IP_TTL, ttl, &mut truncated);
+                }
+                assert!(!truncated);
+                header.write(DarwinMsghdr {
+                    name: 0,
+                    name_len: 0,
+                    iov,
+                    count: 1,
+                    control: controls as u64,
+                    control_len: at as u32,
+                    flags: 0,
+                });
+                socket_message(fd, header as u64, 0, false)
+            };
+            for bad in [&[0][..], &[1, 2], &256i32.to_ne_bytes(), &(-1i32).to_ne_bytes()] {
+                assert_eq!(send(bad), Sys::fail(d::EINVAL_));
+            }
+            for (ttl, expected) in [(&[255][..], 255), (128i32.to_ne_bytes().as_slice(), 128), (&[], 42)] {
+                assert_eq!(send(ttl), Sys::ok(1));
+                (*header).control_len = 64;
+                assert_eq!(socket_message(rx, header as u64, MSG_DONTWAIT, true), Sys::ok(1));
+                assert_eq!((*controls.cast::<DarwinCmsg>()).ty, DARWIN_IP_RECVTTL);
+                assert_eq!(*controls.add(DARWIN_CMSG_HEADER), expected);
+            }
+            net_fd_closed(fd);
+            net_fd_closed(rx);
+        });
+        assert_eq!(sender.ttl().unwrap(), 42);
+    }
+
+    #[test]
+    fn bonjour_packet_info_reconciles_embedded_and_explicit_source_zones() {
+        let mut guest = [0; 32];
+        guest[..4].copy_from_slice(&32u32.to_ne_bytes());
+        guest[4..8].copy_from_slice(&IPPROTO_IPV6.to_ne_bytes());
+        guest[8..12].copy_from_slice(&DARWIN_IPV6_PKTINFO.to_ne_bytes());
+        let address = "fe80::1".parse::<Ipv6Addr>().unwrap().octets();
+        guest[12..28].copy_from_slice(&address);
+        guest[14..16].copy_from_slice(&(bsd_if::IFINDEX_LO as u16).to_be_bytes());
+        let mut stack = [0; CONTROL_STACK_WORDS];
+        let mut heap = Vec::new();
+        // SAFETY: a complete guest CMSG is translated into the aligned stack buffer.
+        unsafe {
+            for zone in [0, bsd_if::IFINDEX_LO] {
+                guest[28..].copy_from_slice(&zone.to_ne_bytes());
+                let (err, ptr, len) = control_bytes_to_host(SocketKind::Ipv6Datagram, &guest, &mut stack, &mut heap);
+                assert_eq!(err, 0);
+                assert_eq!(len, CMSG_SPACE(20) as usize);
+                let pkt = CMSG_DATA(ptr.cast()).cast::<in6_pktinfo>().read_unaligned();
+                assert_eq!(pkt.ipi6_addr.s6_addr, address);
+                assert_eq!(Some(pkt.ipi6_ifindex as u32), bsd_if::net_if_linux_index(bsd_if::IFINDEX_LO));
+            }
+            guest[28..].copy_from_slice(&INTERFACE_INDEX.to_ne_bytes());
+            assert_eq!(control_bytes_to_host(SocketKind::Ipv6Datagram, &guest, &mut stack, &mut heap).0, d::EINVAL_);
+        }
+    }
+
+    #[test]
     fn cmsg_pktinfo_ttl_hoplimit_and_scm_rights_round_trip() {
         let lo_linux = bsd_if::net_if_linux_index(bsd_if::IFINDEX_LO).expect("lo must exist on Linux");
 
@@ -8847,7 +10320,7 @@ mod tests {
 
             // Round-trip back to Darwin IP_PKTINFO (26).
             let mut guest_out = [0u8; 128];
-            let out_len =
+            let (out_len, _) =
                 control_to_guest(&msg, guest_out.as_mut_ptr(), guest_out.len() as u32, FD_RECV_PKTINFO, &mut trunc);
             assert!(!trunc);
             assert_eq!(out_len, 24);
@@ -8859,7 +10332,7 @@ mod tests {
 
             // Synthesizing Darwin IP_RECVDSTADDR (7) + IP_RECVIF (20) when those flags were requested.
             guest_out.fill(0);
-            let out_len = control_to_guest(
+            let (out_len, _) = control_to_guest(
                 &msg,
                 guest_out.as_mut_ptr(),
                 guest_out.len() as u32,
@@ -8890,7 +10363,8 @@ mod tests {
             let ttl_val: c_int = 255;
             ptr::copy_nonoverlapping(ptr::from_ref(&ttl_val).cast::<u8>(), CMSG_DATA(tc), size_of::<c_int>());
             guest_out.fill(0xaa);
-            let ttl_out = control_to_guest(&ttl_msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            let (ttl_out, _) =
+                control_to_guest(&ttl_msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
             assert!(!trunc);
             assert_eq!(ttl_out, 16);
             let h_ttl = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
@@ -8941,7 +10415,7 @@ mod tests {
             assert_eq!(CMSG_DATA(c6_1).cast::<c_int>().read_unaligned(), 255);
 
             guest_out.fill(0);
-            let out6 = control_to_guest(&msg6, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            let (out6, _) = control_to_guest(&msg6, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
             assert!(!trunc);
             assert_eq!(out6, 32 + 16);
             let h6_0 = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
@@ -8993,7 +10467,7 @@ mod tests {
             assert_eq!(rb[0], 0x42);
 
             let mut scm_out = [0u8; 32];
-            let scm_len = control_to_guest(&rmsg, scm_out.as_mut_ptr(), scm_out.len() as u32, 0, &mut trunc);
+            let (scm_len, rights) = control_to_guest(&rmsg, scm_out.as_mut_ptr(), scm_out.len() as u32, 0, &mut trunc);
             assert!(!trunc);
             assert_eq!(scm_len, 16);
             let h_scm = scm_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
@@ -9001,6 +10475,7 @@ mod tests {
             let received_fd = scm_out.as_ptr().add(12).cast::<c_int>().read_unaligned();
             assert!(received_fd >= 0);
             assert_ne!(received_fd, pfds[0]);
+            assert_eq!(rights, [received_fd]);
             close(received_fd);
             close(pfds[0]);
             close(pfds[1]);
@@ -9275,6 +10750,39 @@ mod tests {
     }
 
     #[test]
+    fn ipv6_send_route_honors_a_policy_denial_before_host_reachability() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        policy_session::init();
+        let session = policy_session::open();
+        assert_eq!(session.err, 0);
+        with_guest_page(|page| unsafe {
+            // ORDER=1, RESULT=DROP, CONDITION=DEFAULT.
+            let rule = [2u8, 4, 0, 0, 0, 1, 0, 0, 0, 4, 1, 0, 0, 0, 3, 3, 2, 0, 0, 0, 0, 0];
+            ptr::copy_nonoverlapping(rule.as_ptr(), page, rule.len());
+            assert_eq!(
+                policy_session::action(&[session.v0, 1, page as u64, rule.len() as u64, page.add(64) as u64, 4]),
+                Sys::ok(0)
+            );
+            assert_eq!(policy_session::action(&[session.v0, 4, 0, 0, 0, 0]), Sys::ok(0));
+            let fd = socket(AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+            if fd >= 0 {
+                let mut dst = Address::default();
+                let addr = &mut *ptr::from_mut(&mut dst.storage).cast::<sockaddr_in6>();
+                addr.sin6_family = AF_INET6 as _;
+                addr.sin6_addr.s6_addr = "2001:db8::1".parse::<Ipv6Addr>().unwrap().octets();
+                addr.sin6_port = 443u16.to_be();
+                dst.len = size_of::<sockaddr_in6>() as _;
+                assert_eq!(check_send_route(fd, Some(&dst)), Err(d::EACCES_));
+                close(fd);
+            }
+        });
+        net_fd_closed(session.v0 as c_int);
+        unsafe { close(session.v0 as c_int) };
+    }
+
+    #[test]
     fn resolve4_short_circuits_ipv4_literal_and_global_ipv6_probe_preserves_errors() {
         unsafe {
             let page = mmap(
@@ -9443,5 +10951,593 @@ mod tests {
         assert!(proc_routes_allowed_for(Some(35), 2_000)); // adb shell
         assert!(proc_routes_allowed_for(Some(28), 10_234)); // pre-Android 10
         assert!(proc_routes_allowed_for(None, 10_234)); // standalone Linux
+    }
+
+    #[test]
+    fn quic_ecn_tos_tclass_dontfrag_and_timestamp_sockopts_and_cmsgs_round_trip() {
+        use std::os::fd::AsRawFd;
+
+        // 1. Direct Darwin <-> Linux cmsg conversion checks.
+        unsafe {
+            let mut stack = [0usize; CONTROL_STACK_WORDS];
+            let mut heap = Vec::new();
+            let mut guest_in = [0u8; 128];
+            let mut guest_out = [0u8; 128];
+            let mut trunc = false;
+
+            // IPv4 DARWIN_IP_TOS (u8 and c_int) -> Linux IP_TOS -> Darwin DARWIN_IP_RECVTOS (u8).
+            for (payload, expected_tos) in [(&[0x02u8][..], 0x02i32), (&0x2ai32.to_ne_bytes()[..], 0x2a)] {
+                let mut at = 0usize;
+                push_darwin_cmsg(
+                    guest_in.as_mut_ptr(),
+                    guest_in.len(),
+                    &mut at,
+                    IPPROTO_IP,
+                    DARWIN_IP_TOS,
+                    payload,
+                    &mut trunc,
+                );
+                assert!(!trunc);
+                let (err, ptr_host, len_host) =
+                    control_bytes_to_host(SocketKind::Ipv4Datagram, &guest_in[..at], &mut stack, &mut heap);
+                assert_eq!(err, 0);
+                let mut msg: msghdr = zeroed();
+                msg.msg_control = ptr_host;
+                msg.msg_controllen = len_host as _;
+                let ch = CMSG_FIRSTHDR(&msg);
+                assert!(!ch.is_null());
+                assert_eq!(((*ch).cmsg_level, (*ch).cmsg_type), (IPPROTO_IP, IP_TOS));
+                assert_eq!(CMSG_DATA(ch).cast::<c_int>().read_unaligned(), expected_tos);
+
+                guest_out.fill(0xaa);
+                let (out_len, _) =
+                    control_to_guest(&msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+                assert!(!trunc);
+                assert_eq!(out_len, 16);
+                let hdr = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
+                assert_eq!((hdr.len, hdr.level, hdr.ty), (13, IPPROTO_IP, DARWIN_IP_RECVTOS));
+                assert_eq!(guest_out[12], expected_tos as u8);
+            }
+
+            // Invalid IP_TOS cmsg values and lengths must fail with EINVAL.
+            for bad in [&[1u8, 2][..], &(-1i32).to_ne_bytes()[..], &256i32.to_ne_bytes()[..]] {
+                let mut at = 0usize;
+                push_darwin_cmsg(
+                    guest_in.as_mut_ptr(),
+                    guest_in.len(),
+                    &mut at,
+                    IPPROTO_IP,
+                    DARWIN_IP_TOS,
+                    bad,
+                    &mut trunc,
+                );
+                assert_eq!(
+                    control_bytes_to_host(SocketKind::Ipv4Datagram, &guest_in[..at], &mut stack, &mut heap).0,
+                    d::EINVAL_
+                );
+            }
+
+            // IPv6 DARWIN_IPV6_TCLASS (36) + DARWIN_IPV6_DONTFRAG (62) -> Linux (67, 62) -> Darwin (36).
+            let mut at6 = 0usize;
+            let tc_in: c_int = 0x02; // ECT(0)
+            let df_in: c_int = 1;
+            push_darwin_cmsg(
+                guest_in.as_mut_ptr(),
+                guest_in.len(),
+                &mut at6,
+                IPPROTO_IPV6,
+                DARWIN_IPV6_TCLASS,
+                &tc_in.to_ne_bytes(),
+                &mut trunc,
+            );
+            push_darwin_cmsg(
+                guest_in.as_mut_ptr(),
+                guest_in.len(),
+                &mut at6,
+                IPPROTO_IPV6,
+                DARWIN_IPV6_DONTFRAG,
+                &df_in.to_ne_bytes(),
+                &mut trunc,
+            );
+            assert!(!trunc);
+            let (err6, ptr6, len6) =
+                control_bytes_to_host(SocketKind::Ipv6Datagram, &guest_in[..at6], &mut stack, &mut heap);
+            assert_eq!(err6, 0);
+            let mut msg6: msghdr = zeroed();
+            msg6.msg_control = ptr6;
+            msg6.msg_controllen = len6 as _;
+            let c0 = CMSG_FIRSTHDR(&msg6);
+            assert!(!c0.is_null());
+            assert_eq!(((*c0).cmsg_level, (*c0).cmsg_type), (IPPROTO_IPV6, LINUX_IPV6_TCLASS));
+            assert_eq!(CMSG_DATA(c0).cast::<c_int>().read_unaligned(), 0x02);
+            let c1 = CMSG_NXTHDR(&msg6, c0);
+            assert!(!c1.is_null());
+            assert_eq!(((*c1).cmsg_level, (*c1).cmsg_type), (IPPROTO_IPV6, LINUX_IPV6_DONTFRAG));
+            assert_eq!(CMSG_DATA(c1).cast::<c_int>().read_unaligned(), 1);
+
+            guest_out.fill(0);
+            let (out6, _) = control_to_guest(&msg6, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            assert!(!trunc);
+            assert_eq!(out6, 16);
+            let h6 = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
+            assert_eq!((h6.len, h6.level, h6.ty), (16, IPPROTO_IPV6, DARWIN_IPV6_TCLASS));
+            assert_eq!(guest_out.as_ptr().add(12).cast::<c_int>().read_unaligned(), 0x02);
+
+            // IPV6_TCLASS = -1 (kernel default) is accepted; out-of-range values fail with EINVAL.
+            let mut at_def = 0usize;
+            push_darwin_cmsg(
+                guest_in.as_mut_ptr(),
+                guest_in.len(),
+                &mut at_def,
+                IPPROTO_IPV6,
+                DARWIN_IPV6_TCLASS,
+                &(-1i32).to_ne_bytes(),
+                &mut trunc,
+            );
+            assert_eq!(
+                control_bytes_to_host(SocketKind::Ipv6Datagram, &guest_in[..at_def], &mut stack, &mut heap).0,
+                0
+            );
+            for (ty, bad) in [
+                (DARWIN_IPV6_TCLASS, &(-2i32).to_ne_bytes()[..]),
+                (DARWIN_IPV6_TCLASS, &256i32.to_ne_bytes()[..]),
+                (DARWIN_IPV6_TCLASS, &[0x02u8, 0x00][..]),
+                (DARWIN_IPV6_DONTFRAG, &2i32.to_ne_bytes()[..]),
+                (DARWIN_IPV6_DONTFRAG, &(-1i32).to_ne_bytes()[..]),
+            ] {
+                let mut at = 0usize;
+                push_darwin_cmsg(guest_in.as_mut_ptr(), guest_in.len(), &mut at, IPPROTO_IPV6, ty, bad, &mut trunc);
+                assert_eq!(
+                    control_bytes_to_host(SocketKind::Ipv6Datagram, &guest_in[..at], &mut stack, &mut heap).0,
+                    d::EINVAL_
+                );
+            }
+
+            // Linux SO_TIMESTAMP -> Darwin SCM_TIMESTAMP (DarwinTimeval).
+            let mut ts_buf = [0usize; 8];
+            let mut ts_msg: msghdr = zeroed();
+            ts_msg.msg_control = ts_buf.as_mut_ptr().cast();
+            ts_msg.msg_controllen = CMSG_SPACE(size_of::<timeval>() as u32) as _;
+            let tsc = CMSG_FIRSTHDR(&ts_msg);
+            (*tsc).cmsg_len = CMSG_LEN(size_of::<timeval>() as u32) as _;
+            (*tsc).cmsg_level = SOL_SOCKET;
+            (*tsc).cmsg_type = SO_TIMESTAMP;
+            let ltv = timeval { tv_sec: 1_700_000_123, tv_usec: 456_789 };
+            ptr::copy_nonoverlapping(ptr::from_ref(&ltv).cast::<u8>(), CMSG_DATA(tsc), size_of::<timeval>());
+            guest_out.fill(0);
+            let (ts_out, _) = control_to_guest(&ts_msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            assert!(!trunc);
+            assert_eq!(ts_out, 28);
+            let h_ts = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
+            assert_eq!((h_ts.len, h_ts.level, h_ts.ty), (28, DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP));
+            let dtv = guest_out.as_ptr().add(12).cast::<DarwinTimeval>().read_unaligned();
+            assert_eq!((dtv.sec, dtv.usec, dtv.pad), (1_700_000_123, 456_789, 0));
+        }
+
+        // 2. Live IPv4 and IPv6 loopback UDP sockopt + sendmsg/recvmsg round-trip (Cronet/QUICHE ECN path).
+        with_guest_page(|page| unsafe {
+            let val = page.cast::<c_int>();
+            let optlen = page.add(8).cast::<u32>();
+            let header = page.add(64).cast::<DarwinMsghdr>();
+            let iov = page.add(128).cast::<iovec>();
+            let payload = page.add(160);
+            let controls = page.add(192);
+            payload.write(0x7a);
+            iov.write(iovec { iov_base: payload.cast(), iov_len: 1 });
+
+            let set_opt = |fd: c_int, level: c_int, opt: c_int, v: c_int| {
+                val.write(v);
+                socket_option(fd, &[fd as u64, level as u64, opt as u64, val as u64, 4], false)
+            };
+            let get_opt = |fd: c_int, level: c_int, opt: c_int| -> c_int {
+                val.write(-99);
+                optlen.write(4);
+                assert_eq!(
+                    socket_option(fd, &[fd as u64, level as u64, opt as u64, val as u64, optlen as u64], true),
+                    Sys::ok(0)
+                );
+                assert_eq!(optlen.read(), 4);
+                val.read()
+            };
+
+            // IPv4: IP_RECVTOS + IP_TOS + SO_TIMESTAMP round-trip.
+            let rx4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let tx4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            tx4.connect(rx4.local_addr().unwrap()).unwrap();
+            let (rx4_fd, tx4_fd) = (rx4.as_raw_fd(), tx4.as_raw_fd());
+            clear_fd_type_cache(rx4_fd);
+            clear_fd_type_cache(tx4_fd);
+
+            assert_eq!(set_opt(rx4_fd, IPPROTO_IP, DARWIN_IP_RECVTOS, 1), Sys::ok(0));
+            assert_eq!(get_opt(rx4_fd, IPPROTO_IP, DARWIN_IP_RECVTOS), 1);
+            assert_eq!(set_opt(rx4_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP, 1), Sys::ok(0));
+            assert_eq!(get_opt(rx4_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP), 1);
+            assert_eq!(set_opt(tx4_fd, IPPROTO_IP, DARWIN_IP_TOS, 0x02), Sys::ok(0));
+            assert_eq!(get_opt(tx4_fd, IPPROTO_IP, DARWIN_IP_TOS), 0x02);
+
+            let mut at = 0usize;
+            let mut trunc = false;
+            push_darwin_cmsg(controls, 128, &mut at, IPPROTO_IP, DARWIN_IP_TOS, &0x02i32.to_ne_bytes(), &mut trunc);
+            assert!(!trunc);
+            header.write(DarwinMsghdr {
+                name: 0,
+                name_len: 0,
+                iov,
+                count: 1,
+                control: controls as u64,
+                control_len: at as u32,
+                flags: 0,
+            });
+            assert_eq!(socket_message(tx4_fd, header as u64, 0, false), Sys::ok(1));
+            ptr::write_bytes(controls, 0, 128);
+            (*header).control_len = 128;
+            assert_eq!(socket_message(rx4_fd, header as u64, MSG_DONTWAIT, true), Sys::ok(1));
+            let got_len = (*header).control_len as usize;
+            let (mut saw_tos, mut saw_ts) = (None, false);
+            let mut off = 0usize;
+            while off + DARWIN_CMSG_HEADER <= got_len {
+                let c = controls.add(off).cast::<DarwinCmsg>().read_unaligned();
+                if (c.level, c.ty) == (IPPROTO_IP, DARWIN_IP_RECVTOS) {
+                    saw_tos = Some(*controls.add(off + DARWIN_CMSG_HEADER));
+                } else if (c.level, c.ty) == (DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP) {
+                    let dtv = controls.add(off + DARWIN_CMSG_HEADER).cast::<DarwinTimeval>().read_unaligned();
+                    assert!(dtv.sec > 0);
+                    saw_ts = true;
+                }
+                off += darwin_cmsg_align(c.len as usize);
+            }
+            assert_eq!(saw_tos, Some(0x02));
+            assert!(saw_ts);
+            net_fd_closed(rx4_fd);
+            net_fd_closed(tx4_fd);
+
+            // IPv6: IPV6_RECVTCLASS + IPV6_TCLASS + IPV6_DONTFRAG + SO_TIMESTAMP round-trip.
+            if let (Ok(rx6), Ok(tx6)) =
+                (UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)), UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)))
+            {
+                tx6.connect(rx6.local_addr().unwrap()).unwrap();
+                let (rx6_fd, tx6_fd) = (rx6.as_raw_fd(), tx6.as_raw_fd());
+                clear_fd_type_cache(rx6_fd);
+                clear_fd_type_cache(tx6_fd);
+
+                assert_eq!(set_opt(rx6_fd, IPPROTO_IPV6, DARWIN_IPV6_RECVTCLASS, 1), Sys::ok(0));
+                assert_eq!(get_opt(rx6_fd, IPPROTO_IPV6, DARWIN_IPV6_RECVTCLASS), 1);
+                assert_eq!(set_opt(rx6_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP, 1), Sys::ok(0));
+                assert_eq!(get_opt(rx6_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP), 1);
+                assert_eq!(set_opt(tx6_fd, IPPROTO_IPV6, DARWIN_IPV6_TCLASS, 0x02), Sys::ok(0));
+                assert_eq!(get_opt(tx6_fd, IPPROTO_IPV6, DARWIN_IPV6_TCLASS), 0x02);
+
+                let mut at6 = 0usize;
+                push_darwin_cmsg(
+                    controls,
+                    128,
+                    &mut at6,
+                    IPPROTO_IPV6,
+                    DARWIN_IPV6_TCLASS,
+                    &0x02i32.to_ne_bytes(),
+                    &mut trunc,
+                );
+                push_darwin_cmsg(
+                    controls,
+                    128,
+                    &mut at6,
+                    IPPROTO_IPV6,
+                    DARWIN_IPV6_DONTFRAG,
+                    &1i32.to_ne_bytes(),
+                    &mut trunc,
+                );
+                assert!(!trunc);
+                header.write(DarwinMsghdr {
+                    name: 0,
+                    name_len: 0,
+                    iov,
+                    count: 1,
+                    control: controls as u64,
+                    control_len: at6 as u32,
+                    flags: 0,
+                });
+                assert_eq!(socket_message(tx6_fd, header as u64, 0, false), Sys::ok(1));
+                ptr::write_bytes(controls, 0, 128);
+                (*header).control_len = 128;
+                assert_eq!(socket_message(rx6_fd, header as u64, MSG_DONTWAIT, true), Sys::ok(1));
+                let got_len6 = (*header).control_len as usize;
+                let (mut saw_tclass, mut saw_ts6) = (None, false);
+                let mut off6 = 0usize;
+                while off6 + DARWIN_CMSG_HEADER <= got_len6 {
+                    let c = controls.add(off6).cast::<DarwinCmsg>().read_unaligned();
+                    if (c.level, c.ty) == (IPPROTO_IPV6, DARWIN_IPV6_TCLASS) {
+                        saw_tclass = Some(controls.add(off6 + DARWIN_CMSG_HEADER).cast::<c_int>().read_unaligned());
+                    } else if (c.level, c.ty) == (DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP) {
+                        let dtv = controls.add(off6 + DARWIN_CMSG_HEADER).cast::<DarwinTimeval>().read_unaligned();
+                        assert!(dtv.sec > 0);
+                        saw_ts6 = true;
+                    }
+                    off6 += darwin_cmsg_align(c.len as usize);
+                }
+                assert_eq!(saw_tclass, Some(0x02));
+                assert!(saw_ts6);
+                net_fd_closed(rx6_fd);
+                net_fd_closed(tx6_fd);
+            }
+        });
+    }
+
+    #[test]
+    fn necp_ipv6_flags_flow_sampling_and_advisory_sol_socket_options() {
+        use std::os::fd::AsRawFd;
+
+        let client_id = [0x22; 16];
+        // Dual-stack Wi-Fi NECP result advertises HAS_IPV4 | HAS_IPV6 | SATISFIED (0x2c).
+        let dual = necp_result(
+            &client_id,
+            INTERFACE_INDEX,
+            NecpScope::Wifi,
+            1500,
+            NecpRouteResult { has_ipv6: true, ..Default::default() },
+        );
+        assert_eq!(u32::from_ne_bytes(dual[5..9].try_into().unwrap()), 0x2c);
+        // IPv4-only Wi-Fi stays 0x24.
+        let v4_only = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, Default::default());
+        assert_eq!(u32::from_ne_bytes(v4_only[5..9].try_into().unwrap()), 0x24);
+
+        let local6 = "2401:4900:1c20:3a00::42".parse::<Ipv6Addr>().unwrap().octets();
+        let remote6 = "2404:6800:4009:82d::200e".parse::<Ipv6Addr>().unwrap().octets();
+        let base_routes = NecpRoutes {
+            primary: INTERFACE_INDEX,
+            wifi_addr: u32::from_ne_bytes([192, 168, 1, 39]),
+            ..Default::default()
+        };
+        let dual_routes = NecpRoutes {
+            wifi_ipv6_addrs: [local6, [0; 16], [0; 16], [0; 16]],
+            wifi_ipv6_count: 1,
+            wifi_ipv6_routable: true,
+            ..base_routes
+        };
+        assert!(NecpScope::Primary.changed(base_routes, dual_routes));
+        assert!(NecpScope::Wifi.changed(base_routes, dual_routes));
+        assert!(!NecpScope::Wifi.changed(dual_routes, dual_routes));
+
+        // Native IPv6 Wi-Fi flow: viable on dual-stack routes, non-viable when IPv6 route disappears,
+        // and serialized as Darwin sockaddr_in6 (len=28, AF_INET6=30) in FLOW TLVs 200/201.
+        let mut flow = NecpFlow::new([0x33; 16], client_id, false);
+        flow.assigned_scope = NecpScope::Wifi;
+        flow.path = NecpSocketPath {
+            interface: INTERFACE_INDEX,
+            local_port: 54321u16.to_be(),
+            remote_port: 443u16.to_be(),
+            is_ipv6: true,
+            local6,
+            remote6,
+            ..Default::default()
+        };
+        assert!(flow.viable(INTERFACE_INDEX, dual_routes));
+        assert!(!flow.viable(INTERFACE_INDEX, base_routes));
+        assert!(!flow.viable(CELL_INTERFACE_INDEX, dual_routes));
+
+        let record = necp_socket_result(flow, INTERFACE_INDEX, dual_routes);
+        assert_eq!(record[0], 11); // FLOW TLV
+        assert_eq!(u32::from_ne_bytes(record[31..35].try_into().unwrap()), 0xc0); // ASSIGNED | VIABLE
+                                                                                  // Local endpoint TLV (type 200) starts at offset 5 + 21 + 9 + 13 = 48.
+        assert_eq!(record[48], 200);
+        assert_eq!(&record[53..55], &[28, 30]);
+        assert_eq!(&record[55..57], &54321u16.to_be_bytes());
+        assert_eq!(&record[61..77], &local6);
+        // Remote endpoint TLV (type 201) starts at offset 48 + 33 = 81.
+        assert_eq!(record[81], 201);
+        assert_eq!(&record[86..88], &[28, 30]);
+        assert_eq!(&record[88..90], &443u16.to_be_bytes());
+        assert_eq!(&record[94..110], &remote6);
+
+        // Live AF_INET6 loopback UDP socket samples natively as IPv6 with both ports populated.
+        if let (Ok(rx), Ok(tx)) = (UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)), UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)))
+        {
+            tx.connect(rx.local_addr().unwrap()).unwrap();
+            let sampled = NecpSocketPath::sample(tx.as_raw_fd(), dual_routes, None)
+                .expect("connected native AF_INET6 socket should sample");
+            assert!(sampled.is_ipv6);
+            assert_eq!(sampled.interface, bsd_if::IFINDEX_LO);
+            assert_eq!(sampled.local6, Ipv6Addr::LOCALHOST.octets());
+            assert_eq!(sampled.remote6, Ipv6Addr::LOCALHOST.octets());
+            assert_eq!(sampled.remote_port, rx.local_addr().unwrap().port().to_be());
+            assert!(sampled.viable(INTERFACE_INDEX, dual_routes));
+        }
+
+        // Advisory Darwin SOL_SOCKET options (SO_NOADDRERR, SO_RANDOMPORT, SO_DEFUNCTOK, SO_NECP_LISTENUUID,
+        // SO_WANT_KEV_SOCKET_CLOSED, SO_NOWAKEFROMSLEEP, SO_NOAPNFALLBK) succeed on inet and inet6 sockets instead
+        // of returning ENOPROTOOPT, and DARWIN_IPV6_USE_MIN_MTU maps cleanly to LINUX_IPV6_USE_MIN_MTU.
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_USE_MIN_MTU), Some(LINUX_IPV6_USE_MIN_MTU));
+        with_guest_page(|buf| unsafe {
+            let val = buf.cast::<c_int>();
+            let len = buf.add(16).cast::<u32>();
+            for domain in [AF_INET, AF_INET6] {
+                let fd = socket(domain, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    continue;
+                }
+                clear_fd_type_cache(fd);
+                for opt in [0x1023u64, 0x1082, 0x1100, 0x1120, 0x1124, 0x10000, 0x20000] {
+                    val.write(1);
+                    let set = socket_option(fd, &[fd as u64, 0xffff, opt, val as u64, 4], false);
+                    assert_eq!(set, Sys::ok(0), "setsockopt opt=0x{opt:x} domain={domain}");
+                    val.write(99);
+                    len.write(4);
+                    let get = socket_option(fd, &[fd as u64, 0xffff, opt, val as u64, len as u64], true);
+                    assert_eq!(get, Sys::ok(0), "getsockopt opt=0x{opt:x} domain={domain}");
+                    assert_eq!(val.read(), 0);
+                }
+                net_fd_closed(fd);
+                close(fd);
+            }
+        });
+    }
+
+    #[test]
+    fn necp_uplink_ready_gates_boot_race_only_while_publisher_is_alive() {
+        let dir = std::env::temp_dir().join(format!("oneios-necp-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let wifi_ip = u32::from_ne_bytes([192, 168, 1, 39]);
+        let routes = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: wifi_ip, ..Default::default() };
+
+        // Without a live network-dns.lock publisher (standalone / unit test), NECP is immediately ready.
+        assert!(necp_uplink_ready(&routes, &root));
+
+        let lock_file = dir.join("network-dns.lock");
+        let v4_file = dir.join("network-v4");
+        let lock_c = CString::new(lock_file.as_os_str().as_bytes()).unwrap();
+        // Hold an exclusive POSIX lock from a forked child using async-signal-safe syscalls only.
+        unsafe {
+            let mut ready = [-1 as c_int; 2];
+            let mut stop = [-1 as c_int; 2];
+            assert_eq!(pipe(ready.as_mut_ptr()), 0);
+            assert_eq!(pipe(stop.as_mut_ptr()), 0);
+            let child = fork();
+            assert!(child >= 0);
+            if child == 0 {
+                close(ready[0]);
+                close(stop[1]);
+                let lfd = open(lock_c.as_ptr(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600);
+                let mut fl: flock = zeroed();
+                fl.l_type = F_WRLCK as _;
+                fl.l_whence = SEEK_SET as _;
+                let ok: u8 = if lfd >= 0 && fcntl(lfd, F_SETLK, &fl) == 0 { 1 } else { 0 };
+                let _ = write(ready[1], ptr::from_ref(&ok).cast(), 1);
+                let mut dummy = 0u8;
+                let _ = read(stop[0], ptr::from_mut(&mut dummy).cast(), 1);
+                _exit(0);
+            }
+            close(ready[1]);
+            close(stop[0]);
+            let mut ok = 0u8;
+            assert_eq!(read(ready[0], ptr::from_mut(&mut ok).cast(), 1), 1);
+            assert_eq!(ok, 1);
+            close(ready[0]);
+
+            // Before network-v4 is published (or while it holds another IP), NECP holds primary unsatisfied.
+            assert!(!necp_uplink_ready(&routes, &root));
+            let mut wrong = [0u8; 16];
+            wrong[..4].copy_from_slice(&[192, 168, 1, 99]);
+            std::fs::write(&v4_file, wrong).unwrap();
+            assert!(!necp_uplink_ready(&routes, &root));
+
+            // Once network-v4 publishes the active Wi-Fi address, NECP becomes ready immediately.
+            let mut matching = [0u8; 16];
+            matching[..4].copy_from_slice(&wifi_ip.to_ne_bytes());
+            std::fs::write(&v4_file, matching).unwrap();
+            assert!(necp_uplink_ready(&routes, &root));
+
+            // Unsatisfied routes always pass through unchanged.
+            let down = NecpRoutes { primary: 0, wifi_addr: wifi_ip, ..Default::default() };
+            assert!(necp_uplink_ready(&down, &root));
+
+            close(stop[1]);
+            let mut status = 0;
+            libc::waitpid(child, &mut status, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_getsockname_and_getpeername_assign_necp_stream_flow_without_so_error() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+
+        with_guest_page(|buf| unsafe {
+            let necp = necp_open();
+            assert_eq!(necp.err, 0);
+            let necp_fd = necp.v0 as c_int;
+            let client_ptr = buf as u64;
+            let params_ptr = buf.add(64) as u64;
+            let out_ptr = buf.add(256) as u64;
+            // Minimal valid NECP client parameters (flags=0).
+            buf.add(64).write(250);
+            buf.add(65).cast::<u32>().write_unaligned(4);
+            buf.add(69).cast::<u32>().write_unaligned(0);
+            assert_eq!(necp_action(&[necp_fd as u64, 1, client_ptr, 16, params_ptr, 9]), Sys::ok(0));
+
+            let stream = TcpStream::connect(peer_addr).unwrap();
+            let _accepted = listener.accept().unwrap();
+            let fd = stream.as_raw_fd();
+            clear_fd_type_cache(fd);
+            // Register the connected socket via SO_NECP_CLIENTUUID before clearing its path to simulate
+            // a nonblocking EINPROGRESS connect that later receives EVFILT_SOCK NOTE_CONNECTED.
+            assert_eq!(
+                socket_option(fd, &[fd as u64, 0xffff, DARWIN_SO_NECP_CLIENTUUID as u64, client_ptr, 16], false),
+                Sys::ok(0)
+            );
+            {
+                let _lock = lock::Hold::new(&G_NECP_LOCK);
+                let desc = necp_descriptor(necp_fd).unwrap();
+                let _hold = shm::Hold::new(&(*desc.state.0).lock);
+                let state = &mut (*desc.state.0).inner;
+                state.flow[0].path = NecpSocketPath::default();
+                state.flow[0].updated = false;
+                state.flow_updates = false;
+            }
+            // Querying getsockname (as Network.framework does on NOTE_CONNECTED) assigns the stream flow.
+            let sa_ptr = buf.add(512) as u64;
+            let slen_ptr = buf.add(600) as u64;
+            buf.add(600).cast::<u32>().write(128);
+            let mut res = Sys::ok(0);
+            assert!(net_call(B_getsockname, &[fd as u64, sa_ptr, slen_ptr], &mut res));
+            assert_eq!(res, Sys::ok(0));
+
+            let copy = necp_action(&[necp_fd as u64, 16, client_ptr, 16, out_ptr, 1024]);
+            assert_eq!(copy.err, 0);
+            assert!(copy.v0 as usize >= NECP_SOCKET_FLOW_LEN);
+
+            // Repeat for getpeername (without calling SO_ERROR or getsockname).
+            {
+                let _lock = lock::Hold::new(&G_NECP_LOCK);
+                let desc = necp_descriptor(necp_fd).unwrap();
+                let _hold = shm::Hold::new(&(*desc.state.0).lock);
+                let state = &mut (*desc.state.0).inner;
+                state.flow[0].path = NecpSocketPath::default();
+                state.flow[0].updated = false;
+                state.flow_updates = false;
+            }
+            buf.add(600).cast::<u32>().write(128);
+            assert!(net_call(B_getpeername, &[fd as u64, sa_ptr, slen_ptr], &mut res));
+            assert_eq!(res, Sys::ok(0));
+            let copy_peer = necp_action(&[necp_fd as u64, 16, client_ptr, 16, out_ptr, 1024]);
+            assert_eq!(copy_peer.err, 0);
+            assert!(copy_peer.v0 as usize >= NECP_SOCKET_FLOW_LEN);
+
+            // Repeat for TCP_CONNECTION_INFO (without calling SO_ERROR or getsockname).
+            {
+                let _lock = lock::Hold::new(&G_NECP_LOCK);
+                let desc = necp_descriptor(necp_fd).unwrap();
+                let _hold = shm::Hold::new(&(*desc.state.0).lock);
+                let state = &mut (*desc.state.0).inner;
+                state.flow[0].path = NecpSocketPath::default();
+                state.flow[0].updated = false;
+                state.flow_updates = false;
+            }
+            let info_ptr = buf.add(1024) as u64;
+            let info_len_ptr = buf.add(1536) as u64;
+            buf.add(1536).cast::<u32>().write(size_of::<crate::carplay::DarwinTcpConnectionInfo>() as u32);
+            assert_eq!(
+                socket_option(
+                    fd,
+                    &[fd as u64, IPPROTO_TCP as u64, DARWIN_TCP_CONNECTION_INFO as u64, info_ptr, info_len_ptr],
+                    true
+                ),
+                Sys::ok(0)
+            );
+            let copy2 = necp_action(&[necp_fd as u64, 16, client_ptr, 16, out_ptr, 1024]);
+            assert_eq!(copy2.err, 0);
+            assert!(copy2.v0 as usize >= NECP_SOCKET_FLOW_LEN);
+
+            net_fd_closed(fd);
+            net_fd_closed(necp_fd);
+            close(necp_fd);
+        });
     }
 }

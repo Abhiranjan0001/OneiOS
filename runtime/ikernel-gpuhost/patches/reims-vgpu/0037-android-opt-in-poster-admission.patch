@@ -1,4 +1,4 @@
-From 2f493e221443d792f434c0310417bacd2b39b463 Mon Sep 17 00:00:00 2001
+From 839a618035dc9c8a369cbd050b9767e9310770b6 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@users.noreply.github.com>
 Date: Wed, 23 Dec 2026 11:27:21 +0700
 Subject: [PATCH] Android: opt in to pacing wallpaper poster command buffers
@@ -11,10 +11,10 @@ Limit the start of whole, tagged poster buffers on their own lane when explicitl
  3 files changed, 284 insertions(+), 22 deletions(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 240ac20ac1af420d2938604154aace04813ec39e..55da9e13c4eed3924d7fe6184a814c334b32f0d3 100644
+index f34d98875a8617093a03700835cbf6034a943faa..a33d68d1cc2ae97f63cccd7cb9b504f261897102 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -5426,15 +5426,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6130,15 +6130,17 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          let lane = decoder.lane();
          let expected = walk.to_lane;
          let begun_whole = matches!(&begun, Ok(Ok(_)));
@@ -39,9 +39,9 @@ index 240ac20ac1af420d2938604154aace04813ec39e..55da9e13c4eed3924d7fe6184a814c33
 +                _ => false,
 +            };
          let control = Arc::clone(self);
-         let read_on_lane = walk.read_on_lane;
-         let awaited = walk.awaited;
-@@ -5448,7 +5450,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let (made, read_on_lane) = (walk.made, walk.read_on_lane);
+         let (awaited, compiling) = (walk.awaited, walk.compiling);
+@@ -6152,7 +6154,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          } else {
              0
          };
@@ -54,7 +54,7 @@ index 240ac20ac1af420d2938604154aace04813ec39e..55da9e13c4eed3924d7fe6184a814c33
              // walk's, the wait for the pipelines it names among it (`present`).
              let walked = control.presents.late_now();
 diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
-index 34972b65ed5bc46de8d92c5acd4468db57ee0b94..534dc30e4f6ba372a6810ed38fde440415876926 100644
+index 427364a8a2e774d97516999f7494e6d90c7667be..71cb58af580d3c6e3d6eb0730154cad90a46309c 100644
 --- a/crates/reims-vgpu/src/graphics/decode/lane.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/lane.rs
 @@ -87,8 +87,8 @@ use std::cell::Cell;
@@ -398,7 +398,7 @@ index 34972b65ed5bc46de8d92c5acd4468db57ee0b94..534dc30e4f6ba372a6810ed38fde4404
      /// A turn is next once every turn before it has passed, whichever order they pass in.
      #[test]
      fn a_turn_is_next_once_every_turn_before_it_has_passed() {
-@@ -1370,7 +1625,7 @@ mod tests {
+@@ -1364,7 +1619,7 @@ mod tests {
      fn each_thread_gives_itself_the_walk_hints_before_its_first_job() {
          let log = Arc::new(Mutex::new(Vec::new()));
          let threads: Arc<dyn Threads> = Arc::new(HintLog(Arc::clone(&log)));
@@ -408,10 +408,10 @@ index 34972b65ed5bc46de8d92c5acd4468db57ee0b94..534dc30e4f6ba372a6810ed38fde4404
          let running = Arc::new(AtomicUsize::new(0));
          for _ in 0..3 {
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 68a9dc29e8c926df8c936af3be414d043e7f3538..b7ba085f57e86002bc83a43b3c71226899b81a68 100644
+index 2382199921862c023be6a4055ac44a1cc9ced420..54c29804adc2673cc12e2c71b2de606207c51221 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
-@@ -1233,7 +1233,7 @@ pub(crate) struct Shared<P: Platform> {
+@@ -1311,7 +1311,7 @@ pub(crate) struct Shared<P: Platform> {
      completed_ahead: Arc<surface_order::CompletedAhead>,
      /// The device's resets, which end every wait for another queue's buffers
      /// ([`commit_order`]), and a walk's end's wait for its pre-pass's makes ([`prepass`]).
@@ -420,7 +420,7 @@ index 68a9dc29e8c926df8c936af3be414d043e7f3538..b7ba085f57e86002bc83a43b3c712268
      /// The pre-passes whose close waits for makes still running, which a reset wakes as it begins
      /// ([`prepass::Closes`]).
      prepass_closes: prepass::Closes<P>,
-@@ -1908,7 +1908,8 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2059,7 +2059,8 @@ impl<P: Platform> GraphicsDecoder<P> {
          };
          let let_go_views =
              views_let_go::ViewsLetGo::bounded(most_jobs, most_bytes, Arc::clone(&views_now));
@@ -430,7 +430,7 @@ index 68a9dc29e8c926df8c936af3be414d043e7f3538..b7ba085f57e86002bc83a43b3c712268
          let helpers = helpers::Helpers::new(Some(platform.threads().handle()));
          let shared = Arc::new(Shared {
              waits: waits::WaitWatch::new(Arc::clone(&platform)),
-@@ -1963,7 +1964,7 @@ impl<P: Platform> GraphicsDecoder<P> {
+@@ -2117,7 +2118,7 @@ impl<P: Platform> GraphicsDecoder<P> {
              split_gate: Arc::default(),
              surface_order: Mutex::new(surface_order::SurfaceOrder::new()),
              completed_ahead: Arc::default(),

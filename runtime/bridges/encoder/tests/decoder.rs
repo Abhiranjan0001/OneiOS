@@ -62,7 +62,7 @@ fn card(g: &Guest) -> String {
 }
 
 /// One decoder session of `codec`, as the staged DroidVMVTHost.cpp runs it, over the guest's device.
-fn run(g: &mut Guest, codec: u32) {
+fn run(g: &mut Guest, codec: u32, av1_seq: bool) {
     assert_eq!(card(g), "oneios-encoder+decoder");
     let session = g.open().expect("OPEN");
 
@@ -146,12 +146,21 @@ fn run(g: &mut Guest, codec: u32) {
 
     // Three frames, their ids as the timestamps; the stand-in gives each frame's picture one frame late. The worker
     // queues each CAPTURE buffer again after its DQBUF, as the guest's does.
-    let headers: &[u8] = if codec == MEDIA_PIXFMT_H264 { &[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3] } else { &[] };
+    let headers: &[u8] = match codec {
+        MEDIA_PIXFMT_H264 => &[0, 0, 0, 1, 0x67, 1, 2, 0, 0, 0, 1, 0x68, 3],
+        // S25 Ultra (#666). The guest prefixes the stream's own sequence header with a different one from av1C.
+        MEDIA_PIXFMT_AV1 => &[0x0a, 2, 0x11, 0x22, 0x0a, 2, 0x33, 0x44],
+        _ => &[],
+    };
+    // The first four bytes of this fixture are the sequence OBU supplied by av1C.
+    let skip = if av1_seq { 4 } else { 0 };
     let frames: Vec<Vec<u8>> = (0..3u8)
         .map(|i| {
             let mut f = if i == 0 { headers.to_vec() } else { Vec::new() };
             if codec == MEDIA_PIXFMT_H264 {
                 f.extend([0, 0, 0, 1, 0x65]); // the slice, a NAL unit of its own
+            } else if codec == MEDIA_PIXFMT_AV1 {
+                f.extend([0x32, 0xe8, 0x07]); // frame OBU with a 1000-byte payload
             }
             f.extend((0..1000).map(|j| (j as u8).wrapping_mul(7).wrapping_add(i)));
             f
@@ -187,6 +196,7 @@ fn run(g: &mut Guest, codec: u32) {
         assert!(bytes >= stride * H * 3 / 2, "{bytes}");
         let pa = caps[index as usize];
         let frame = &frames[(id - 100) as usize];
+        let frame = if id == 100 { &frame[skip..] } else { frame };
         assert_eq!(g.read(pa, 1)[0], sum(frame), "frame {id}: the luma is its bytes summed");
         assert_eq!(g.read(pa + u64::from(stride * H), 1)[0], 128, "frame {id}: the chroma");
         seen.push(id);
@@ -194,8 +204,8 @@ fn run(g: &mut Guest, codec: u32) {
     }
     assert_eq!(seen, [100, 101]);
 
-    // dfin: DECODER_CMD STOP brings the last picture out, then EOS; START takes frames again, and a frame of H.264
-    // after it gets the stream's headers back before it (the stand-in sums them in).
+    // DECODER_CMD STOP brings the last picture out, then EOS. The first H.264 or AV1 frame after START
+    // gets the retained stream headers again (the stand-in sums them in).
     let mut cmd = [0u32; 18];
     cmd[0] = MEDIA_DEC_CMD_STOP;
     assert_eq!(g.ioctl(session, MEDIA_VIDIOC_DECODER_CMD, cmd.as_bytes_mut()), 0);
@@ -205,14 +215,14 @@ fn run(g: &mut Guest, codec: u32) {
     requeue(g, last[0].0);
     cmd[0] = MEDIA_DEC_CMD_START;
     assert_eq!(g.ioctl(session, MEDIA_VIDIOC_DECODER_CMD, cmd.as_bytes_mut()), 0);
-    let after = [9u8, 9, 9];
+    let after = if codec == MEDIA_PIXFMT_AV1 { [0x32, 1, 9] } else { [9, 9, 9] };
     feed(g, 3, &after, 200);
     cmd[0] = MEDIA_DEC_CMD_STOP;
     assert_eq!(g.ioctl(session, MEDIA_VIDIOC_DECODER_CMD, cmd.as_bytes_mut()), 0);
     let got = events(g, eos);
     let pictures = captures(&got);
     assert_eq!(pictures.iter().map(|c| c.2).collect::<Vec<_>>(), [200]);
-    let expect = sum(headers).wrapping_add(sum(&after));
+    let expect = sum(&headers[skip..]).wrapping_add(sum(&after));
     assert_eq!(g.read(caps[pictures[0].0 as usize], 1)[0], expect);
 
     let st = g.stats();
@@ -237,7 +247,13 @@ fn run(g: &mut Guest, codec: u32) {
 #[test]
 fn decoding() {
     // through the helper process, its pool the guest's memfd
-    for (codec, base) in [(MEDIA_PIXFMT_VP9, 0x0b00_0000), (MEDIA_PIXFMT_H264, 0x0b00_1000)] {
+    for (codec, base, av1_seq) in [
+        (MEDIA_PIXFMT_VP9, 0x0b00_0000, false),
+        (MEDIA_PIXFMT_H264, 0x0b00_1000, false),
+        (MEDIA_PIXFMT_AV1, 0x0b00_5000, true),
+        (MEDIA_PIXFMT_AV1, 0x0b00_6000, false),
+    ] {
+        oneencoder::switches::set_decoder_av1_seq(av1_seq);
         let helper = HelperBackend::new(env!("CARGO_BIN_EXE_oneios-encoder"));
         let h = Arc::clone(&helper);
         let mut g = Guest::up_decoding(
@@ -249,13 +265,13 @@ fn decoding() {
             base,
         )
         .expect("the device and its guest");
-        run(&mut g, codec);
+        run(&mut g, codec, av1_seq);
     }
     // with the stand-in in the device's process (xnuhost's PC boot)
     for (codec, base) in [(MEDIA_PIXFMT_AV1, 0x0b00_2000), (MEDIA_PIXFMT_HEVC, 0x0b00_3000)] {
         let mut g = Guest::up_decoding(Arc::new(StubBackend), |pool, _| Arc::new(StubDecodeBackend::new(pool)), base)
             .expect("the device and its guest");
-        run(&mut g, codec);
+        run(&mut g, codec, false);
     }
     // decoder=off: an encoder only (its card, its formats), and decoder-codecs= leaves a codec out
     oneencoder::switches::set_decoder(true, 0b0100);

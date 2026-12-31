@@ -7,16 +7,22 @@ requests so the catalog can be browsed without an Apple ID. The signer is **mand
 `/health`, 503 on that engine's sign) rather than taking the service silently off. It never grabs side
 keys, reboots, or touches the way back to One UI.
 
-Two engines run behind the one port:
+Three engines run behind the one port:
 
-- **SAP / Mescal** — Apple's x86-64 CoreFP under Unicorn x86-64. `POST /sign` → the App Store
+- **SAP / Mescal** — Apple's x86-64 CoreFP under Unicorn x86-64. `POST /sign` -> the App Store
   `X-Apple-ActionSignature`. This is the original engine.
-- **Absinthe / NAC** — Apple's OS X 10.9 **AOSKit** x86-64 slice under the same Unicorn, driven by
-  `src/nac.rs` with the vendored engine in `corefp/absinthe_nac.c` (MPL-2.0). It runs the live
-  `setup.icloud.com/setup/qualify/{cert,session}` handshake and `POST /nac/sign` (aliases
-  `/absinthe-sign`, `/absinthe`) returns the iCloud NAC signature AuthKit's Anisette v3 / GrandSlam
-  validation-data flow needs. Health: `GET /nac/healthz`, `GET /nac/readyz`, and the unified
-  `GET /health` JSON for both engines.
+- **Absinthe / NAC** — Apple's OS X 10.9 **AOSKit** x86-64 slice or macOS 27.0.1 (`26A434`) arm64e
+  **AppleAccount** slice under the same dual-arch Unicorn, driven by `src/nac.rs` (`corefp/absinthe_nac.c`
+  and `corefp/nac_arm64.cpp`). It runs the live `setup.icloud.com/setup/qualify/{cert,session}` handshake
+  and `POST /nac/sign` (aliases `/absinthe-sign`, `/absinthe`) returns the iCloud NAC signature AuthKit's
+  Anisette v3 / GrandSlam validation-data flow needs. Health: `GET /nac/healthz`, `GET /nac/readyz`.
+- **Paired macOS FairPlay runtime** — macOS 27.0.1 (`26A434`) `FairPlayIOKit_26A434` kext +
+  `fairplayd_26A434` daemon under Unicorn ARM64 (`src/fairplay_rt.rs`, `corefp/nac_arm64.cpp`), staged by
+  `oneios-tool sapd fairplay-fetch`. Serves `POST /fairplay/mach` (raw Mach or `"FPME"` complex OOL
+  envelope), `POST /fairplay/iokit`, and `GET /fairplay/readyz`, bridged from the guest by
+  `liboneios-fairplay.dylib` (`fairplay_serve.c`, rollback `ONEIOS_FP_FORCE_FASTFAIL=1`).
+
+The unified `GET /health` JSON reports all three engines (`sap`, `nac`, `fairplay`).
 
 Build and everything else: `docs/sapd.md`, `oneios-tool build guest sapd`, `scripts/sapd/host-test.sh`.
 The legacy `scripts/sapd/build.sh` entry point only dispatches to the Rust build.

@@ -74,6 +74,11 @@ pub struct ThreadHost {
     /// What the thread asked the scheduler for (qos.rs), and the nice it has without that (threads.rs).
     pub(crate) sched_state: AtomicU32,
     pub(crate) base_nice: AtomicI32,
+    // Published with a suspended pthread's port. Its final resume clears
+    // eligibility under the same guard used to hand vouchers to a peer.
+    unstarted: AtomicBool,
+    /// Stable guest CPU number for this thread, including a reused host block.
+    pub(crate) cpu_register: u64,
 }
 
 impl ThreadHost {
@@ -246,7 +251,37 @@ fn deliverable_linux_to_darwin(lsig: c_int) -> c_int {
 
 const kUncatchableDarwinMask: u32 = (1u32 << (9 - 1)) | (1u32 << (17 - 1));
 
+struct HostStart {
+    main: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+}
+
+extern "C" fn host_start(arg: *mut c_void) -> *mut c_void {
+    // SAFETY: create_host_thread transfers this allocation to the helper on success.
+    let start = *unsafe { Box::from_raw(arg.cast::<HostStart>()) };
+    crate::threads::reset_helper_nice();
+    (start.main)(start.arg)
+}
+
 pub fn create_host_thread(
+    t: *mut libc::pthread_t,
+    attr: *const libc::pthread_attr_t,
+    main: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+) -> c_int {
+    let start = Box::into_raw(Box::new(HostStart { main, arg }));
+    let r = create_guest_thread(t, attr, host_start, start.cast());
+    if r != 0 {
+        // SAFETY: no thread took ownership when pthread_create failed.
+        unsafe {
+            drop(Box::from_raw(start));
+        }
+    }
+    r
+}
+
+// Guest threads set their own nice as they enter the selected QoS class.
+pub(crate) fn create_guest_thread(
     t: *mut libc::pthread_t,
     attr: *const libc::pthread_attr_t,
     main: extern "C" fn(*mut c_void) -> *mut c_void,
@@ -372,10 +407,16 @@ fn live_has(th: *mut ThreadHost) -> bool {
     g_live.iter().any(|slot| slot.load(Ordering::Acquire) == th)
 }
 
+/// Caller holds RetiredHold. Resolve only stable keys from live local send rights.
 fn live_find(port: u32) -> *mut ThreadHost {
     let key = ThreadPort::from_name(port).key;
     if key == 0 {
         return null_mut();
+    }
+    let me = tls_th();
+    // SAFETY: the caller's own block is live even when the thread list was full.
+    if !me.is_null() && unsafe { (*me).thread_port_key.load(Ordering::Acquire) } == key {
+        return me;
     }
     for slot in &g_live {
         let th = slot.load(Ordering::Acquire);
@@ -398,6 +439,33 @@ pub(crate) fn with_thread(port: u32, f: impl FnOnce(&ThreadHost)) -> bool {
     // SAFETY: a listed block, under the lock its owner takes to leave the list.
     f(unsafe { &*th });
     true
+}
+
+pub(crate) fn caller_thread_key(caller: *mut ThreadHost) -> u64 {
+    let th = if caller.is_null() { current_thread() } else { caller };
+    if th.is_null() {
+        return 0;
+    }
+    // SAFETY: the syscall context or TLS names this caller's live block.
+    unsafe { (*th).thread_port_key.load(Ordering::Acquire) }
+}
+
+/// The retirement lock also serializes a peer voucher change with the
+/// final startup resume, which closes the window before it wakes the thread.
+pub(crate) fn with_thread_voucher_target(
+    port: u32,
+    caller: *mut ThreadHost,
+    f: impl FnOnce(u64, bool) -> c_int,
+) -> Option<c_int> {
+    let caller = if caller.is_null() { current_thread() } else { caller };
+    let _guard = RetiredHold::new();
+    let th = live_find(port);
+    if th.is_null() {
+        return None;
+    }
+    // SAFETY: the block cannot be retired while the callback runs.
+    let target = unsafe { &*th };
+    Some(f(target.thread_port_key.load(Ordering::Acquire), th == caller || target.unstarted.load(Ordering::Acquire)))
 }
 
 fn futex(w: &AtomicI32, op: c_int, val: i32, ts: *const libc::timespec) -> libc::c_long {
@@ -457,10 +525,11 @@ fn park(th: *mut ThreadHost, uc: *mut ucontext_t) {
                 }
                 futex(count, FUTEX_WAIT_PRIVATE, c, null());
             }
+            proc::wait_pid_hold();
             stopped.store(0, Ordering::SeqCst);
             // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
             // it stays so.
-            if count.load(Ordering::SeqCst) == 0 && terminating.load(Ordering::SeqCst) == 0 {
+            if count.load(Ordering::SeqCst) == 0 && !proc::pid_held() && terminating.load(Ordering::SeqCst) == 0 {
                 break;
             }
         }
@@ -580,6 +649,7 @@ const kUcSetAltStack: u32 = 0x40000000;
 const kUcResetAltStack: u32 = 0x80000000;
 
 #[derive(Clone, Copy, Default)]
+#[repr(C)]
 struct GuestSigAction {
     handler: u64, // 0 = SIG_DFL, 1 = SIG_IGN, else user handler
     tramp: u64,   // _sigtramp address from libsystem_platform
@@ -588,6 +658,9 @@ struct GuestSigAction {
 }
 
 const kNoGuestSigAction: GuestSigAction = GuestSigAction { handler: 0, tramp: 0, mask: 0, flags: 0 };
+mod sigwait;
+pub(crate) use sigwait::wait as guest_sigwait;
+
 static g_guest_actions: Global<[GuestSigAction; 32]> = Global::new([kNoGuestSigAction; 32]);
 static g_sigact_lock: crate::lock::Lock = crate::lock::Lock::new();
 static g_pending_guest_sigs: AtomicU32 = AtomicU32::new(0);
@@ -782,7 +855,8 @@ fn deliver_guest_signal_frame(
             && (*th).altstack_sp != 0
             && (*th).altstack_size >= frame_size + 128
         {
-            frame_sp = ((*th).altstack_sp + (*th).altstack_size - frame_size) & !15u64;
+            let Some(top) = (*th).altstack_sp.checked_add((*th).altstack_size) else { return false };
+            frame_sp = (top - frame_size) & !15u64;
             use_alt = true;
         } else {
             if m.sp < frame_size + 128 {
@@ -847,14 +921,9 @@ fn deliver_guest_signal_frame(
             }
         }
 
-        if fault {
-            // The stack may be what faulted (it ran into its guard page). Then there is no frame, as XNU's sendsig
-            // gives up, and the process ends.
-            if !crate::bsd_sysctl::copy_out(frame_sp, (&raw const frame).cast(), size_of::<DarwinSigFrame>()) {
-                return false;
-            }
-        } else {
-            ptr::copy_nonoverlapping((&raw const frame).cast::<u8>(), frame_sp as *mut u8, size_of::<DarwinSigFrame>());
+        // A signal can arrive as the guest stack crosses its guard page.
+        if !trap::copy_out(frame_sp, (&raw const frame).cast(), size_of::<DarwinSigFrame>()) {
+            return false;
         }
 
         let mut new_dmask = saved_dmask | act.mask;
@@ -1000,14 +1069,52 @@ fn deliver_pending_guest_signal(th: *mut ThreadHost, uc: *mut ucontext_t) {
                     (*uc).uc_mcontext.regs[16] = (*th).restart_x16;
                     (*uc).uc_mcontext.pstate = (*th).restart_pstate;
                 }
-                if deliver_guest_signal_frame(th, uc, dsig, &act, &si_copy, sender_pid, restore_mask, false) {
-                    return;
+                if !deliver_guest_signal_frame(th, uc, dsig, &act, &si_copy, sender_pid, restore_mask, false) {
+                    trap::guest_crashed(libc::SIGILL);
                 }
+                return;
             }
         }
         if from_sigsuspend {
             (*th).has_sigsuspend_restore = 0;
         }
+    }
+}
+
+/// A worker may park before its first upcall. Publish a complete, immutable
+/// frame before anyone can resolve the thread port, even for that first wait.
+pub(crate) fn startup_enter(th: *mut ThreadHost, regs: &crate::threads::GuestRegs, suspended: bool) {
+    // SAFETY: this thread exclusively initializes its block before publishing its port.
+    unsafe {
+        let uc = &raw mut (*th).fast_uc;
+        uc.write(core::mem::zeroed());
+        (*th).fast_q = [0; 64];
+        let m = &mut (*uc).uc_mcontext;
+        m.regs[..8].copy_from_slice(&regs.x);
+        m.regs[18] = regs.x18;
+        m.sp = regs.sp;
+        m.pc = regs.pc;
+        (*th).tsd = regs.x18;
+        if suspended && live_has(th) {
+            (*th).unstarted.store(true, Ordering::Release);
+            word(&raw mut (*th).suspend_count).fetch_add(1, Ordering::SeqCst);
+        }
+        call_enter(th, uc);
+    }
+}
+
+pub(crate) fn startup_leave(th: *mut ThreadHost) {
+    // SAFETY: the startup frame belongs to this thread until guest entry.
+    unsafe {
+        let was = word(&raw mut (*th).call_state).swap(0, Ordering::SeqCst);
+        if was == 2
+            || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0
+            || (*th).terminating.load(Ordering::SeqCst) != 0
+            || proc::pid_held()
+        {
+            park(th, &raw mut (*th).fast_uc);
+        }
+        AtomicPtr::from_ptr(&raw mut (*th).in_call).store(null_mut(), Ordering::Release);
     }
 }
 
@@ -1028,7 +1135,7 @@ fn call_leave(th: *mut ThreadHost, uc: *mut ucontext_t) {
     // SAFETY: th is this thread's live block.
     unsafe {
         let was = word(&raw mut (*th).call_state).swap(0, Ordering::SeqCst);
-        if was == 2 || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0 {
+        if was == 2 || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0 || proc::pid_held() {
             park(th, uc);
         }
         AtomicPtr::from_ptr(&raw mut (*th).in_call).store(null_mut(), Ordering::Release);
@@ -1050,59 +1157,70 @@ fn call_leave(th: *mut ThreadHost, uc: *mut ucontext_t) {
 pub fn stop_if_suspended(th: *mut ThreadHost, uc: *mut ucontext_t) {
     // SAFETY: th is this thread's live block.
     if unsafe {
-        word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0 || (*th).terminating.load(Ordering::SeqCst) != 0
+        word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0
+            || (*th).terminating.load(Ordering::SeqCst) != 0
+            || proc::pid_held()
     } {
         park(th, uc);
     }
 }
 
 pub fn thread_suspend_port(port: u32) -> c_int {
-    let th = live_find(port);
-    if th.is_null() {
-        logf!("ikernel: thread_suspend: no thread of port %#x", port);
-        return 4; // KERN_INVALID_ARGUMENT
-    }
-    if th == tls_th() {
-        // The current syscall must finish its reply. call_leave parks the
-        // caller before re-entering the guest, until resumed or terminated.
-        // SAFETY: th is this thread's live host block.
-        word(unsafe { &raw mut (*th).suspend_count }).fetch_add(1, Ordering::SeqCst);
-        return 0;
-    }
-    // SAFETY: th is a listed live block.
-    let (count, stopped, call_state, host_tid) = unsafe {
-        (
-            word(&raw mut (*th).suspend_count),
-            word(&raw mut (*th).stopped),
-            word(&raw mut (*th).call_state),
-            (*th).host_tid,
-        )
+    let (th, tid, key) = {
+        let _guard = RetiredHold::new();
+        let th = live_find(port);
+        if th.is_null() {
+            return 4;
+        }
+        // SAFETY: retirement and reuse are excluded until the guard drops.
+        unsafe {
+            let count = word(&raw mut (*th).suspend_count);
+            if count.fetch_add(1, Ordering::SeqCst) > 0 || th == tls_th() {
+                return 0;
+            }
+            (th, (*th).host_tid, (*th).thread_port_key.load(Ordering::Acquire))
+        }
     };
-    if count.fetch_add(1, Ordering::SeqCst) > 0 {
+    // Revalidate after each wait. Never keep a Rust reference into a block
+    // while its owner can exit, unmap it or hand it to another host thread.
+    let gone = move || {
+        !live_has(th) || unsafe { (*th).host_tid != tid || (*th).thread_port_key.load(Ordering::Acquire) != key }
+    };
+    for _ in 0..500 {
+        let addr = {
+            let _guard = RetiredHold::new();
+            if gone() {
+                return 0;
+            }
+            // SAFETY: this is the same live peer under the retirement guard.
+            unsafe {
+                let stopped = &raw mut (*th).stopped;
+                if word(stopped).load(Ordering::SeqCst) != 0
+                    || matches!(
+                        word(&raw mut (*th).call_state).compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst),
+                        Ok(_) | Err(2)
+                    )
+                {
+                    return 0;
+                }
+                if libc::syscall(libc::SYS_tgkill, getpid_(), tid, kSuspendSignal) != 0 && errno() == libc::ESRCH {
+                    return 0;
+                }
+                stopped
+            }
+        };
+        futex_call(addr.cast(), FUTEX_WAIT_PRIVATE, 0, &kStopTick);
+    }
+    let _guard = RetiredHold::new();
+    if gone() {
         return 0;
     }
-    for _tries in 0..500 {
-        if stopped.load(Ordering::SeqCst) != 0 {
-            return 0;
-        }
-        match call_state.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst) {
-            Ok(_) => return 0,
-            Err(2) => return 0,
-            Err(_) => {}
-        }
-        // SAFETY: tgkill sends kSuspendSignal to the target guest thread.
-        if unsafe { libc::syscall(libc::SYS_tgkill, getpid_(), host_tid, kSuspendSignal) } != 0
-            && errno() == libc::ESRCH
-        {
-            return 0;
-        }
-        let ts = libc::timespec { tv_sec: 0, tv_nsec: 2 * 1000 * 1000 };
-        futex(stopped, FUTEX_WAIT_PRIVATE, 0, &ts);
-    }
-    logf!("ikernel: thread_suspend: thread %d did not stop in a second", host_tid);
-    count.fetch_sub(1, Ordering::SeqCst);
+    logf!("ikernel: thread_suspend: thread %d did not stop in a second", tid);
+    // SAFETY: the peer still owns the same block.
+    let count = word(unsafe { &raw mut (*th).suspend_count });
+    let _ = count.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| (v > 0).then(|| v - 1));
     futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
-    5 // KERN_FAILURE
+    5
 }
 
 const kStopTick: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 2 * 1000 * 1000 };
@@ -1127,6 +1245,7 @@ pub fn thread_terminate_port(port: u32) -> c_int {
             if (*th).terminating.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
                 return 37; // KERN_TERMINATED
             }
+            proc::interrupt_pid_hold();
             // Where a suspended thread would stand, it ends instead (one parked already, now).
             let count = word(&raw mut (*th).suspend_count);
             count.fetch_add(1, Ordering::SeqCst);
@@ -1257,6 +1376,7 @@ pub fn stop_exec_siblings() -> bool {
         // SAFETY: a listed block's thread cannot retire while g_retired_lock is held.
         unsafe {
             if (*th).terminating.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                proc::interrupt_pid_hold();
                 let count = word(&raw mut (*th).suspend_count);
                 count.fetch_add(1, Ordering::SeqCst);
                 futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
@@ -1293,6 +1413,7 @@ pub fn set_pthread_made(th: *mut ThreadHost) {
 }
 
 pub fn thread_resume_port(port: u32) -> c_int {
+    let _guard = RetiredHold::new();
     let th = live_find(port);
     if th.is_null() {
         return 4;
@@ -1307,6 +1428,8 @@ pub fn thread_resume_port(port: u32) -> c_int {
         match count.compare_exchange(c, c - 1, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => {
                 if c == 1 {
+                    // SAFETY: the live block is pinned by RetiredHold through the wake.
+                    unsafe { (*th).unstarted.store(false, Ordering::Release) };
                     futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
                 }
                 return 0;
@@ -1363,9 +1486,22 @@ static GET_STATE_REPORTS: StateReports = StateReports::new();
 /// ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 /// `out` (room for `*count` words); `*count` becomes the words written.
 pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut u32) -> c_int {
+    let _guard = RetiredHold::new();
     let th = live_find(port);
     if th.is_null() {
         return 4;
+    }
+    if flavor == 15 {
+        // ARM_DEBUG_STATE64. There are four arrays of 16 u64 registers and MDSCR_EL1.
+        // Guest breakpoints, watchpoints and single-step have never been enabled.
+        const WORDS: u32 = 130;
+        if *count < WORDS {
+            return 4;
+        }
+        // SAFETY: the caller supplies *count writable words.
+        unsafe { core::ptr::write_bytes(out, 0, WORDS as usize) };
+        *count = WORDS;
+        return 0;
     }
     const kWords: u32 = 68; // ARM_THREAD_STATE64_COUNT
     let head: u32 = if flavor == 1 { 2 } else { 0 };
@@ -1529,6 +1665,8 @@ pub fn thread_prepare() -> *mut ThreadHost {
     unsafe {
         core::ptr::write_bytes(th.cast::<u8>(), 0, offset_of!(ThreadHost, fast_q));
         (*th).thread_port_key.store(0, Ordering::Relaxed);
+        (*th).unstarted.store(false, Ordering::Relaxed);
+        (*th).cpu_register = crate::loader::next_cpu_register();
         (*th).fast_uc.uc_mcontext.fault_address = 0;
         (*th).magic = ThreadHost::kMagic;
         (*th).host_x18 = x18;
@@ -1612,15 +1750,15 @@ pub fn current_thread() -> *mut ThreadHost {
 pub fn log_guest_frames(mut fp: u64) {
     // Frame-pointer walk through guest frames.
     let mut i: c_int = 0;
-    while i < 32 && vm::in_guest(fp) && (fp & 7) == 0 {
+    while i < 32 && vm::range_in_guest(fp, 16) && fp & 7 == 0 {
         // Read through read_guest: a thread in exec may have a frame pointer into a stack that is already unmapped
         // (the SIGPWR dump of an xpcproxy stuck in posix_spawn faulted so and killed it, Tab S9 2026-12-23).
-        let mut record = [0u64; 2];
-        if !read_guest(fp, record.as_mut_ptr().cast(), 16) {
+        let mut pair = [0u64; 2];
+        if !read_guest(fp, pair.as_mut_ptr().cast(), 16) {
             logf!("  frame %2d: frame record at %#llx is not mapped", i, fp);
             break;
         }
-        let (next, ret) = (record[0], record[1]);
+        let [next, ret] = pair;
         logf!("  frame %2d %#llx", i, ret & 0x0000007FFFFFFFFF);
         if next <= fp {
             break;
@@ -1988,10 +2126,13 @@ fn crash_report(sig: c_int, si: *mut libc::siginfo_t, uc: *mut ucontext_t, why: 
 /// Apple implementation-defined system registers some cache code touches; emulated
 /// here because the host CPU has none of them.
 fn emulate_sysreg(uc: *mut ucontext_t) -> bool {
-    // SAFETY: uc is the live signal frame; pc is guest code (mapped, it just faulted on an instruction there).
+    // SAFETY: uc is the live signal frame. Fetch the instruction separately.
     unsafe {
         let m = &mut (*uc).uc_mcontext;
-        let insn = core::ptr::read_unaligned(m.pc as *const u32);
+        let mut insn = 0u32;
+        if !trap::copy_in((&raw mut insn).cast(), m.pc, 4) {
+            return false;
+        }
         if (insn & 0xFFD00000) != 0xD5100000 {
             return false; // MSR/MRS (op0=2/3)
         }
@@ -2036,13 +2177,9 @@ fn dump_guest_threads(si: *mut libc::siginfo_t, uc: *mut ucontext_t) {
                     }
                     let mut at = 0usize;
                     while at < n as usize {
-                        // linux_dirent64: ino, off, reclen (u16 at 16), type, name (at 19)
-                        let len = u16::from_ne_bytes([buf[at + 16], buf[at + 17]]) as usize;
-                        if len == 0 {
-                            break;
-                        }
-                        let tid = libc::atoi(buf.as_ptr().add(at + 19).cast());
+                        let Some((len, name)) = crate::bsd_fd::linux_dirent(&buf[at..n as usize]) else { break };
                         at += len;
+                        let Some(tid) = crate::bsd_proc::proc_number(name) else { continue };
                         if tid <= 0 || tid == self_ {
                             continue;
                         }
@@ -2245,46 +2382,63 @@ pub fn guest_sigaction(dsig: c_int, nsa_addr: u64, osa_addr: u64) -> c_int {
     if nsa_addr != 0 && (dsig == 9 || dsig == 17) {
         return d::EINVAL_;
     }
-    if osa_addr != 0 && !vm::range_in_guest(osa_addr, 16) {
-        return d::EFAULT_;
-    }
-    if nsa_addr != 0 && !vm::range_in_guest(nsa_addr, 24) {
-        return d::EFAULT_;
-    }
-
-    let mut old_act: GuestSigAction;
     let mut new_act = GuestSigAction::default();
     if nsa_addr != 0 {
-        // SAFETY: nsa_addr..nsa_addr+24 was verified in_guest above.
-        unsafe {
-            let src = nsa_addr as *const u8;
-            new_act.handler = ptr::read_unaligned(src.cast::<u64>());
-            new_act.tramp = ptr::read_unaligned(src.add(8).cast::<u64>());
-            new_act.mask = ptr::read_unaligned(src.add(16).cast::<u32>()) & !kUncatchableDarwinMask;
-            new_act.flags = ptr::read_unaligned(src.add(20).cast::<i32>());
+        if !trap::copy_in((&raw mut new_act).cast(), nsa_addr, size_of::<GuestSigAction>()) {
+            return d::EFAULT_;
+        }
+        new_act.mask &= !kUncatchableDarwinMask;
+    }
+    let old = |mut act: GuestSigAction| {
+        if act.handler == 0 && is_deliverable_darwin_sig(dsig) {
+            let lsig = proc::darwin_signal_to_linux(dsig);
+            // SAFETY: query the host disposition into a local record.
+            unsafe {
+                let mut cur: libc::sigaction = core::mem::zeroed();
+                if lsig > 0 && libc::sigaction(lsig, null(), &mut cur) == 0 && cur.sa_sigaction == libc::SIG_IGN {
+                    act.handler = 1
+                }
+            }
+        }
+        act
+    };
+    if osa_addr != 0 {
+        let act = {
+            let _guard = SigActHold::new();
+            // SAFETY: action index is validated, and the table is locked.
+            old(unsafe { (*g_guest_actions.get())[dsig as usize] })
+        };
+        let mut dst = [0; 16];
+        dst[..8].copy_from_slice(&act.handler.to_ne_bytes());
+        dst[8..12].copy_from_slice(&act.mask.to_ne_bytes());
+        dst[12..].copy_from_slice(&act.flags.to_ne_bytes());
+        if !trap::copy_out(osa_addr, dst.as_ptr().cast(), dst.len()) {
+            return d::EFAULT_;
         }
     }
-
     {
         let _h = SigActHold::new();
         // SAFETY: guarded by g_sigact_lock.
         unsafe {
             let actions = &mut *g_guest_actions.get();
-            old_act = actions[dsig as usize];
-            if old_act.handler == 0 && is_deliverable_darwin_sig(dsig) {
-                let lsig = proc::darwin_signal_to_linux(dsig);
-                let mut cur: libc::sigaction = core::mem::zeroed();
-                if lsig > 0 && libc::sigaction(lsig, null(), &mut cur) == 0 && cur.sa_sigaction == libc::SIG_IGN {
-                    old_act.handler = 1;
-                }
-            }
             if nsa_addr != 0 {
+                let old_act = old(actions[dsig as usize]);
                 actions[dsig as usize] = new_act;
                 if is_deliverable_darwin_sig(dsig) {
                     let lsig = proc::darwin_signal_to_linux(dsig);
                     if lsig > 0 {
                         let mut sa: libc::sigaction = core::mem::zeroed();
                         libc::sigemptyset(&mut sa.sa_mask);
+                        if sigwait::ignored(dsig, old_act.handler, false)
+                            && !sigwait::ignored(dsig, new_act.handler, false)
+                        {
+                            // A blocked Linux signal can survive an ignored guest disposition.
+                            // Drop it before installing a handler. Never auto-reap Linux children.
+                            sa.sa_sigaction = if dsig == 20 { libc::SIG_DFL } else { libc::SIG_IGN };
+                            libc::sigaction(lsig, &sa, null_mut());
+                            sa = core::mem::zeroed();
+                            libc::sigemptyset(&mut sa.sa_mask);
+                        }
                         if dsig == 20 {
                             // SIGCHLD
                             let autoreap = new_act.handler == 1 || (new_act.flags & kDarwinSaNocldwait) != 0;
@@ -2338,37 +2492,25 @@ pub fn guest_sigaction(dsig: c_int, nsa_addr: u64, osa_addr: u64) -> c_int {
         }
     }
 
-    if osa_addr != 0 {
-        // SAFETY: osa_addr..osa_addr+16 was verified in_guest above.
-        unsafe {
-            let dst = osa_addr as *mut u8;
-            ptr::write_bytes(dst, 0, 16);
-            ptr::write_unaligned(dst.cast::<u64>(), old_act.handler);
-            ptr::write_unaligned(dst.add(8).cast::<u32>(), old_act.mask);
-            ptr::write_unaligned(dst.add(12).cast::<i32>(), old_act.flags);
-        }
-    }
     0
 }
 
 pub fn guest_sigprocmask(th: *mut ThreadHost, how: c_int, set_addr: u64, oset_addr: u64) -> c_int {
-    if oset_addr != 0 && !vm::range_in_guest(oset_addr, 4) {
+    let mut mask = 0u32;
+    if set_addr != 0 && !trap::copy_in((&raw mut mask).cast(), set_addr, 4) {
         return d::EFAULT_;
     }
-    if set_addr != 0 && !vm::range_in_guest(set_addr, 4) {
-        return d::EFAULT_;
-    }
-    if set_addr != 0 && how != 1 && how != 2 && how != 3 {
+    if set_addr != 0 && !matches!(how, 1..=3) {
         return d::EINVAL_;
     }
-    // SAFETY: th is null or this thread's live ThreadHost block; addresses verified in_guest above.
+    // SAFETY: th is null or the live current thread.
     unsafe {
         let old = if !th.is_null() { (*th).guest_sigmask } else { read_host_sigmask_darwin() };
-        if oset_addr != 0 {
-            ptr::write_unaligned(oset_addr as *mut u32, old);
+        if oset_addr != 0 && !trap::copy_out(oset_addr, (&raw const old).cast(), 4) {
+            return d::EFAULT_;
         }
         if set_addr != 0 {
-            let dmask = ptr::read_unaligned(set_addr as *const u32) & !kUncatchableDarwinMask;
+            let dmask = mask & !kUncatchableDarwinMask;
             let next = if how == 1 {
                 // SIG_BLOCK
                 old | dmask
@@ -2463,14 +2605,12 @@ fn masked_wait(th: *mut ThreadHost, mut dmask: u32, poll: Option<(&mut [libc::po
 }
 
 pub fn guest_sigaltstack(th: *mut ThreadHost, nss_addr: u64, oss_addr: u64) -> c_int {
-    let sz = size_of::<DarwinSigAltStack>() as u64;
-    if oss_addr != 0 && !vm::range_in_guest(oss_addr, sz) {
+    let sz = size_of::<DarwinSigAltStack>();
+    let mut nss = DarwinSigAltStack::default();
+    if nss_addr != 0 && !trap::copy_in((&raw mut nss).cast(), nss_addr, sz) {
         return d::EFAULT_;
     }
-    if nss_addr != 0 && !vm::range_in_guest(nss_addr, sz) {
-        return d::EFAULT_;
-    }
-    // SAFETY: th is null or this thread's live block; addresses verified in_guest above.
+    // SAFETY: th is null or the live current thread.
     unsafe {
         if oss_addr != 0 {
             let mut oss = DarwinSigAltStack::default();
@@ -2481,13 +2621,14 @@ pub fn guest_sigaltstack(th: *mut ThreadHost, nss_addr: u64, oss_addr: u64) -> c
             } else {
                 oss.ss_flags = kDarwinSsDisable;
             }
-            ptr::write_unaligned(oss_addr as *mut DarwinSigAltStack, oss);
+            if !trap::copy_out(oss_addr, (&raw const oss).cast(), sz) {
+                return d::EFAULT_;
+            }
         }
         if nss_addr != 0 && !th.is_null() {
             if (*th).on_altstack != 0 {
                 return d::EPERM_;
             }
-            let nss = ptr::read_unaligned(nss_addr as *const DarwinSigAltStack);
             if (nss.ss_flags & !kDarwinSsDisable) != 0 {
                 return d::EINVAL_;
             }
@@ -2530,18 +2671,14 @@ pub fn guest_sigreturn(
         }
         return false;
     }
-    if !vm::range_in_guest(uctx_addr, size_of::<DarwinUContext64>() as u64) {
+    let mut duc = DarwinUContext64::default();
+    let mut dmc = DarwinMContext64::default();
+    if !trap::copy_in((&raw mut duc).cast(), uctx_addr, size_of::<DarwinUContext64>())
+        || !trap::copy_in((&raw mut dmc).cast(), duc.uc_mcontext, size_of::<DarwinMContext64>())
+    {
         *err_out = d::EFAULT_;
         return false;
     }
-    // SAFETY: uctx_addr verified in_guest above.
-    let duc = unsafe { ptr::read_unaligned(uctx_addr as *const DarwinUContext64) };
-    if !vm::range_in_guest(duc.uc_mcontext, size_of::<DarwinMContext64>() as u64) {
-        *err_out = d::EFAULT_;
-        return false;
-    }
-    // SAFETY: duc.uc_mcontext verified in_guest above.
-    let dmc = unsafe { ptr::read_unaligned(duc.uc_mcontext as *const DarwinMContext64) };
     if !vm::in_guest(dmc.ss.pc) {
         *err_out = d::EINVAL_;
         return false;
@@ -2688,6 +2825,7 @@ pub fn guest_signals_on_fork(th: *mut ThreadHost) {
             (*th).pending_sigs = 0;
             (*th).has_sigsuspend_restore = 0;
             (*th).can_restart = 0;
+            (*th).unstarted.store(false, Ordering::Relaxed);
             // The thread that forked may have been suspended, or asked to end: not its copy.
             (*th).suspend_count = 0;
             (*th).stopped = 0;
@@ -2931,7 +3069,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
     if sig == libc::SIGSEGV && si_code == SEGV_ACCERR && pc != addr && memobj::on_write_fault(addr) {
         return;
     }
-    // Guest copyout is fallible even after the CoW and remote-mapping paths.
+    // Guest copies remain fallible after the CoW and remote-mapping paths.
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
     if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
         && pc >= (&raw const idroid_guest_write_fault_lo) as u64
@@ -3172,23 +3310,22 @@ mod tests {
         // SAFETY: ucontext_t is POD.
         let mut uc: ucontext_t = unsafe { core::mem::zeroed() };
         uc.uc_mcontext.regs[3] = 0xdeadbeef;
-        uc.uc_mcontext.pc = &raw const mrs_sprr as u64;
-        assert!(emulate_sysreg(&raw mut uc));
-        assert_eq!(uc.uc_mcontext.regs[3], 0);
-        assert_eq!(uc.uc_mcontext.pc, (&raw const mrs_sprr as u64) + 4);
-
-        uc.uc_mcontext.regs[5] = 0x1234;
-        uc.uc_mcontext.pc = &raw const msr_tpidr2 as u64;
-        assert!(emulate_sysreg(&raw mut uc));
-        assert_eq!(uc.uc_mcontext.regs[5], 0x1234);
-        assert_eq!(uc.uc_mcontext.pc, (&raw const msr_tpidr2 as u64) + 4);
-
-        uc.uc_mcontext.pc = &raw const mrs_unknown as u64;
+        let page = vm::test_guest_page();
+        for (i, insn) in [mrs_sprr, msr_tpidr2, mrs_unknown, nop].into_iter().enumerate() {
+            // SAFETY: this test owns the guest instruction page.
+            unsafe { (page as *mut u32).write(insn) };
+            uc.uc_mcontext.pc = page;
+            uc.uc_mcontext.regs[5] = 0x1234;
+            assert_eq!(emulate_sysreg(&raw mut uc), i < 2);
+            assert_eq!(uc.uc_mcontext.pc, if i < 2 { page + 4 } else { page });
+            assert_eq!(uc.uc_mcontext.regs[3], 0);
+            assert_eq!(uc.uc_mcontext.regs[5], 0x1234);
+        }
+        // SAFETY: release our guest page before retrying the instruction fetch.
+        unsafe { libc::munmap(page as *mut c_void, vm::kPage as usize) };
         assert!(!emulate_sysreg(&raw mut uc));
-        assert_eq!(uc.uc_mcontext.pc, &raw const mrs_unknown as u64);
-
-        uc.uc_mcontext.pc = &raw const nop as u64;
-        assert!(!emulate_sysreg(&raw mut uc));
+        // SAFETY: uc is the test's private frame. Its guest PC is no longer mapped.
+        assert!(!unsafe { crate::isa_compat::emulate(&mut uc) });
     }
 
     #[test]
@@ -3238,9 +3375,79 @@ mod tests {
             let (ok, uc) = deliver(&mut th, 10, &info(libc::BUS_ADRERR, at + 24), at + vm::kPage + 64);
             assert!(!ok);
             assert_eq!(uc.uc_mcontext.pc, at + 0x40);
+            let mut blocked = uc;
+            assert!(!deliver_guest_signal_frame(&mut th, &mut blocked, 30, &caught, core::ptr::null(), 7, 0, false));
+            log_guest_frames(at);
             libc::munmap(sp, 4 * vm::kPage as usize);
         }
         vm::mark(at, 4 * vm::kPage, false);
+    }
+
+    #[test]
+    fn peer_reads_initial_frame_before_worker_or_suspended_pthread_entry() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        proc::init_first(1);
+        for suspended in [false, true] {
+            // SAFETY: the test owns this synthetic unentered peer through live_remove.
+            let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+            let raw = &raw mut *th;
+            let port = ThreadPort::create();
+            let regs = crate::threads::GuestRegs { pc: 0x1000, sp: 0x3000, x18: 0x4010, x: [7; 8] };
+            live_add(raw);
+            startup_enter(raw, &regs, suspended);
+            th.set_thread_port(port);
+            let eligible = |caller| {
+                with_thread_voucher_target(port.name, caller, |key, allowed| {
+                    assert_eq!(key, port.key);
+                    c_int::from(allowed)
+                })
+            };
+            assert_eq!(eligible(raw), Some(1));
+            assert_eq!(eligible(null_mut()), Some(c_int::from(suspended)));
+            if suspended {
+                assert_eq!(thread_suspend_port(port.name), 0);
+                assert_eq!(thread_resume_port(port.name), 0);
+                assert_eq!(eligible(null_mut()), Some(1));
+            } else {
+                assert_eq!(thread_suspend_port(port.name), 0);
+            }
+            let mut out = [0u64; 34];
+            assert_eq!(thread_get_state_port(port.name, 6, out.as_mut_ptr().cast(), &mut 68), 0);
+            assert_eq!((&out[..8], out[18], out[31], out[32]), (&regs.x[..], regs.x18, regs.sp, regs.pc));
+            assert_eq!(thread_resume_port(port.name), 0);
+            assert_eq!(eligible(null_mut()), Some(0));
+            startup_leave(raw);
+            assert_eq!(th.call_state, 0);
+            assert!(th.in_call.is_null());
+            live_remove(raw);
+            port.terminate(port.name);
+        }
+    }
+
+    #[test]
+    fn retired_slot_cannot_suspend_or_inspect_its_replacement() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        // SAFETY: this test owns the block until it is removed from the live set.
+        let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+        let raw = &raw mut *th;
+        let stale = ThreadPort::create();
+        let new = ThreadPort::create();
+        th.set_thread_port(stale);
+        live_add(raw);
+        live_remove(raw);
+        th.set_thread_port(new);
+        live_add(raw);
+        assert_eq!(thread_suspend_port(stale.name), 4);
+        assert_eq!(thread_resume_port(stale.name), 4);
+        assert_eq!(thread_get_state_port(stale.name, 15, [0; 130].as_mut_ptr(), &mut 130), 4);
+        assert_eq!(th.suspend_count, 0);
+        live_remove(raw);
+        new.terminate(new.name);
+        stale.terminate(stale.name);
     }
 
     #[test]
@@ -3265,6 +3472,38 @@ mod tests {
             )
         };
         assert_eq!(probe(port.name), trap::Sys::ok(0));
+        for count in [129u32, 130, 512] {
+            let args = [15, count];
+            let rq = crate::mig::Request {
+                id: crate::gen::MIG_thread_get_state_to_user,
+                remote: port.name,
+                data: args.as_ptr().cast(),
+                data_size: 8,
+                ..Default::default()
+            };
+            let mut reply = [u32::MAX; 141];
+            let mut n = 0;
+            let mut ctx = trap::Ctx { th: raw, uc: null_mut() };
+            assert_eq!(
+                crate::mig::serve(
+                    &mut ctx,
+                    crate::mig::Kobj::kThread,
+                    &rq,
+                    reply.as_mut_ptr().cast(),
+                    core::mem::size_of_val(&reply) as u32,
+                    &mut n,
+                    &mut 0
+                ),
+                0
+            );
+            if count < 130 {
+                assert_eq!((n, reply[8]), (36, 4));
+            } else {
+                assert_eq!((n, reply[8], reply[9]), (560, 0, 130));
+                assert_eq!(reply[10..140], [0; 130]);
+            }
+            assert_eq!(reply[140], u32::MAX);
+        }
         assert_eq!(probe(crate::ipc::port_allocate(1)), trap::Sys::fail(d::ESRCH_));
         assert_eq!(thread_suspend_port(port.name), 0);
         assert_eq!(thread_suspend_port(port.name), 0);
@@ -3392,6 +3631,29 @@ mod tests {
     }
 
     #[test]
+    fn signal_requests_reject_inaccessible_frames_and_preserve_state() {
+        let page = vm::test_guest_page();
+        // SAFETY: test owns this guest page and private thread record.
+        unsafe {
+            let mut th: ThreadHost = core::mem::zeroed();
+            let mut uc: ucontext_t = core::mem::zeroed();
+            assert_eq!(libc::mprotect(page as *mut c_void, vm::kPage as usize, libc::PROT_NONE), 0);
+            assert_eq!(guest_sigaction(30, page, 0), d::EFAULT_);
+            assert_eq!(guest_sigaction(30, 0, page), d::EFAULT_);
+            assert_eq!(guest_sigaltstack(&mut th, page, 0), d::EFAULT_);
+            assert_eq!(guest_sigaltstack(&mut th, 0, page), d::EFAULT_);
+            assert_eq!(guest_sigprocmask(&mut th, 3, page, 0), d::EFAULT_);
+            assert_eq!(guest_sigprocmask(&mut th, 3, 0, page), d::EFAULT_);
+            let mut err = 0;
+            assert!(!guest_sigreturn(&mut th, &mut uc, page, 1, &mut err));
+            assert_eq!(err, d::EFAULT_);
+            assert_eq!(th.guest_sigmask, 0);
+            assert_eq!(th.altstack_sp, 0);
+            assert_eq!(libc::munmap(page as *mut c_void, vm::kPage as usize), 0);
+        }
+    }
+
+    #[test]
     fn sigpending_filters_and_combines_thread_process_and_linux_sets() {
         let (hup, usr1, usr2) = (1, 1 << 29, 1 << 30);
         // SAFETY: a local signal set filled with valid Linux signal numbers.
@@ -3445,6 +3707,11 @@ mod tests {
             assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
             assert_eq!(guest_sigpending(&mut th), Ok(bit));
             assert_eq!(guest_sigpending(null_mut()).unwrap() & bit, bit);
+            let page = vm::test_guest_page();
+            (page as *mut u32).write(bit);
+            assert_eq!(guest_sigwait(&mut th, page, page + 4), trap::Sys::ok(0));
+            assert_eq!(((page + 4) as *const i32).read(), 30);
+            assert_eq!(guest_sigpending(&mut th), Ok(0));
             th.guest_sigmask = 0;
             assert_eq!(guest_sigpending(&mut th), Ok(0));
             assert_eq!(read_host_sigmask_darwin(), before | bit);

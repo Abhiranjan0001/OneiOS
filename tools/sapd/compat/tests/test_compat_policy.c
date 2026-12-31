@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Vendored from UniXNU/AppleAuthStore@ceacc01 (tests/test_compat_policy.c; SPDX MIT within an
-// MPL-2.0 repo); adapted for OneiOS (include path only). Builds clean with
+// MPL-2.0 repo); adapted for OneiOS. Builds clean with
 // gcc -Wall -Wextra -Werror; wired into kernel/tests/host.sh next to test_compat_logic.
 // Host ASan+UBSan unit tests for compat/compat_policy.h:
 //   - launchd disabled.plist XML + Apple bplist00 parser (exact keys, last-wins,
@@ -8,6 +8,7 @@
 //   - rw_fp_daemons_effective_present() read-only APFS truth table
 //   - AppleAuthStoreCompat process role classifiers (fp_guard_only, icloud_kc_only,
 //     store_proc, needs_kc_compat)
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include <string.h>
 
 #include "../compat_policy.h"
+#include "../OneiOSLoopback.h"
 
 /* Minimal bplist00 encoder for deterministic host testing (ASCII or UTF-16BE keys -> bool) */
 static size_t
@@ -487,6 +489,181 @@ test_appstore_sandbox_token_and_main_thread_policies(void)
 	assert(rw_loopback_connect_timeout_sec(60000LL) == 30);
 }
 
+static void
+test_account_provider_transport(void)
+{
+	oneios_provider_backoffs_t states = {0};
+	const oneios_provider_endpoint_t account = ONEIOS_PROVIDER_ACCOUNT;
+	const oneios_provider_endpoint_t store = ONEIOS_PROVIDER_STORE;
+
+	/* A Store 503 must not suppress an account request in the same daemon.
+	 * Its successful response must not clear the Store cooldown either. */
+	oneios_backoff_record_result(&states, store, 503, 10000);
+	assert(oneios_backoff_is_open(&states, store, 10001));
+	assert(!oneios_backoff_is_open(&states, account, 10001));
+	oneios_backoff_record_result(&states, account, 200, 10002);
+	assert(oneios_backoff_is_open(&states, store, 11999));
+	assert(!oneios_backoff_is_open(&states, store, 12000));
+
+	/* A transport failure advances only that endpoint's streak. */
+	oneios_backoff_record_result(&states, store, 0, 12000);
+	oneios_backoff_record_result(&states, account, 0, 12001);
+	assert(oneios_backoff_is_open(&states, account, 14000));
+	assert(!oneios_backoff_is_open(&states, account, 14001));
+	assert(oneios_backoff_is_open(&states, store, 15999));
+	assert(!oneios_backoff_is_open(&states, store, 16000));
+	oneios_backoff_record_result(&states, account, 503, 16000);
+	assert(!oneios_backoff_is_open(&states, store, 16001));
+	oneios_backoff_record_result(&states, store, 200, 16002);
+	assert(oneios_backoff_is_open(&states, account, 19999));
+	assert(!oneios_backoff_is_open(&states, account, 20000));
+	oneios_backoff_record_result(&states, account, 200, 20001);
+	oneios_backoff_record_result(&states, account, 503, 20002);
+	assert(!oneios_backoff_is_open(&states, account, 22002));
+
+	/* A timed-out read has no connect error, even if no HTTP status arrived.
+	 * The warm-up retry is off the main thread and consumes the same budget. */
+	assert(!oneios_anisette_should_retry_connect(false, 0, 12000));
+	assert(!oneios_anisette_should_retry_connect(false, 0, 0));
+	assert(!oneios_anisette_should_retry_connect(true, ECONNREFUSED, 250));
+	assert(!oneios_anisette_should_retry_connect(false, EACCES, 12000));
+	assert(!oneios_anisette_should_retry_connect(false, ETIMEDOUT, 100));
+	assert(oneios_anisette_should_retry_connect(false, ECONNREFUSED, 101));
+	assert(oneios_anisette_should_retry_connect(false, ETIMEDOUT, 11000));
+}
+
+static int64_t test_now_ms;
+
+static int64_t
+test_clock_ms(void)
+{
+	return test_now_ms;
+}
+
+/* A bound port without a listener refuses the first connect deterministically.
+ * Always run the deadline checks, including on builders that forbid sockets. */
+static int
+test_signin_listener(uint16_t *port)
+{
+	int listener = socket(AF_INET, SOCK_STREAM, 0);
+	if (listener < 0) {
+		assert(errno == EPERM || errno == EACCES || errno == EAFNOSUPPORT);
+		puts("sign-in: loopback TCP skipped (IP sockets restricted), testing deadlines only");
+		return -1;
+	}
+	struct sockaddr_in addr = {0};
+#ifdef __APPLE__
+	addr.sin_len = sizeof(addr);
+#endif
+	addr.sin_family = AF_INET;
+	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	assert(bind(listener, (struct sockaddr *)&addr, sizeof(addr)) == 0);
+	socklen_t addr_len = sizeof(addr);
+	assert(getsockname(listener, (struct sockaddr *)&addr, &addr_len) == 0);
+	*port = ntohs(addr.sin_port);
+	assert(*port != 0);
+
+	/* A transient refusal consumes part of the background GET's budget.
+	 * Starting the listener must not reset that budget on the retry. */
+	oneios_loopback_limits_t lookup = oneios_provider_limits(test_clock_ms, false);
+	int err = 0;
+	assert(oneios_loopback_connect(*port, lookup, &err) == -1);
+	assert(err == ECONNREFUSED);
+	assert(oneios_anisette_should_retry_connect(false, err, oneios_loopback_remaining_ms(lookup)));
+	test_now_ms += ONEIOS_CONNECT_RETRY_MS;
+	assert(listen(listener, 1) == 0);
+	int retry = oneios_loopback_connect(*port, lookup, &err);
+	assert(retry >= 0 && !err && oneios_loopback_remaining_ms(lookup) == 12000 - ONEIOS_CONNECT_RETRY_MS);
+	int peer = accept(listener, NULL, NULL);
+	assert(peer >= 0);
+	close(peer);
+	close(retry);
+	return listener;
+}
+
+/* #639: exercise the shim's socket path after all of the old absolute
+ * cutoffs. No provider, account data or wall-clock waits. */
+static void
+test_signin_loopback(void)
+{
+	test_now_ms = INT64_C(5000000000);
+	uint16_t port = 0;
+	int listener = test_signin_listener(&port);
+	const int64_t began = test_now_ms;
+	const struct {
+		oneios_loopback_limits_t limits;
+		int total_ms, connect_ms;
+		size_t max_body;
+		const char *request;
+	} cases[] = {
+		{oneios_provider_limits(test_clock_ms, true), 250, 80, 65536, "GET /md?dsid=1"},
+		{oneios_provider_limits(test_clock_ms, false), 12000, 1000, 65536, "POST /store/start"},
+		{oneios_nac_limits(test_clock_ms), 20000, 250, 16384, "POST /nac/sign"},
+		{oneios_identity_limits(test_clock_ms), 250, 100, 1024, "GET /identity"},
+		{oneios_note_limits(test_clock_ms), 2000, 250, 256, "POST /note"},
+	};
+	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+		oneios_loopback_limits_t limits = cases[i].limits;
+		test_now_ms = began;
+		assert(limits.connect_ms == cases[i].connect_ms && limits.max_body == cases[i].max_body);
+		assert(oneios_loopback_remaining_ms(limits) == cases[i].total_ms);
+		test_now_ms += cases[i].total_ms;
+		assert(oneios_loopback_remaining_ms(limits) == 0);
+		if (listener < 0)
+			continue;
+		test_now_ms = began + 10;
+		int err = 0;
+		int fd = oneios_loopback_connect(port, limits, &err);
+		assert(fd >= 0 && !err);
+		int peer = accept(listener, NULL, NULL);
+		assert(peer >= 0);
+		oneios_set_sock_timeout_ms(peer, SO_RCVTIMEO, 1000);
+		assert(oneios_loopback_remaining_ms(limits) == cases[i].total_ms - 10);
+		char request[128], buf[128];
+		int n = snprintf(request, sizeof(request), "%s HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\n\r\n",
+		    cases[i].request);
+		assert(n > 0 && (size_t)n < sizeof(request));
+		assert(oneios_loopback_send(fd, limits, request, (size_t)n));
+		assert(recv(peer, buf, (size_t)n, MSG_WAITALL) == n && memcmp(buf, request, (size_t)n) == 0);
+		const char reply[] = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}";
+		assert(send(peer, reply, sizeof(reply) - 1, 0) == (ssize_t)sizeof(reply) - 1);
+		test_now_ms = began + cases[i].total_ms - 100;
+		size_t received = 0;
+		while (received < sizeof(reply) - 1) {
+			ssize_t len = oneios_loopback_recv(fd, limits, buf + received, sizeof(buf) - received);
+			assert(len > 0);
+			received += (size_t)len;
+		}
+		long status = 0;
+		assert(oneios_http_parse_status_line(buf, received, &status) && status == 200);
+		assert(received == sizeof(reply) - 1 && memcmp(buf, reply, received) == 0);
+		/* Even queued data cannot renew a spent deadline. */
+		assert(send(peer, "!", 1, 0) == 1);
+		test_now_ms = began + cases[i].total_ms - 1;
+		assert(oneios_loopback_remaining_ms(limits) == 1);
+		++test_now_ms;
+		assert(!oneios_loopback_send(fd, limits, request, (size_t)n));
+		assert(oneios_loopback_recv(fd, limits, buf, 1) == -1);
+		err = ECONNREFUSED;
+		assert(oneios_loopback_connect(port, limits, &err) == -1 && err == 0);
+		close(peer);
+		close(fd);
+	}
+	if (listener >= 0)
+		close(listener);
+}
+
+static void
+test_reprov_cooldown(void)
+{
+	assert(oneios_anisette_reprov_cooldown_allow(1000LL, 0LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(1000LL, 5000LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(1000LL, 900LL, 0LL));
+	assert(!oneios_anisette_reprov_cooldown_allow(15999LL, 1000LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(16000LL, 1000LL, 15000LL));
+	assert(oneios_anisette_reprov_cooldown_allow(25000LL, 1000LL, 15000LL));
+}
+
 int
 main(void)
 {
@@ -496,6 +673,9 @@ main(void)
 	test_fp_hw_probe_and_availability();
 	test_role_classifiers();
 	test_appstore_sandbox_token_and_main_thread_policies();
+	test_account_provider_transport();
+	test_signin_loopback();
+	test_reprov_cooldown();
 	puts("PASS: test_compat_policy");
 	return 0;
 }

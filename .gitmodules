@@ -9,3 +9,9 @@
 [submodule "userland/OneInstaller"]
 	path = userland/OneInstaller
 	url = https://github.com/denis0001-dev/OneInstaller
+[submodule "userland/anisette/AppleAuthStore"]
+	path = userland/anisette/AppleAuthStore
+	url = https://github.com/Allenwdk/AppleAuthStore.git
+[submodule "userland/fairplay/iOSStore"]
+	path = userland/fairplay/iOSStore
+	url = https://github.com/WindySha/iOSStore.git

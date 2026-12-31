@@ -12,6 +12,68 @@ oneios-tool phone benchmark report xnuhost.log
 oneios-tool phone benchmark report xnuhost.log scroll 120.0 180.0 apps 190.0 250.0
 ```
 
+## Apple Account rejection check
+
+On the Galaxy S24 Ultra running native iKernel with the tested iOS 27.2.1 layout,
+open Settings > Apple Account > Sign in Manually and focus the empty email
+field on the phone. The command prompts privately for a test account email,
+then uses the keyboard link and the phone's sequence timing to submit one
+generated incorrect password. Use a test account you control.
+
+```sh
+oneios-tool phone --serial SERIAL benchmark apple-account run out/private/account-check
+# Once Settings shows its response:
+oneios-tool phone --serial SERIAL benchmark apple-account collect out/private/account-check
+```
+
+The collector uses the saved phone UTC time and writes the Apple Account log,
+the text and JSON reports, and `xnuhost.log` in a new capture subdirectory.
+It can run during takeover or with `collect --stopped` after returning from that
+boot. If logd has yet to persist the response, collect again after it writes its
+trace. The sequence leaves the response in Settings for inspection.
+
+On the Galaxy S24 Ultra (SM-S928B), an attempt-scoped export took 8.8 seconds
+after the relevant traces were available. It transferred 99 MB of native traces
+and wrote 47 KiB of selected text. The report records the AuthKit error chain
+observed in that window. Check the Settings dialog for the user-facing result.
+
+## Apple Music radio and stream check
+
+On a live iKernel session with Apple Music open, `benchmark apple-music` runs a
+fast fix-and-verify check for Radio or catalog stream playback without pulling a
+full log archive:
+
+```sh
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19 --wait-secs 6
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-stream --mode stream --tap-xy 79,88.5 --wait-secs 6
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-obs --mode observe --wait-secs 4
+oneios-tool phone benchmark apple-music --analyze out/bench-radio [--json]
+```
+
+Options: `--mode radio|stream|observe` (default `radio`), `--tap-xy X,Y`
+(screen percentage; defaults `18,19` for `radio` and `79,88.5` for `stream`),
+`--dismiss-alert` (tap OK at `50,55.5` first), `--wait-secs N` (`1..=30`,
+default `4`), `--dyld-cache MAIN` (auto-detected if present), `--no-screenshots`
+(screenshots use the direct GPU framebuffer snapshot, never `--photos`), and
+`--json`.
+
+Before tapping, the command batches the session PID, `oneios-sapd.log` and
+`xnuhost.log` byte offsets, phone UTC clock, and `sapd /health` into a single
+ADB call. After the wait window, it pulls only the newest `.tracev3` files from
+both `diagnostics/Persist` and `diagnostics/Special` and caches `uuidtext/`
+locally per live session PID under `<out_parent>/.oneios-uuidtext-cache/<pid>/`
+(symlinked into `native/db/uuidtext`), then decodes only Music, FairPlay,
+`lskd`, and audio processes since the start timestamp. It classifies
+`sapd_health`, `fairplay_mach`, `amd_headers`, `radio_get_tracks`, `lskd_drm`
+(`SIGILL` and premature `exit(...)`), and `playback_active` (excluding
+microphone-only audio lines).
+
+On the Galaxy S24 Ultra (`SM-S928B`, iKernel iOS 27.3 `24C69`), a cold run
+transferred ~90 MB in ~19 s; subsequent runs in the same boot session reused the
+cached `uuidtext/` tree and transferred ~6 MB in ~10.8 s total (including a 6 s
+playback wait). Host unit tests (`cargo test -p oneios-phone` `apple_music` and
+`pulllog::native`) cover the offline classifier and window-pull cache layout.
+
 `--boot` starts a verified staged guest for idle or lock/wake, only at 38°C case or cooler, and requests and verifies One UI restoration on exit. Runs stop above 55°C case (40°C before 2026-12-12, raised by the owner; the runtime thermal steps and CPU cap still apply). Other phases require a running guest and a known portrait initial screen: Safari and apps start on Home, and Safari must have the test page preloaded. Audio starts on the prepared Safari page. Coordinates are screen percentages. Use the actual built command; no shell wrappers.
 
 The `apps` phase waits four seconds after each tap before sending Home, instead of interrupting a slow launch at 1.5 seconds. Use `--app-dwell-ms` (1500–10000) to choose a longer dwell for slower apps or match an existing run. Keep it identical across A/B runs; the selected dwell is saved in `apps-workload.txt`. This workload does not detect when an app is ready or measure tap-to-content latency.

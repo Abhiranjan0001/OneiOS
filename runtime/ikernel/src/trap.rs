@@ -88,7 +88,10 @@ fn log_frames(tid: c_int, uc: *const ucontext_t) {
         let mut fp = m.regs[29];
         let mut i = 0;
         while header && i < 24 && (fp & 7) == 0 && vm::range_in_guest(fp, 16) {
-            let f = core::ptr::read_unaligned(fp as *const [u64; 2]);
+            let mut f = [0u64; 2];
+            if !copy_in(f.as_mut_ptr().cast(), fp, 16) {
+                break;
+            }
             if f[1] == 0 {
                 break;
             }
@@ -306,6 +309,10 @@ pub fn guest_crashed(sig: c_int) -> ! {
     // SAFETY: plain libc calls; the parent's wait sees the signal.
     unsafe {
         libc::signal(sig, libc::SIG_DFL);
+        let mut set = core::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        libc::sigaddset(&mut set, sig);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &set, core::ptr::null_mut());
         libc::raise(sig);
         libc::_exit(128 + sig)
     }

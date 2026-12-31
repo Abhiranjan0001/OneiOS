@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: OneiOS says "GPU not supported" on a Mali device
+    url: https://github.com/akshaynexus/OneiOS/issues/549
+    about: Check existing hardware Metal limitations and share new driver or port results here.

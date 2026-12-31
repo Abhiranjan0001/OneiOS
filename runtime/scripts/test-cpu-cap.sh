@@ -308,9 +308,23 @@ cat > "$FIXTURE/bin/xnuhost" <<'HOST_INFO'
 #!/bin/sh
 cat "$ONEIOS_TEST_ROOT/host-info"
 HOST_INFO
+for named in galaxy-s22 redmagic-11-pro-plus; do
+    printf 'host-info: device=%s takeover=untested (old runtime)\n' "$named" > "$FIXTURE/host-info"
+    if OUTPUT=$(mode_check hosted); then fail "$named accepted a missing Metal requirement"; fi
+    contains 'require a runtime with iKernel and hardware Metal enforcement'
+    printf 'host-info: device=%s takeover=untested engine=ikernel metal=required (matched)\n' "$named" > "$FIXTURE/host-info"
+    if OUTPUT=$(ONEIOS_ENGINE=xnu mode_check hosted); then fail "$named accepted hosted XNU"; fi
+    contains 'require engine=ikernel'
+    if OUTPUT=$(ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail "$named passed without a GPU host"; fi
+    contains 'require bin/ikernel-gpuhost'
+done
 printf 'host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=drm-amdgpu panel=1080x2340 backend=samsung\n' > "$FIXTURE/host-info"
+no_gpu_refusal() {
+    case "$OUTPUT" in *ONEIOS_GPU_UNSUPPORTED*|*'#549'*) fail "unexpected unsupported GPU: $OUTPUT" ;; esac
+}
 if OUTPUT=$(mode_check hosted); then fail 'automatic profile passed without a GPU host'; fi
 contains 'require bin/ikernel-gpuhost'
+no_gpu_refusal
 touch "$stage/runtime/bin/ikernel-gpuhost"
 chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
 OUTPUT=$(mode_check hosted)
@@ -329,29 +343,162 @@ for bad in ikernel-gpu-host=off ikernel-gpu-host=/wrong gpu=2d engine=xnu; do
     contains 'PREFLIGHT REFUSED: automatic profiles require'
 done
 printf 'ikernel-gpu-host=auto\ngpu=auto\n' > "$stage/config/xnuhost.conf"
+cat > "$FIXTURE/bin/getprop" <<'GPU_PROPS'
+#!/bin/sh
+case "$1" in
+    ro.product.model) echo "$TEST_MODEL" ;;
+    ro.product.device) echo "$TEST_DEVICE" ;;
+    ro.product.vendor.model) echo "$TEST_VENDOR_MODEL" ;;
+    ro.product.vendor.device) echo "$TEST_VENDOR_DEVICE" ;;
+    ro.soc.model) echo s5e8835 ;;
+esac
+GPU_PROPS
+chmod 700 "$FIXTURE/bin/getprop"
 cat > "$stage/runtime/bin/ikernel-gpuhost" <<'GPU_CHECK'
 #!/bin/sh
 if [ "$1" != --check-metal ]; then
     echo "unexpected args: $*" >&2
     exit 2
 fi
+touch "$ONEIOS_TEST_ROOT/metal-called"
 if [ -f "$ONEIOS_TEST_ROOT/metal-fail" ]; then
     cat "$ONEIOS_TEST_ROOT/metal-fail" >&2
-    exit 1
+    exit "${TEST_GPU_STATUS:-1}"
 fi
-echo "reims-vgpu: hardware Metal via Vulkan on Test GPU" >&2
+echo "reims-vgpu: hardware Metal via Vulkan on ${TEST_GPU_NAME:-Test GPU}" >&2
 echo "gpu-host: hardware Metal ready" >&2
 exit 0
 GPU_CHECK
 chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
-OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
-contains 'Automatic profile: iKernel with hardware Metal required'
-contains 'Hardware Metal preflight: ok (hardware Metal via Vulkan on Test GPU)'
-contains 'Host profile: host-info: device=automatic'
+for profile in galaxy-s22 redmagic-11-pro-plus automatic; do
+    printf 'host-info: device=%s takeover=untested engine=ikernel metal=required (matched)\n' "$profile" > "$FIXTURE/host-info"
+    OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover)
+    contains 'Automatic profile: iKernel with hardware Metal required'
+    contains 'Hardware Metal preflight: ok (hardware Metal via Vulkan on Test GPU)'
+    contains "Host profile: host-info: device=$profile "
+    contains 'MODE OK takeover'
+done
+
+metal_refused() {
+    rc=0
+    OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover) || rc=$?
+    [ "$rc" = 2 ] || fail "GPU check exited $rc instead of refusing: $OUTPUT"
+    contains 'Nothing on the phone was changed; One UI keeps running.'
+}
+mali_refused() {
+    metal_refused
+    contains 'PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED:'
+    contains 'hardware Metal'
+    contains 'OneiOS #549'
+    contains 'No new report needed'
+    printf '%s\n' "$OUTPUT" | awk '/^PREFLIGHT REFUSED: / { seen++; if (length($0) > 400) exit 1 }
+        END { if (seen != 1) exit 1 }' || fail "GPU refusal cannot fit the app reason: $OUTPUT"
+}
+
+# Only the exact reported families and codenames are refused without running
+# the GPU host. A similar model or the same SoC can still pass a real check.
+rm "$FIXTURE/metal-called"
+for id in SM-A346B: A346E: ' Samsung A346E/DS :' :a34x sm-a266b: SM_A266U1: :a26x SM-X510: :gts9fewifi SM-X115: :gta9 \
+    SM-A155M: :a15 SM-A165F: :a16 SM-A175F: :a17 SM-A336E: :a33x :LAGOS \
+    SM-A075F: A075F/DS: :a07 sm-a245f: 'Samsung SM-A245F/DSN:' :A24; do
+    TEST_MODEL=${id%:*} TEST_DEVICE=${id#*:} mali_refused
+    [ ! -f "$FIXTURE/metal-called" ] || fail "known $id invoked the GPU host"
+done
+TEST_VENDOR_MODEL=SM-A346E mali_refused
+TEST_VENDOR_DEVICE=gta9 mali_refused
+[ ! -f "$FIXTURE/metal-called" ] || fail "vendor-only identity invoked the GPU host"
+for gpu in 'Adreno 750' 'Xclipse 940' 'Mali-G720'; do
+    OUTPUT=$(TEST_MODEL=SM-A166B TEST_DEVICE=a16x TEST_GPU_NAME="$gpu" mode_check takeover)
+    contains "Hardware Metal preflight: ok (hardware Metal via Vulkan on $gpu)"
+    no_gpu_refusal
+done
+printf 'host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=mali-proprietary soc=s5e8835\n' > "$FIXTURE/host-info"
+for id in SM-X216B:gta9plus SM-X110:gta9wifi SM-X610:gts9fepwifi SM-A356B:a35x A346EXXUGGZJ9:a34x_fork SM-A3467: SM-A346B2: \
+    SM-A075B:a07x SM-A245M:a24x SM-A245FXXS:a24_fork; do
+    OUTPUT=$(TEST_MODEL=${id%:*} TEST_DEVICE=${id#*:} TEST_GPU_NAME=Mali-G720 mode_check takeover)
+    contains 'MODE OK takeover'
+    no_gpu_refusal
+done
+
+# Reproduce #614 and #613 on an unlisted phone. The decisive line can start
+# beyond the entire OneOS reason budget. Reims gives the reason before status.
+cat > "$FIXTURE/metal-fail" <<'METAL_FAILURE'
+WARNING: linker: diagnostic from linker64
+gpu-host: --driver /lib not used: no KGSL
+[21049.715675] (ikernel-gpuhost) Successfully parsed 2 environment variable(s) from /vendor/etc/mali_platform.config.
+Could not open module param file '[redacted]'
+METAL_FAILURE
+printf 'unrelated vendor output %0500d\n' 0 >> "$FIXTURE/metal-fail"
+cat >> "$FIXTURE/metal-fail" <<'METAL_FAILURE'
+2026-12-26T11:55:08.667074Z reims-vgpu: MTLCreateSystemDefaultDevice: metal2vulkan-runtime refused it (Mali-G68 MC4: the device is below the runtime's floor: it lacks VkPhysicalDeviceVulkan12Features.shaderOutputLayer; maxComputeWorkGroupInvocations 512, below 1024; maxComputeWorkGroupSize[0] 512, below 1024); refused (rt-refused-no-device), the first of its kind
+gpu-host: hardware Metal unavailable: Reims device creation failed (status 1)
+METAL_FAILURE
+mali_refused
+contains 'Mali-G68 MC4: missing shaderOutputLayer'
+contains 'maxComputeWorkGroupInvocations 512, below 1024'
+case "$OUTPUT" in *'module param'*|*'vendor output'*|*'Successfully parsed'*) fail 'driver noise hid the GPU refusal' ;; esac
+TEST_GPU_STATUS=124 metal_refused
+contains 'timed out'
+no_gpu_refusal
+TEST_GPU_STATUS=143 metal_refused
+contains 'was terminated'
+no_gpu_refusal
+printf "%s\n" "Could not open module param file | reims-vgpu: MTLCreateSystemDefaultDevice: metal2vulkan-runtime refused it (Mali-G57 MC2: the device is below the runtime's floor: it lacks VkPhysicalDeviceFeatures.shaderInt64)" > "$FIXTURE/metal-fail"
+mali_refused
+contains 'Mali-G57 MC2: missing shaderInt64'
+printf "Mali-G57: the device is below the runtime's floor: it lacks Vulkan 1.2.0, below 1.3 %0500d\n" 0 > "$FIXTURE/metal-fail"
+mali_refused
+contains 'Mali-G57: Vulkan 1.2.0, below 1.3'
 printf 'Mali-G57: Vulkan 1.1 is below 1.3 floor; missing VK_KHR_dynamic_rendering\ngpu-host: hardware Metal unavailable (status 1)\n' > "$FIXTURE/metal-fail"
-if OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_REQUIRE_METAL=1 mode_check takeover); then fail 'automatic profile passed despite failing --check-metal'; fi
-contains 'PREFLIGHT REFUSED: hardware Metal preflight failed:'
+mali_refused
 contains 'Mali-G57: Vulkan 1.1 is below 1.3 floor'
+for reason in 'missing VkPhysicalDeviceFeatures.shaderInt64' 'maxComputeWorkGroupSize[0] 512, below 1024' \
+    'missing required Vulkan extension VK_KHR_dynamic_rendering'; do
+    printf 'reims-vgpu: MTLCreateSystemDefaultDevice: metal2vulkan-runtime refused it (%s); refused (rt-refused-no-device)\n' "$reason" > "$FIXTURE/metal-fail"
+    mali_refused
+done
+for reason in 'gpu-host: hardware Metal unavailable: dlopen failed: libreims_vgpu.so' \
+    'gpu-host: hardware Metal unavailable (status 1): GPU does not meet Vulkan 1.3 / metal2vulkan requirements' \
+    'reims-vgpu: MTLCreateSystemDefaultDevice: metal2vulkan-runtime refused it (the loader lists no physical device); refused (rt-refused-no-device)' \
+    'Mali-G57 MC2: Vulkan 1.3.0, shaderOutputLayer enabled, maxComputeWorkGroupInvocations 1024' ''; do
+    printf '%s\n' "$reason" > "$FIXTURE/metal-fail"
+    metal_refused
+    contains 'PREFLIGHT REFUSED: hardware Metal preflight failed:'
+    no_gpu_refusal
+done
+contains 'ikernel-gpuhost --check-metal exited 1'
+printf '%s\n' 'VK_ERROR_INCOMPATIBLE_DRIVER' 'gpu-host: hardware Metal unavailable: Reims device creation failed (status 1)' > "$FIXTURE/metal-fail"
+metal_refused
+contains 'VK_ERROR_INCOMPATIBLE_DRIVER'
+no_gpu_refusal
+printf "%s\n" "not a candidate for the rt platform's device: Mali-G57: the device is below the runtime's floor" \
+    'gpu-host: hardware Metal unavailable: Vulkan driver failed' > "$FIXTURE/metal-fail"
+metal_refused
+contains 'Vulkan driver failed'
+no_gpu_refusal
+echo 'gpu-host: hardware Metal ready' >> "$FIXTURE/metal-fail"
+OUTPUT=$(TEST_GPU_STATUS=0 mode_check takeover)
+contains 'Hardware Metal preflight: ok'
+no_gpu_refusal
+echo 'gpu-host: SIGTERM before the host started: exiting' > "$FIXTURE/metal-fail"
+TEST_GPU_STATUS=0 metal_refused
+contains 'did not confirm readiness'
+no_gpu_refusal
+printf 'host-info: device=automatic takeover=untested engine=ikernel metal=required gpu-probe=unknown\n' > "$FIXTURE/host-info"
+echo 'Other GPU: maxComputeWorkGroupInvocations 512, below 1024' > "$FIXTURE/metal-fail"
+metal_refused
+contains 'PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED:'
+case "$OUTPUT" in *'#549'*|*Mali*) fail 'non-Mali GPU referred to the Mali tracker' ;; esac
+printf 'host-info: device=galaxy-a35 takeover=untested (forced)\n' > "$FIXTURE/host-info"
+OUTPUT=$(TEST_MODEL=SM-A266B ONEIOS_ENGINE=xnu mode_check hosted)
+contains 'MODE OK hosted'
+no_gpu_refusal
+printf 'host-info: device=galaxy-s24-ultra takeover=yes (matched)\n' > "$FIXTURE/host-info"
+echo 'ikernel-gpu-engine=nativemetal' > "$stage/config/xnuhost.conf"
+OUTPUT=$(ONEIOS_ENGINE=ikernel mode_check takeover)
+contains 'MODE OK takeover'
+no_gpu_refusal
+echo 'Metal preflight test: pass (known Mali models, noisy capability failures, driver errors, timeouts, supported GPUs and manual profiles)'
 rm -f "$FIXTURE/metal-fail"
 rm "$stage/config/xnuhost.conf" "$stage/runtime/bin/ikernel-gpuhost"
 printf 'host-info: device=automatic takeover=untested (old runtime)\n' > "$FIXTURE/host-info"
@@ -456,6 +603,57 @@ add_gpu_nodes() {
     printf '300000000 600000000 900000000 1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/gpu_available_frequencies"
     printf '1200000000\n' > "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk"
 }
+
+# #650: a warm enclosure while all junctions are below 70 C. Each case reading lasts eight SoC ticks.
+s26_case_fixture() {
+    new_fixture "$1" "$2"
+    add_soc_zones 27 67500
+    printf '1\n' > "$stage/control/base/s26-soc-policy"
+    add_gpu_nodes
+}
+s26_case_fixture 419 404
+printf '%s\n' 420 439 440 452 460 440 439 439 439 419 419 419 399 399 399 |
+    awk '{for (i=0; i<8; i++) print $1, 432}' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 enclosure loop exited unsuccessfully'
+contains 'policy=s26-lrp'
+contains 'case 42.0 C (lrp), cell 43.2 C: policy0=2400000'
+contains 'case 44.0 C (lrp), cell 43.2 C: policy0=1950000'
+contains 'case 46.0 C (lrp), cell 43.2 C: policy0=1500000'
+levels=$(printf '%s\n' "$OUTPUT" | sed -n 's/.*cpu-cap: level \([0-3]\) (.*/\1/p' | tr -d '\n')
+[ "$levels" = 123210 ] || fail "S26 case cap sequence: $levels"
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 3000000
+equals_file "$FIXTURE/sys/class/kgsl/kgsl-3d0/max_gpuclk" 1200000000
+[ ! -e "$stage/session/return.request" ] || fail 'S26 case heat alone requested return'
+cleanup
+
+# A stricter case cap must not mask the battery return or lift the latched 60% ceiling on cooling.
+s26_case_fixture 460 549
+awk 'BEGIN {for (i=0; i<32; i++) print (i<8 ? "460 550" : "430 400")}' > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 case and battery loop exited unsuccessfully'
+contains 'stricter cap from case, battery level 3, case level 3'
+contains 'stricter cap from battery, battery level 3, case level 2'
+grep -F 'battery limit: cell 55.0 C' "$stage/session/return.request" >/dev/null ||
+    fail 'S26 case cap masked the battery return'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq" 1800000
+cleanup
+
+# The board thermistor has a different scale. Keep its existing thresholds.
+s26_case_fixture 449 404
+mkdir -p "$FIXTURE/sys/class/sec/sec-ap-thermistor"
+mv "$FIXTURE/sys/class/power_supply/battery/lrp" "$FIXTURE/sys/class/sec/sec-ap-thermistor/temperature"
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'S26 board fallback exited unsuccessfully'
+contains 'policy=standard'
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+
+new_fixture 449 404
+: > "$FIXTURE/thermal-next"
+run_cap || fail 'standard lrp loop exited unsuccessfully'
+contains 'policy=standard'
+equals_file "$stage/control/cpu-cap.level" 0
+cleanup
+echo 'S26 thermal test: pass (42/44/46 C enclosure steps, recovery, battery latch, board and standard thresholds)'
 
 # A stable 86 C must retry the same target after a failed write, even without a level transition.
 gpu_failure_fixture() {
@@ -898,6 +1096,99 @@ grep -F 'sys.powerctl reboot,oneios-inplace-failsafe' "$FIXTURE/setprop.log" >/d
 cleanup
 echo 'return clocks-restore test: pass (verified readback avoids false failsafe; still-capped and unreadable still trigger failsafe)'
 
+# A throttle or a boost of the moment in the baseline must not become One UI's limit after the return (the SM-S918B's
+# values, through the switch's own save and tops): floors are always released, ceilings with clocks-top=hardware.
+return_after_throttled_switch() { # <hardware|oneui>
+    new_fixture 350 300
+    mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+    cpu="$FIXTURE/sys/devices/system/cpu"
+    gpu="$FIXTURE/sys/kernel/gpu"
+    kgsl="$FIXTURE/sys/class/kgsl/kgsl-3d0"
+    mkdir -p "$cpu/cpufreq/policy7" "$cpu/cpufreq_limit" "$gpu" "$kgsl"
+    for spec in '0 307200 2016000 1555200' '7 595200 3360000 1593600'; do
+        set -- "$1" $spec
+        echo "$3" > "$cpu/cpufreq/policy$2/cpuinfo_min_freq"
+        echo "$4" > "$cpu/cpufreq/policy$2/cpuinfo_max_freq"
+        echo "$5" > "$cpu/cpufreq/policy$2/scaling_min_freq"
+        echo "$5" > "$cpu/cpufreq/policy$2/scaling_max_freq"
+    done
+    echo 1593600 > "$cpu/cpufreq_limit/cpufreq_max_limit"
+    echo 3360000 > "$cpu/cpufreq_limit/cpufreq_min_limit"
+    echo 295 > "$gpu/gpu_max_clock"
+    echo '719 680 295 220' > "$gpu/gpu_freq_table"
+    echo 295000000 > "$kgsl/max_gpuclk"
+    echo '719000000 680000000 295000000 220000000' > "$kgsl/gpu_available_frequencies"
+    for step in --clocks-save --clocks-tops; do
+        ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP="$1" "$TEST_SH" "$SWITCH" "$step" \
+            > "$FIXTURE/throttled.log" 2>&1 || fail "$step ($1) failed on a throttled baseline"
+    done
+    # Simulate an active session cap and floor drift so clocks_restore must write every node rather than leaving
+    # clocks_tops's values untouched.
+    echo 1209600 > "$cpu/cpufreq/policy0/scaling_max_freq"
+    echo 2016000 > "$cpu/cpufreq/policy7/scaling_max_freq"
+    echo 960000 > "$cpu/cpufreq/policy0/scaling_min_freq"
+    echo 1190400 > "$cpu/cpufreq/policy7/scaling_min_freq"
+    echo 1843200 > "$cpu/cpufreq_limit/cpufreq_max_limit"
+    echo 1190400 > "$cpu/cpufreq_limit/cpufreq_min_limit"
+    echo 420 > "$gpu/gpu_max_clock"
+    echo 420000000 > "$kgsl/max_gpuclk"
+    OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
+        fail "return clocks_restore ($1) failed on a throttled baseline"
+    equals_file "$cpu/cpufreq/policy0/scaling_min_freq" 307200
+    equals_file "$cpu/cpufreq/policy7/scaling_min_freq" 595200
+    equals_file "$cpu/cpufreq_limit/cpufreq_min_limit" -1
+}
+return_after_throttled_switch hardware
+equals_file "$cpu/cpufreq/policy0/scaling_max_freq" 2016000
+equals_file "$cpu/cpufreq/policy7/scaling_max_freq" 3360000
+equals_file "$cpu/cpufreq_limit/cpufreq_max_limit" -1
+equals_file "$gpu/gpu_max_clock" 719
+equals_file "$kgsl/max_gpuclk" 719000000
+contains "policy7/scaling_max_freq 2016000 -> 3360000 (released; One UI's read 1593600)"
+# Switching to clocks-top=oneui in the same stage clears the stale clocks-release marker.
+ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP=oneui "$TEST_SH" "$SWITCH" --clocks-save \
+    > "$FIXTURE/throttled-oneui-clear.log" 2>&1 || fail '--clocks-save (oneui) failed after hardware'
+[ ! -e "$stage/control/base/clocks-release" ] || fail 'clocks_save (oneui) left stale clocks-release marker'
+cleanup
+return_after_throttled_switch oneui
+equals_file "$cpu/cpufreq/policy0/scaling_max_freq" 1555200
+equals_file "$cpu/cpufreq/policy7/scaling_max_freq" 1593600
+equals_file "$cpu/cpufreq_limit/cpufreq_max_limit" 1593600
+equals_file "$gpu/gpu_max_clock" 295
+equals_file "$kgsl/max_gpuclk" 295000000
+cleanup
+
+# Under clocks-release, a denied scaling_max_freq write during takeover must verify against the released target
+# (column 3), not a throttled One UI baseline reading (column 2): a leftover 60% cap above the old reading still
+# fires failsafe, while a readback already at the released target passes without false failsafe.
+new_return_clocks_fixture 1593600 2016000
+printf '1\n' > "$stage/control/base/clocks-release"
+printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 1593600 -1\n' > "$stage/control/base/clocks"
+printf '/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 1593600 3360000\n' >> "$stage/control/base/clocks"
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1); then
+    fail 'return clocks_restore (clocks-release) missed leftover takeover cap above throttled baseline'
+fi
+contains 'could not be written back to 3360000'
+contains "FAILSAFE: the Android takeover's CPU cap is still in force"
+grep -F 'sys.powerctl reboot,oneios-inplace-failsafe' "$FIXTURE/setprop.log" >/dev/null ||
+    fail 'return clocks_restore (clocks-release) did not request failsafe reboot on leftover cap'
+cleanup
+
+new_return_clocks_fixture 1593600 3360000
+printf '1\n' > "$stage/control/base/clocks-release"
+printf '/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit 1593600 -1\n' > "$stage/control/base/clocks"
+printf '/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq 1593600 3360000\n' >> "$stage/control/base/clocks"
+chmod 400 "$FIXTURE/sys/devices/system/cpu/cpufreq/policy6/scaling_max_freq"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
+    fail 'return clocks_restore (clocks-release) triggered false failsafe when readback matched released target'
+equals_file "$FIXTURE/sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit" -1
+[ ! -e "$stage/return.outcome" ] || fail 'return clocks_restore (clocks-release) wrote failsafe outcome despite matching target'
+[ ! -e "$FIXTURE/setprop.log" ] || fail 'return clocks_restore (clocks-release) triggered reboot despite matching target'
+contains 'could not be written back to 3360000, but reads 3360000 (>= target 3360000; no takeover cap remains)'
+cleanup
+echo 'return clocks-release test: pass (a throttled baseline is not kept as a limit; clocks-top=oneui keeps its ceilings; clocks-release retry verifies against target)'
+
 # Misleading "old runtime" error on bad xnuhost.conf key (#425 bug #2):
 new_fixture 350 300
 mkdir -p "$stage/config"
@@ -989,8 +1280,8 @@ echo 'takeover preflight test: pass (bad xnuhost.conf keys surface exact config 
 # (a) When engine=ikernel and ikernel-root points to an existing macOS root (SystemVersion.plist with <string>macOS</string>),
 #     stage_checks and --check succeed without hosted image/ or image.conf while still requiring bin/ikernel,
 #     bin/ikernel-gpuhost, and `ikernel --root ... --check-root`.
-# (b) Standard iOS S24 Ultra preflight still requires image/ and image.conf when no macOS root is configured.
-new_macos_stage_fixture() {
+# (b) An unprepared iOS stage still requires the hosted image.
+new_ikernel_stage_fixture() {
     new_fixture 350 300
     mkdir -p "$stage/runtime/bin" "$stage/config" "$stage/ikernel-macos-root/System/Library/CoreServices"
     cp "$SWITCH" "$stage/oneios_switch.sh"
@@ -1033,13 +1324,26 @@ S24_INFO
     chmod 700 "$FIXTURE/bin/xnuhost"
 }
 
-new_macos_stage_fixture
-printf 'engine=ikernel\nikernel-root=/data/ikernel-macos-root\n' > "$stage/config/xnuhost.conf"
+new_ikernel_stage_fixture
+printf 'engine=ikernel\nikernel-os=macos\nikernel-root=/data/ikernel-macos-root\n' > "$stage/config/xnuhost.conf"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1) ||
     fail 'standalone macOS ikernel-root preflight failed without hosted image/'
 contains 'iKernel macOS root ready'
 contains 'image macOS ikernel format ikernel-macos'
 contains 'TEST ROOT: stage checks passed'
+
+# The app saves One UI's paths. Both spellings must check the staged root,
+# never a directory hidden by the takeover bind mount (#648).
+mv "$stage/ikernel-macos-root" "$FIXTURE/data/ikernel-macos-root"
+if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
+    fail 'macOS preflight accepted a root hidden after takeover'
+fi
+contains 'macOS root is unavailable in the session'
+mv "$FIXTURE/data/ikernel-macos-root" "$stage/ikernel-macos-root"
+printf 'engine=ikernel\nikernel-os=macos\nikernel-root=/data/local/tmp/oneios/ikernel-macos-root\nikernel-scratch=/data/local/tmp/oneios/ikernel-macos-scratch\n' > "$stage/config/xnuhost.conf"
+OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1) ||
+    fail 'preflight rejected the app macOS paths'
+contains "iKernel macOS root ready ($stage/ikernel-macos-root)"
 
 # Failing `ikernel --check-root` must refuse preflight cleanly.
 touch "$FIXTURE/macos-check-fail"
@@ -1057,14 +1361,130 @@ if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhos
 fi
 contains 'lacks bin/ikernel-gpuhost'
 
-# Standard iOS S24 Ultra preflight (without macOS root) still requires hosted image/ and image.conf.
+# No installed iOS root and no image to prepare one from.
 printf 'engine=ikernel\n' > "$stage/config/xnuhost.conf"
 if OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" --check 2>&1); then
     fail 'iOS S24 Ultra preflight unexpectedly passed without hosted image/'
 fi
 contains 'PREFLIGHT REFUSED: no iOS image set is staged'
 cleanup
-echo 'macOS ikernel preflight test: pass (standalone macOS root skips hosted image/, validates gpuhost + --check-root; iOS preflight unchanged)'
+echo 'macOS ikernel preflight test: pass (standalone macOS root validates gpuhost + --check-root; missing iOS root refused)'
+
+# After hosted cleanup, both installed builds still use the real runtime list
+# and both read-only V54 checks. No fake phone may run a mutating preparation.
+new_ikernel_stage_fixture
+grep -Fxq 'ONEIOS_IKERNEL_WITHOUT_IMAGE=1' "$stage/oneios_switch.sh" || fail 'missing iKernel capability marker'
+mkdir -p "$stage/ikernel-root/private/var" "$stage/disks" "$stage/data/ikernel-scratch"
+touch "$stage/ikernel-root/.system-volume" "$stage/ikernel-root/private/var/.data-volume"
+printf '%032dNXSB' 0 > "$stage/disks/disk0s1"
+echo keep > "$stage/data/ikernel-scratch/saved"
+echo personal > "$stage/ikernel-root/private/var/saved"
+chmod -R go-w "$stage"
+cat > "$stage/runtime/bin/oneios-tool" <<'CHECK_V54'
+#!/bin/sh
+[ "$*" = "phone ikernel $3 --local $ONEIOS_TEST_ROOT/data/local/tmp/oneios --check" ] || exit 3
+echo 'WARNING: linker: diagnostic from linker64' >&2
+case "$3" in
+    prepare-v54)
+        if [ -e "$ONEIOS_TEST_ROOT/pending-labels" ] && [ "${ONEIOS_NATIVE_PREPARED:-}" = 0 ]; then
+            echo 'iKernel root needs preparation before takeover (refresh Android labels)'
+        else
+            cat "$ONEIOS_TEST_ROOT/$3" && [ ! -e "$ONEIOS_TEST_ROOT/$3-fail" ]
+        fi ;;
+    update-v54) cat "$ONEIOS_TEST_ROOT/$3" && [ ! -e "$ONEIOS_TEST_ROOT/$3-fail" ] ;;
+    *) exit 3 ;;
+esac
+CHECK_V54
+chmod 700 "$stage/runtime/bin/oneios-tool"
+(cd "$stage/runtime" && sha256sum bin/*) > "$stage/runtime.sha256"
+(cd "$stage/runtime" && stat -c '%d:%i:%s:%Y %n' bin/*) > "$stage/runtime.ids"
+chmod 600 "$stage/runtime.ids"
+ios_stage() {
+    ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_XNUHOST="$FIXTURE/bin/xnuhost" "$TEST_SH" "$SWITCH" "$@" 2>&1
+}
+ios_refuses() {
+    if OUTPUT=$(ios_stage --check); then fail "iOS stage passed despite $1"; fi
+    contains 'PREFLIGHT REFUSED:'
+    contains "$1"
+}
+echo 'iKernel root ready' > "$FIXTURE/prepare-v54"
+echo 'iKernel: installed 24B156' > "$FIXTURE/update-v54"
+OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+contains 'image 27.2.1 24B156 format ikernel-ios'
+echo 'iKernel: installed 24C69' > "$FIXTURE/update-v54"
+OUTPUT=$(ONEIOS_ENGINE=ikernel ONEIOS_CHECK_QUICK=1 ios_stage --check) || fail "$OUTPUT"
+contains 'image 27.3 24C69 format ikernel-ios'
+OUTPUT=$(ios_stage) || fail "$OUTPUT"
+contains 'image 27.3 24C69 format ikernel-ios'
+ONEIOS_ENGINE=xnu ios_refuses 'no iOS image set is staged'
+ONEIOS_GUEST_OS=macos ios_refuses 'use the installed iOS root'
+printf 'ikernel-root=/data/custom\n' > "$stage/config/xnuhost.conf"
+chmod 600 "$stage/config/xnuhost.conf"
+ios_refuses 'default iKernel root'
+printf 'ikernel-os=macos\n' > "$stage/config/xnuhost.conf"
+ios_refuses 'select iOS or prepare the macOS root'
+printf 'engine=ikernel\nikernel-root=/data/ikernel-root\n' > "$stage/config/xnuhost.conf"
+touch "$FIXTURE/pending-labels"
+OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+contains 'before takeover (refresh Android labels)'
+OUTPUT=$(ONEIOS_NATIVE_PREPARED=1 ios_stage --check) || fail "$OUTPUT"
+contains 'image 27.3 24C69 format ikernel-ios'
+rm "$FIXTURE/pending-labels"
+for status in 'V54 guest update' 'refresh iOS storage'; do
+    echo "iKernel root needs preparation before takeover ($status)" > "$FIXTURE/prepare-v54"
+    OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+    contains "before takeover ($status)"
+    ONEIOS_NATIVE_PREPARED=1 ios_refuses 'still missing after preparation'
+done
+echo 'iKernel root needs preparation before takeover (local image)' > "$FIXTURE/prepare-v54"
+ios_refuses 'requires an existing, verified iOS root'
+echo 'incomplete root: dyld cache missing' > "$FIXTURE/prepare-v54"
+touch "$FIXTURE/prepare-v54-fail"
+ios_refuses 'dyld cache missing'
+rm "$FIXTURE/prepare-v54-fail"
+echo 'iKernel root ready' > "$FIXTURE/prepare-v54"
+echo 'iKernel: installed 24A446' > "$FIXTURE/update-v54"
+ios_refuses 'did not confirm'
+printf 'iKernel: installed 24C69\niKernel: installed 24B156\n' > "$FIXTURE/update-v54"
+ios_refuses 'did not confirm'
+echo 'iKernel: installed 24C69' > "$FIXTURE/update-v54"
+touch "$FIXTURE/update-v54-fail"
+ios_refuses 'PREFLIGHT REFUSED: iKernel: installed 24C69'
+rm "$FIXTURE/update-v54-fail"
+chmod g+w "$stage/ikernel-root"
+ios_refuses 'root-owned ikernel-root'
+chmod g-w "$stage/ikernel-root"
+mv "$stage/disks/disk0s1" "$stage/disks/saved"
+ln -s saved "$stage/disks/disk0s1"
+ios_refuses 'unsafe iKernel file: disks/disk0s1'
+rm "$stage/disks/disk0s1"
+touch "$stage/disks/disk0s1"
+ios_refuses 'invalid iKernel APFS disk'
+mv "$stage/disks/saved" "$stage/disks/disk0s1"
+chmod -x "$stage/runtime/bin/ikernel-gpuhost"
+ios_refuses 'needs staged runtime bin/ikernel-gpuhost'
+chmod 700 "$stage/runtime/bin/ikernel-gpuhost"
+for remnant in image image.conf image.ids image.sha256; do
+    ln -s missing "$stage/$remnant"
+    ios_refuses 'no iOS image set is staged'
+    rm "$stage/$remnant"
+done
+mkdir "$stage/image"
+printf 'format=1\nversion=16.5\nbuild=20F66\n' > "$stage/image.conf"
+echo test > "$stage/image/kernel.kc"
+(cd "$stage/image" && sha256sum kernel.kc) > "$stage/image.sha256"
+(cd "$stage/image" && stat -c '%d:%i:%s:%Y %n' kernel.kc) > "$stage/image.ids"
+chmod -R go-w "$stage/image" "$stage"/image.*
+rm "$stage/config/xnuhost.conf"
+touch "$FIXTURE/prepare-v54-fail"
+OUTPUT=$(ios_stage --check) || fail "$OUTPUT"
+contains 'image 16.5 20F66 format 1'
+echo changed > "$stage/image/kernel.kc"
+ONEIOS_ENGINE=ikernel ios_refuses 'changed since it was staged'
+equals_file "$stage/ikernel-root/private/var/saved" personal
+equals_file "$stage/data/ikernel-scratch/saved" keep
+cleanup
+echo 'native iOS stage test: pass (24B156/24C69 without image, refreshes, unsafe and partial stages, iOS 16.5)'
 
 # 27. iKernel boot CPU pace caps policies to 62% during the initial boot window, then lifts back to 100%,
 #     and battery safeguard (60% at 55 C + return) still overrides it immediately.
@@ -1130,19 +1550,12 @@ cat > "$stage/session/xnuhost.log" <<'EOF'
 [    0.150] xnuhost I ikernel: started, pid 4250
 [    1.200] xnuhost I ikernel: panel link on 127.0.0.1:27042
 EOF
-# Flip state away from starting on the next loop tick so --bootui exits after recording step 10.
-(
-    n=0
-    while [ "$n" -lt 40 ] && [ ! -s "$stage/control/bootui/status" ]; do
-        sleep 0.1
-        n=$((n + 1))
-    done
-    printf 'returning\n' > "$stage/control/state"
-) &
-helper_pid=$!
+# The fixture ends the session at the first tick after both status and progress
+# are published. Changing state on the status write races the progress write.
+: > "$FIXTURE/thermal-next"
 OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$SWITCH" --bootui 2>&1) ||
     fail 'ikernel DRM --bootui feeder failed on partial NativeMetal boot log'
-wait "$helper_pid" 2>/dev/null || true
+equals_file "$FIXTURE/thermal-step" '1'
 equals_file "$stage/control/bootui/status" 'Starting the display (backboardd)'
 case "$(cat "$stage/control/bootui/progress")" in
     '10 12 0.'*[1-9]*) ;;

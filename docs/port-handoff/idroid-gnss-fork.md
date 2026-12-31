@@ -5,22 +5,25 @@
 to startup. OneiOS exposes GNSS through guest device nodes. It has no
 `net.idroid.location` sysctl or corresponding entitlement cache.
 
-The [GNSS transport](../../runtime/ikernel/src/gnss.rs) has three process-private
+The [GNSS transport](../../runtime/ikernel/src/gnss.rs) has two process-private
 locks. A child that copied one while a sibling held it could wait forever for a
 thread that exists only in the parent. Simply resetting a lock could expose a
 partly updated descriptor table.
 
 The [guest fork and spawn path](../../runtime/ikernel/src/proc.rs) now acquires
-the socket path, descriptor table and latest fix locks in that order just before
+the socket path lock and then the descriptor table lock just before
 the host fork. Ordinary operations hold one lock at a time. Socket I/O, thread
 creation and the terminal settings copy to guest memory run outside those locks.
 Both processes release their guards in reverse order. A failed fork also releases
 the guards and preserves the parent's state.
 
 The child retains its configured socket path and inherited guest descriptors.
-It has no copy of the parent's proxy thread. Its cached fix and status start
+The descriptor table holds a separate fix and status per open. The child has
+no copy of the parent's proxy thread. Its cached fixes and status start
 empty, so `GNSS_IOC_GET_FIX` returns `EAGAIN` until a new fix arrives in that
-process. The change adds no location service, permission or connection.
+process. The [CoreGPS subscription change](https://github.com/tiann/iDroid/commit/25262908)
+directs replies to the requester and fixes only to active clients. Normal and
+emergency subscriptions retire independently. No new permission is required.
 
 ## Verification
 
@@ -30,9 +33,11 @@ runtime/ikernel/test-host.sh -- --test-threads=8 gnss
 (cd runtime/ikernel && cargo build --locked --target aarch64-linux-android)
 ```
 
-All ten focused Linux tests passed and the Android arm64 executable linked.
+The original ten Linux checks and Android arm64 link passed. The subscription
+update passed 11 GNSS, eight host-link and five CoreGPS tests. The arm64e
+guest helper was rebuilt and signed.
 The new regression uses a synthetic socket pair and a barrier with a sibling
-updating all three records. It runs a real guest fork with separate timeouts
+updating path, descriptor and fix state. It runs a real guest fork with separate timeouts
 for parent and child. The child sees complete terminal settings and an empty
 cache. Closing its descriptor leaves the parent's registration and cached
 reading intact. The same test failed in an isolated build with the two GNSS

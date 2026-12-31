@@ -379,6 +379,7 @@ struct LogTail {
     file: Option<(File, u64, u64)>,
     offset: u64,
     partial: String,
+    skip_fragment: bool,
     lines: VecDeque<String>,
 }
 
@@ -389,7 +390,14 @@ impl LogTail {
     }
 
     fn new(path: Option<PathBuf>) -> Self {
-        Self { path, file: None, offset: 0, partial: String::new(), lines: VecDeque::with_capacity(RECENT_LINES) }
+        Self {
+            path,
+            file: None,
+            offset: 0,
+            partial: String::new(),
+            skip_fragment: false,
+            lines: VecDeque::with_capacity(RECENT_LINES),
+        }
     }
 
     fn poll(&mut self) -> bool {
@@ -403,20 +411,18 @@ impl LogTail {
             return false;
         }
         let (dev, ino) = (meta.dev(), meta.ino());
-        if self.file.as_ref().is_some_and(|&(_, cur_dev, cur_ino)| (cur_dev, cur_ino) != (dev, ino)) {
+        let len = meta.len();
+        let reset = len < self.offset
+            || self.file.as_ref().is_some_and(|&(_, cur_dev, cur_ino)| (cur_dev, cur_ino) != (dev, ino));
+        if reset {
             self.file = None;
             self.offset = 0;
             self.partial.clear();
-            self.lines.clear();
-        }
-        let len = meta.len();
-        if len < self.offset {
-            self.offset = 0;
-            self.partial.clear();
+            self.skip_fragment = false;
             self.lines.clear();
         }
         if len == self.offset {
-            return false;
+            return reset;
         }
         if self.file.is_none() {
             let Ok(file) = File::open(path) else { return false };
@@ -426,9 +432,12 @@ impl LogTail {
             }
             self.file = Some((file, fmeta.dev(), fmeta.ino()));
         }
-        // On initial attach to a large existing log, jump to the trailing chunk.
-        if self.offset == 0 && len > LOG_TAIL_CHUNK_BYTES as u64 {
+        // A busy boot can outpace the control link indefinitely. Always read the newest chunk.
+        // Never expose the suffix of a line whose leading privacy marker fell outside that window.
+        if len - self.offset > LOG_TAIL_CHUNK_BYTES as u64 {
             self.offset = len - LOG_TAIL_CHUNK_BYTES as u64;
+            self.partial.clear();
+            self.skip_fragment = true;
         }
         let Some((file, _, _)) = self.file.as_mut() else { return false };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
@@ -446,8 +455,12 @@ impl LogTail {
         }
         self.offset += n as u64;
         let text = String::from_utf8_lossy(&buf[..n]);
-        let mut added = false;
+        let mut added = reset;
         for chunk in text.split_inclusive('\n') {
+            if self.skip_fragment {
+                self.skip_fragment = !chunk.ends_with('\n');
+                continue;
+            }
             self.partial.push_str(chunk);
             if chunk.ends_with('\n') {
                 let raw = std::mem::take(&mut self.partial);
@@ -460,7 +473,7 @@ impl LogTail {
                     added = true;
                 }
             } else if self.partial.len() > LINE_BYTES * 2 {
-                self.partial.truncate(LINE_BYTES);
+                self.partial = sanitize_log_line(&self.partial);
             }
         }
         added
@@ -811,7 +824,11 @@ fn atomic_write(dir: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
     let temp = Path::new(std::ffi::OsStr::from_bytes(&temp[..temp.len() - 1]));
     let result = (|| {
         file.write_all(bytes)?;
-        file.set_permissions(fs::Permissions::from_mode(0o644))?;
+        file.set_permissions(fs::Permissions::from_mode(if matches!(name, WIFI_REPLY | WIFI_CHOICES) {
+            0o600
+        } else {
+            0o644
+        }))?;
         fs::rename(temp, dir.join(name))
     })();
     if result.is_err() {
@@ -858,19 +875,137 @@ fn read_request(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-fn wifi_request(dir: &Path) -> io::Result<()> {
+// During takeover Android's framework is stopped. Read only the public network
+// metadata for the host picker. Never forward XML, password fields or whole config keys.
+const WIFI_STORES: [&str; 4] = [
+    "data/misc/apexdata/com.android.wifi/WifiConfigStore.xml",
+    "data/misc_ce/0/apexdata/com.android.wifi/WifiConfigStore.xml",
+    "data/misc/wifi/WifiConfigStore.xml",
+    "data/misc_ce/0/wifi/WifiConfigStore.xml",
+];
+
+#[derive(Serialize, serde::Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+struct SavedNetwork {
+    ssid: String,
+    secured: bool,
+    hidden: bool,
+}
+
+fn saved_network(config: roxmltree::Node<'_, '_>) -> Option<SavedNetwork> {
+    let field = |key| config.children().find(|n| n.has_tag_name("string") && n.attribute("name") == Some(key))?.text();
+    let raw = field("SSID")?;
+    let security = field("ConfigKey")?.strip_prefix(raw)?;
+    let secured = match security {
+        "WPA_PSK" | "SAE" => true,
+        "NONE" => false,
+        _ => return None, // Never downgrade enterprise, WEP or OWE to an open network.
+    };
+    let ssid = if let Some(name) = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        name.to_owned()
+    } else {
+        if raw.len() > 64 || raw.len() % 2 != 0 || !raw.is_ascii() {
+            return None;
+        }
+        let bytes = raw
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
+            .collect::<Option<Vec<_>>>()?;
+        String::from_utf8(bytes).ok()?
+    };
+    if ssid.is_empty() || ssid.len() > 32 || ssid.chars().any(char::is_control) {
+        return None;
+    }
+    let hidden = config.children().any(|n| {
+        n.has_tag_name("boolean") && n.attribute("name") == Some("HiddenSSID") && n.attribute("value") == Some("true")
+    });
+    Some(SavedNetwork { ssid, secured, hidden })
+}
+
+fn saved_wifi(host_root: &Path) -> Vec<SavedNetwork> {
+    let mut networks = std::collections::BTreeSet::new();
+    for store in WIFI_STORES {
+        let Ok(file) =
+            OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(host_root.join(store))
+        else {
+            continue;
+        };
+        const LIMIT: u64 = 4 * 1024 * 1024;
+        if !file.metadata().is_ok_and(|m| m.is_file() && m.len() <= LIMIT) {
+            continue;
+        }
+        let mut xml = String::new();
+        if file.take(LIMIT + 1).read_to_string(&mut xml).is_err() || xml.len() as u64 > LIMIT {
+            continue;
+        }
+        let Ok(doc) = roxmltree::Document::parse_with_options(
+            &xml,
+            roxmltree::ParsingOptions { nodes_limit: 100_000, ..Default::default() },
+        ) else {
+            continue;
+        };
+        for config in doc
+            .descendants()
+            .filter(|n| n.has_tag_name("WifiConfiguration") && n.parent().is_some_and(|p| p.has_tag_name("Network")))
+        {
+            if let Some(network) = saved_network(config) {
+                networks.insert(network);
+            }
+        }
+    }
+    networks.into_iter().collect()
+}
+
+const WIFI_CHOICES: &str = "wifi-choices.json";
+
+// The switch invokes this before hiding Android /data. Never bind a host store
+// into the guest namespace or retain a descriptor to it during takeover.
+pub(crate) fn prepare_wifi_picker(host_root: &Path, control: &Path) -> io::Result<()> {
+    let choices = saved_wifi(host_root);
+    atomic_write(control, WIFI_CHOICES, &serde_json::to_vec(&choices)?)
+}
+
+fn wifi_choices(host_root: &Path) -> io::Result<Vec<SavedNetwork>> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(host_root.join("data/control").join(WIFI_CHOICES))?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 || meta.len() > 1024 * 1024 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = Vec::new();
+    file.take(1024 * 1024).read_to_end(&mut bytes)?;
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+fn wifi_request(dir: &Path, host_root: &Path) -> io::Result<()> {
     let Some(bytes) = read_request(&dir.join(WIFI))? else { return Ok(()) };
     #[derive(serde::Deserialize)]
     struct Action {
         action: String,
+        #[serde(default)]
+        request_id: String,
     }
-    let message = if serde_json::from_slice::<Action>(&bytes).is_ok_and(|a| a.action == "import_wifi") {
-        logi!("ikernel: control: guest requested opt-in Wi-Fi import");
-        "opt-in Wi-Fi import is not staged in this takeover session; join networks directly in iOS Settings -> Wi-Fi"
-    } else {
-        "invalid import_wifi request"
+    let reply = match serde_json::from_slice::<Action>(&bytes) {
+        Ok(a) if a.action == "import_wifi" && a.request_id.is_empty() => {
+            json!({"version":1,"ok":false,"message":"Saved Wi-Fi selection needs the updated OneiOS app."})
+        }
+        Ok(a) if a.action == "import_wifi" && a.request_id.len() <= 64 => {
+            let networks = wifi_choices(host_root).unwrap_or_default();
+            logi!("ikernel: control: opt-in Wi-Fi import: {} eligible networks", networks.len());
+            let message = if networks.is_empty() {
+                "No readable open or personal networks found. Join manually in Settings > Wi-Fi."
+            } else {
+                "Choose a network to save in iOS."
+            };
+            json!({"version":1,"ok":!networks.is_empty(),"message":message,"request_id":a.request_id,"networks":networks})
+        }
+        _ => json!({"version":1,"ok":false,"message":"invalid import_wifi request"}),
     };
-    atomic_write(dir, WIFI_REPLY, json!({"version":1,"ok":false,"message":message}).to_string().as_bytes())
+    atomic_write(dir, WIFI_REPLY, reply.to_string().as_bytes())
 }
 
 fn privacy_display_supported(device: &str) -> bool {
@@ -1457,7 +1592,7 @@ fn monitor(
                 }
             }
             if requests.wifi {
-                if let Err(err) = wifi_request(&path) {
+                if let Err(err) = wifi_request(&path, host_root) {
                     loge!("ikernel: control: import_wifi request: {}", err);
                 }
             }
@@ -1573,7 +1708,7 @@ mod tests {
         // SAFETY: a single live descriptor, bounded event wait.
         assert_eq!(unsafe { libc::poll(&mut fd, 1, 3000) }, 1);
         assert!(!dir.join(name).exists());
-        assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o644);
+        assert_eq!(path.metadata().unwrap().mode() & 0o777, if reply == WIFI_REPLY { 0o600 } else { 0o644 });
         serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
     }
 
@@ -1656,8 +1791,71 @@ mod tests {
         let reply = exchange(&dir, WIFI, WIFI_REPLY, br#"{"action":"import_wifi"}"#);
         assert_eq!(reply["version"], 1);
         assert_eq!(reply["ok"], false);
-        assert!(reply["message"].as_str().unwrap().contains("not staged"));
+        assert!(reply["message"].as_str().unwrap().contains("updated"));
         assert_eq!(fs::read_to_string(outside).unwrap(), "untouched");
+    }
+
+    #[test]
+    fn wifi_picker_lists_only_eligible_networks_for_an_explicit_request() {
+        let fixture = Fixture::new();
+        let dir = fixture.run_dir();
+        let _link = fixture.start(None);
+        let request = br#"{"action":"import_wifi","request_id":"fresh"}"#;
+        let empty = exchange(&dir, WIFI, WIFI_REPLY, request);
+        assert_eq!(empty["request_id"], "fresh");
+        assert_eq!(empty["ok"], false);
+        let config = |ssid: &str, security: &str| {
+            format!(
+                r#"<Network><WifiConfiguration>
+            <string name="SSID">{ssid}</string><string name="ConfigKey">{ssid}{security}</string>
+            <string name="PreSharedKey">never-return</string>
+            <boolean name="HiddenSSID" value="true"/></WifiConfiguration></Network>"#
+            )
+        };
+        let home = config("&quot;A &amp; B&quot;", "WPA_PSK");
+        let store = |i: usize, body: &str| {
+            let path = fixture.0.join(WIFI_STORES[i]);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("<WifiConfigStoreData><NetworkList>{body}</NetworkList></WifiConfigStoreData>"))
+                .unwrap();
+        };
+        store(0, &home);
+        store(
+            1,
+            &[
+                home,
+                config("43616665", "NONE"),
+                config("00", "SAE"),
+                config("ff", "NONE"),
+                config("4142", "WPA_EAP"),
+                config("4953", "OWE"),
+                config("4243", "WEP"),
+            ]
+            .concat(),
+        );
+        store(2, "<malformed>");
+        let control = fixture.0.join("data/control");
+        fs::create_dir_all(&control).unwrap();
+        prepare_wifi_picker(&fixture.0, &control).unwrap();
+        let choices = control.join(WIFI_CHOICES);
+        assert_eq!(choices.metadata().unwrap().mode() & 0o777, 0o600);
+        assert!(!fs::read_to_string(choices).unwrap().contains("never-return"));
+        // The real switch hides both Android stores before starting the control link.
+        fs::remove_file(fixture.0.join(WIFI_STORES[0])).unwrap();
+        fs::remove_file(fixture.0.join(WIFI_STORES[1])).unwrap();
+        let stale = exchange(&dir, WIFI, WIFI_REPLY, br#"{"action":"import_wifi"}"#);
+        assert!(stale.get("networks").is_none());
+        let reply = exchange(&dir, WIFI, WIFI_REPLY, request);
+        assert_eq!(reply["request_id"], "fresh");
+        assert_eq!(reply["ok"], true);
+        assert_eq!(
+            reply["networks"],
+            json!([
+                {"ssid":"A & B","secured":true,"hidden":true},
+                {"ssid":"Cafe","secured":false,"hidden":true}
+            ])
+        );
+        assert!(!reply.to_string().contains("never-return"));
     }
 
     #[test]
@@ -2241,6 +2439,24 @@ mod tests {
         assert!(tail.poll());
         assert_ne!(tail.file.as_ref().map(|&(_, _, ino)| ino), open_ino);
         assert_eq!(tail.format(), "[  14.000] xnuhost I ikernel: rotated\n");
+    }
+
+    #[test]
+    fn live_tail_skips_backlog_and_never_shows_a_partial_secret() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("xnuhost.log");
+        fs::write(&path, "ready\n").unwrap();
+        let mut tail = LogTail::new(Some(path.clone()));
+        assert!(tail.poll());
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "password={}hidden", "x".repeat(LOG_TAIL_CHUNK_BYTES * 2)).unwrap();
+        writeln!(file, "latest").unwrap();
+        assert!(tail.poll());
+        assert_eq!(tail.format(), "ready\nlatest\n");
+        assert!(!tail.poll());
+        file.set_len(0).unwrap();
+        assert!(tail.poll());
+        assert!(tail.format().is_empty());
     }
 
     #[test]

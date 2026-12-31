@@ -16,10 +16,10 @@ The existing pitched-buffer regression read zeros instead of white. Check
 that a disjoint vertex buffer in the same block needs no restart too.
 
 diff --git a/crates/metal2vulkan-runtime/src/over.rs b/crates/metal2vulkan-runtime/src/over.rs
-index 3d3e835dc2dbfb12addb1b19880af7f8915bad10..305624463cfef36bdb26cd5826afa6290b7cfe57 100644
+index ca4a731d565a1de23e73f6c2d23a2bbbec5b64af..e814b6698fe6ca74347f11c642e630fcc485e18d 100644
 --- a/crates/metal2vulkan-runtime/src/over.rs
 +++ b/crates/metal2vulkan-runtime/src/over.rs
-@@ -79,7 +79,7 @@ pub(crate) struct Span {
+@@ -84,7 +84,7 @@ pub(crate) struct Span {
 
  impl Span {
      /// Whether the two hold a byte in common.
@@ -29,10 +29,10 @@ index 3d3e835dc2dbfb12addb1b19880af7f8915bad10..305624463cfef36bdb26cd5826afa629
      }
  }
 diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
-index ca50407e35416f09bf0d025503cf363ece331262..03dd12dbb0f08c58a059d9cb15cd8b4aa75d1e1f 100644
+index d9665a2e887ce06afba0604673da47393639cef0..b82c8e9860a0e504b281acf050496e59c8db1cfd 100644
 --- a/crates/metal2vulkan-runtime/src/pass.rs
 +++ b/crates/metal2vulkan-runtime/src/pass.rs
-@@ -1187,6 +1187,8 @@ pub(crate) struct Pass {
+@@ -1247,6 +1247,8 @@ pub(crate) struct Pass {
      /// Whether any attachment resolves: a pass that resolves nothing walks no resolve as its
      /// encoder begins and ends ([`Pass::resolves`]).
      pub(crate) resolving: bool,
@@ -41,48 +41,80 @@ index ca50407e35416f09bf0d025503cf363ece331262..03dd12dbb0f08c58a059d9cb15cd8b4a
      /// Whether a converted colour attachment of the pass loads, so its store writes the box its
      /// draws cover ([`YCbCrTarget::drawn`]): a pass with none takes no box at a draw.
      pub(crate) boxes_draws: bool,
-@@ -1564,6 +1566,7 @@ impl Pass {
+@@ -1288,6 +1290,7 @@ impl Default for Pass {
+             samples: vk::SampleCountFlags::empty(),
+             layers: 1,
+             resolving: false,
++            copied_colors: 0,
+             boxes_draws: false,
+             positions: None,
+             set_positions: Vec::new(),
+@@ -1787,6 +1790,7 @@ impl Pass {
          }
-         let mut colors = Vec::new();
          let mut any_resolve = false;
+         let mut two_planes = false;
 +        let mut copied_colors = 0u8;
          for (index, c) in d.color_attachments.iter().enumerate() {
              let Some(texture) = &c.texture else {
                  continue;
-@@ -1744,6 +1747,12 @@ impl Pass {
-                 resolve,
-             )?;
-             t.ycbcr = ycbcr;
+@@ -1975,6 +1979,12 @@ impl Pass {
+                 && (self.colors.iter().flatten())
+                     .map(|earlier| &earlier.attachment)
+                     .any(|earlier| earlier.image == a.image && earlier.level == a.level);
 +            if t.ycbcr.is_none()
 +                && texture.copied_shared()
 +                && texture.object().alpha_plane().is_none()
 +            {
 +                copied_colors |= 1 << index;
 +            }
-             colors[index] = Some(t);
+             self.colors.push(Some(t));
          }
          let z = &d.depth_attachment;
-@@ -1900,6 +1909,7 @@ impl Pass {
-             samples: vk::SampleCountFlags::empty(),
-             layers,
-             resolving: any_resolve,
-+            copied_colors,
-             boxes_draws,
-             positions: None,
-             objects: None,
+@@ -2136,6 +2146,7 @@ impl Pass {
+         self.boxes_draws = (self.colors.iter().flatten())
+             .filter_map(|t| t.ycbcr.as_deref())
+             .any(|y| y.converted.is_some() && y.load);
++        self.copied_colors = copied_colors;
+         self.layers = layers;
+         self.resolving = any_resolve;
+         let colors = self.colors.iter().flatten();
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index c1a29e27c72c0b01900fdcc2f9d40ea7fce52b00..07684dbf3f457c5f2335f99b3f4c104a46a8f790 100644
+index fa1b85fe858362c6a6f83707cd8e07d0db06dd0b..1975e7f6332db6405a4b947ff27988ddef541825 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -5024,6 +5024,7 @@ impl RenderCommandEncoder {
-                 || self.declared.copied > 0
-                 || building.overs_ahead());
-         let each = reads.is_some()
+@@ -3975,7 +3975,7 @@ impl RenderCommandEncoder {
+         let copies = building.overs_owed(written, false);
+         let mut backs = Vec::new();
+         building.managed_reach(&**buffer, &mut backs);
+-        self.overs_between(copies, backs)
++        self.overs_between(copies, backs, true)
+     }
+
+     /// Records `copies` and `backs`, those a command of the pass needs first of textures over
+@@ -3988,12 +3988,13 @@ impl RenderCommandEncoder {
+         &mut self,
+         mut copies: over::Copies,
+         mut backs: Vec<over::Back>,
++        tracked_back: bool,
+     ) -> Result<(), Error> {
+         if copies.is_empty() && backs.is_empty() {
+             return Ok(());
+         }
+         self.shadows_written();
+-        let took = !copies.back.is_empty() || !backs.is_empty();
++        let took = (tracked_back && !copies.back.is_empty()) || !backs.is_empty();
+         let loaded = self.copies_load(&copies, &backs);
+         self.interrupt(loaded, |building, _, pass| {
+             let owned = copies.back.iter_mut().chain(&mut copies.into);
+@@ -6447,6 +6448,7 @@ impl RenderCommandEncoder {
+                     || factors.is_some_and(|(buffer, _)| buffer.managed_overs().is_some())
+                     || (patch_buffers.iter().flatten())
+                         .any(|buffer| buffer.managed_overs().is_some())))
 +            || self.pass.copied_colors != 0
-             || self.facts.managed
-             || index_buffer.is_some_and(|buffer| buffer.managed_overs().is_some())
-             || arguments.is_some_and(|buffer| buffer.managed_overs().is_some())
-@@ -6270,6 +6271,42 @@ impl RenderCommandEncoder {
+             || overs;
+         // The colours the draw writes, where a draw that wrote none read them before it. An
+         // execution's commands may each set a pipeline of their own: it may write every colour,
+@@ -8079,6 +8081,41 @@ impl RenderCommandEncoder {
                  }
              }
          }
@@ -111,13 +143,12 @@ index c1a29e27c72c0b01900fdcc2f9d40ea7fce52b00..07684dbf3f457c5f2335f99b3f4c104a
 +                {
 +                    continue;
 +                }
-+                let Some((_, mut copy)) = target.texture.copied_over() else {
++                let Some((_, copy)) = target.texture.copied_over() else {
 +                    continue;
 +                };
 +                if copy.image == target.attachment.image
 +                    && reads.clone().any(|buffer| copy.memory.meets(buffer.span()))
 +                {
-+                    copy.home = target.layout;
 +                    copies.back.push(copy);
 +                }
 +            }
@@ -125,20 +156,20 @@ index c1a29e27c72c0b01900fdcc2f9d40ea7fce52b00..07684dbf3f457c5f2335f99b3f4c104a
          for buffer in vertex_reads {
              building.managed_reach(buffer, &mut backs);
          }
-@@ -6280,7 +6317,7 @@ impl RenderCommandEncoder {
+@@ -8087,7 +8124,7 @@ impl RenderCommandEncoder {
+                 building.wrote_texture_managed(texture);
+             }
          }
-         if !copies.is_empty() || !backs.is_empty() {
-             self.shadows_written();
--            let took = !copies.back.is_empty() || !backs.is_empty();
-+            let took = tracked_back || !backs.is_empty();
-             let loaded = self.copies_load(&copies, &backs);
-             self.interrupt(loaded, |building, _| {
-                 building.record_overs(copies)?;
+-        self.overs_between(copies, backs)?;
++        self.overs_between(copies, backs, tracked_back)?;
+         self.overs_after(commands);
+         Ok(())
+     }
 diff --git a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
-index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d6414082a 100644
+index 7fa2ea1572857671b5d56ab407aba600da9bc303..5e5154bbbf31cc07f57d4f30d318fac3dbae2eb2 100644
 --- a/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/pass_counts.rs
-@@ -823,10 +823,12 @@ mod on_device {
+@@ -1262,10 +1262,12 @@ mod on_device {
                  .unwrap_or_else(|error| panic!("{name}: {error}"));
              let pitch = (u64::from(WIDE) * 4).next_multiple_of(align) + align;
              let len = u64::from(ROWS - 1) * pitch + u64::from(WIDE) * 4;
@@ -152,7 +183,7 @@ index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d
              let mut d = TextureDescriptor::new(TextureType::Type2D, format, WIDE, ROWS);
              d.usage = TextureUsage::RENDER_TARGET;
              let index = IndexClass::Texture.range().start;
-@@ -849,9 +851,9 @@ mod on_device {
+@@ -1288,9 +1290,9 @@ mod on_device {
              // target, whose one draw covers it in the colours the buffer holds at the draw:
              // renderings ended, and of them before its first draw; and the buffer's first row once
              // the command buffer ran.
@@ -164,7 +195,7 @@ index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d
                  // SAFETY: the buffer is alive, `len` bytes long, and no pending command reaches it.
                  unsafe {
                      std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.as_ptr(), bytes.len())
-@@ -865,7 +867,7 @@ mod on_device {
+@@ -1304,7 +1306,7 @@ mod on_device {
                      .unwrap_or_else(|error| panic!("{name}: {error}"));
                  ok(encoder.set_render_pipeline_state(&plain));
                  ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
@@ -173,7 +204,7 @@ index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d
                  ok(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
                  encoder.end_encoding();
                  let after = counters.metrics();
-@@ -877,7 +879,7 @@ mod on_device {
+@@ -1316,7 +1318,7 @@ mod on_device {
                  (counts, bytes_of(&buffer)[..WIDE as usize * 4].to_vec())
              };
              let white = vec![255u8; WIDE as usize * 4];
@@ -182,7 +213,7 @@ index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d
              assert_eq!(
                  loaded,
                  [0, 0],
-@@ -888,7 +890,7 @@ mod on_device {
+@@ -1327,7 +1329,7 @@ mod on_device {
                  drawn_over_load, white,
                  "{name}: the draw's colours, the loaded texels copied back, drawn and copied back"
              );
@@ -191,7 +222,7 @@ index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d
              assert_eq!(
                  cleared,
                  [1, 1],
-@@ -900,6 +902,10 @@ mod on_device {
+@@ -1339,6 +1341,10 @@ mod on_device {
                  "{name}: the draw's colours, the clear's texels copied back after the clear, drawn \
                   and copied back"
              );
@@ -202,7 +233,7 @@ index 5a22c3ce1201357e51d10a4e3bf9e1d408cfbc6d..d75d43129ca002254ef63fbfa39b265d
              println!(
                  "M2V-MATRIX metric {label}/renderings_before_first_draw {}",
                  cleared[1]
-@@ -909,7 +915,7 @@ mod on_device {
+@@ -1348,7 +1354,7 @@ mod on_device {
                   before it after a load, {} after a clear",
                  loaded[1], cleared[1]
              );

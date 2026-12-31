@@ -1,4 +1,4 @@
-# What the OneOS fork expects (session ABI 1)
+# What the OneiOS Android manager expects (session ABI 1)
 
 Owner: oneos. The fork is `akshaynexus/OneOS`, branch `oneios` (`/home/akshay/Documents/GitHub/OneOS`), and the
 submodule `app/` of this repository (`.gitmodules`: `branch = oneios`; CI builds the head of that branch, not the
@@ -13,15 +13,24 @@ Anything below that the booter, release-kernel or image-build cannot meet: chang
 
 ## 1. Runtime package (release-kernel packs it, booter's xnuhost is in it)
 
+- Starting in v0.1.121, the full manager is `com.akshaynexus.oneios` and its launcher is
+  `com.akshaynexus.oneios/com.fahadali.oneos.ui.MainActivity`. The probe has the suffix `.probe`.
+  Android guest packages are independent. Install the first full APK alongside the previous
+  `com.fahadali.oneos`. The new manager can import supported preferences from a matching signer in
+  the same Android user. Both managers use the same root-owned iOS stage. Stop iOS and close the
+  other manager before migrating or changing files.
+
 - Release asset of `akshaynexus/OneiOS`: `oneios-runtime-<version>-arm64.tar.zst`, and next to it
   `oneios-runtime-<version>-arm64.tar.zst.sha256` holding one `sha256sum` line (`<64 hex>  <file name>`).
   `<version>` is `[0-9A-Za-z][0-9A-Za-z._-]*`. The app takes the latest release, or a pinned tag.
   The app can also import the same `.tar.zst` from a file ("I have the file"), for builds before a release.
-- The same release also carries the fork's APK, `OneOS-oneios-<versionName>-debug.apk` and its `.sha256`, built from
+- The same release also carries the fork's APK, `OneiOS-<versionName>-debug.apk` and its `.sha256`, built from
   the head of `oneios` by the same run (from 2026-11-15; `docs/releases.md`). Their names match no runtime pattern,
   so the app's runtime download ignores them. A release built "apk only" has no runtime and is never marked latest:
   the latest release always has the runtime asset. The notes name the fork commit and the APK's versionName and
-  versionCode.
+  versionCode. From app 0.5.271 the Systems banner and iOS page prioritize an available APK.
+  Automatic runtime updates wait for the check and resume after installation or **Later**.
+  A failed check without an APK offer still allows a previously discovered runtime update.
 - zstd frame, window at most 2^27 (`zstd -19 --long=27` is fine), at most 512 MiB packed, 2 GiB unpacked.
 - Plain ustar/pax/GNU tar, regular files and directories only (no links, no devices), relative paths without
   `..`, either at the top level or under one top folder. Paths match `[A-Za-z0-9_][A-Za-z0-9._+-]*` per segment.
@@ -195,8 +204,9 @@ gone), and feeds Samsung's software watchdog. It saves One UI's clock caps (each
 `scaling_min_freq`/`scaling_max_freq`, `/sys/kernel/gpu/gpu_max_clock`, KGSL's `max_gpuclk`) and, once system_server
 is gone, writes the hardware's range (with `clocks-top=oneui` from `xnuhost --host-info`, the S25 Ultra's row since
 2026-12-08: the CPU ceilings `scaling_max_freq` and `cpufreq_max_limit` stay at One UI's values, never under 60 % of
-the top; the floors and the GPU are lifted as before); the return writes One UI's values back before zygote
-(`docs/hardware.md` 7d).
+the top; the floors and the GPU are lifted as before); the return releases the floors, and with
+`clocks-top=hardware` the ceilings too, before zygote (`oneui`: One UI's saved ceilings are written back;
+`docs/hardware.md` 7d).
 **Asked of the fork, not done yet (fix-ram-hugepages, 2026-11-15):** the same for
 `/sys/kernel/mm/transparent_hugepage/shmem_enabled`: save it, write `advise` (Linux's default is `never`; GKI 6.1 has
 `CONFIG_TRANSPARENT_HUGEPAGE=y` and `..._MADVISE=y`), and write the saved value back at the return before zygote.
@@ -224,6 +234,11 @@ posted` and leaves the boot screen visible under its empty layer, until `session
 `oneios-display: first frame posted (...; held T s for session/ready, N wakes for flushes not shown)`; the prefix the fork
 matches is unchanged. A helper started again in a session that is already ready posts at once. The fork's rule
 (`display_up`), its 30 s rule for a renderer that never drew and the dead-man timer need no change.
+
+**Native iOS Wi-Fi picker.** Just before the session namespace hides One UI data, the switch invokes
+`xnuhost --prepare-wifi-picker`. It writes only available Android network names, protection and hidden
+flags to `control/wifi-choices.json` (0600). This optional step can fail without blocking launch.
+The return deletes the file on both normal and failsafe paths. See [the request format](../docs/booter.md).
 
 **The boot screen's files (`control/bootui/`, the fork's `oneios_switch.sh`; a bar since 2026-11-22).** Root's,
 written only by the switch, its feeder (`--bootui`) and the return; the guest cannot write there. `title`,
@@ -311,7 +326,7 @@ names it`). xnuhost checks the same word (`config.rs` `TAKEOVER_STOPPABLE`) and 
 | `EVIOCGRAB` of the native touchscreen `sec_touchscreen` (never a key device: the chord's devices are read as always) | xnuhost | the kernel, when xnuhost's file closes: every exit, a SIGKILL, the return's kill of the namespace |
 | `setprop ctl.stop NAME` of each service of the stop list (`takeover_stops`, after zygote's stop, system_server's end and the cap's start, before the stop loop and xnuhost): each name written to `control/base/stopped` before its stop; then up to 5 s for init to say each is no longer running, so `ram=auto` sees the RAM they held. Line: `Android takeover: stopped NAMES (from ...; control/base/stopped)[; not stopped: NAME(why) ...][; still running after 5 s: ...]; host MemAvailable A -> B MiB`. Nothing persistent: a reboot brings each back | the switch | the stop loop keeps them stopped (another service's `onrestart` can start them); the return starts them with zygote's restart list in Gate B (`ctl.restart cameraserver`, `ctl.start media mediaextractor mediametrics`, `ctl.restart wificond`, `ctl.restart perfmond media.tuner` when they ran at the switch), then for each name of `control/base/stopped` (only names of the list) one more `ctl.start` if it does not run and up to 10 s for `init.svc.NAME=running`, before One UI's zygote; a stopped `netd` gets `ctl.start` instead of `ctl.restart` (init runs `onrestart` only for a running service) and zygote is started at once. `return.log`: `Android takeover: its stops run again: NAMES (control/base/stopped)` |
 | The memory steps (`takeover_memory`, takeover-ram 2026-11-23, right after the stops, before the stop loop and xnuhost; [docs/booter.md](../docs/booter.md) 2.9d "More RAM in the takeover"), from the last line of the image's `xnuhost.conf` files: `takeover-reclaim=1` (the default; `0` off): `sync`, `echo 3 > /proc/sys/vm/drop_caches`, `echo 1` to each `/sys/block/zram*/compact`; line `Android takeover: caches dropped, zram compacted on N device(s) (takeover-reclaim=1; nothing to put back); host MemAvailable A -> B MiB, MemFree .. -> .. MiB, zram's RAM .. -> .. MiB, dma-buf heap pools .. -> .. MiB`. `takeover-swappiness=N` (0-200; `keep`, the default: nothing): One UI's `/proc/sys/vm/swappiness` written to `control/base/swappiness` first, then N; line `Android takeover: vm.swappiness OLD -> N for the session (takeover-swappiness=N; control/base/swappiness: the return writes OLD back)`. A word it does not take is logged and changes nothing (xnuhost's `--host-info --config` in the preflight refuses it first) | the switch | the caches: nothing (they fill again as One UI reads). `vm.swappiness`: every return (both of its ways: One UI stopped, and a switch that ended before) writes `control/base/swappiness` back and reads it back (`return.log`: `vm.swappiness back: OLD`; a failed write is logged, never the failsafe: a restart sets One UI's own) |
-| `scaling_max_freq` of each cpufreq policy that `clocks_save` saved, lowered by the CPU cap (`oneios_switch.sh --cpu-cap`, in init's namespace, root cgroup, no OOM score or nice of its own) from the cell (`power_supply/battery/temp`) only: level 1 (80 % of the policy's top) at 50 C, level 2 (60 %) at 52 C, level 3 (60 %, and `session/return.request` `thermal: the Android takeover's limit: cell ...`) at 55 C; down one level when the cell is 2 C under it for 3 readings (2 s each). The case (`lrp`, else `sec-ap-thermistor`) is read and logged (`?` when it cannot be read), never a level. Never `scaling_min_freq`, a thermal node, a GPU node, `/sys/power` | the switch's cap | the return: `control/cpu-cap.off`, the cap killed and waited for (2 s), then section 4's clock restore writes One UI's saved values (on every path that stopped One UI, a killed xnuhost's too) |
+| `scaling_max_freq` of each cpufreq policy that `clocks_save` saved, lowered by the CPU cap (`oneios_switch.sh --cpu-cap`, in init's namespace, root cgroup, no OOM score or nice of its own) from the cell (`power_supply/battery/temp`) only: level 1 (80 % of the policy's top) at 50 C, level 2 (60 %) at 52 C, level 3 (60 %, and `session/return.request` `thermal: the Android takeover's limit: cell ...`) at 55 C; down one level when the cell is 2 C under it for 3 readings (2 s each). The case (`lrp`, else `sec-ap-thermistor`) is read and logged (`?` when it cannot be read), never a level. Never `scaling_min_freq`, a thermal node, a GPU node, `/sys/power` | the switch's cap | the return: `control/cpu-cap.off`, the cap killed and waited for (2 s), then section 4's clock restore releases the floors, and with `clocks-top=hardware` the ceilings too, or writes One UI's saved ceilings back with `clocks-top=oneui` (on every path that stopped One UI, a killed xnuhost's too) |
 | `control/base/mode` (`takeover`), `control/base/stopped`, `control/base/swappiness`, `control/cpu-cap.{pid,level,log,off,ended}` | the switch, the cap | the next switch removes `control/` |
 
 **Why the cap acts on the cell only, from 50 C** (re-judged 2026-11-23). The first cap (the case at 46/48/50 C, the cell
@@ -366,6 +381,26 @@ One UI. The detached switch can spend several minutes extracting the original
 staged runtime changes. The existing OneOS root script installs the runtime's
 switch script and reads the same preflight progress messages. The protocol
 is unchanged. See [first switch](../docs/building.md#first-ikernel-switch-on-iphone182-24b156).
+
+The exact line `ONEIOS_IKERNEL_WITHOUT_IMAGE=1` in the staged `oneios_switch.sh`
+advertises support for starting iOS from the installed iKernel root alone. The
+app must also verify the installation before offering hosted image removal.
+Retain `ikernel-root/`, `disks/`, `config/` and `data/` including `ikernel-scratch/`.
+Preserve any settings still in the image before removing it. A remaining
+`image/`, `image.conf`, `image.ids` or `image.sha256`, including a dangling link,
+keeps the iOS switch on the hosted image checks.
+
+With all four absent, both quick and full preflight require the standard,
+root-owned iOS installation, its APFS disk, matching runtime tools and GPU host.
+The switch requires `phone ikernel update-v54 --local STAGE --check` to confirm
+`24B156` or `24C69`, then checks the loader with
+`phone ikernel prepare-v54 --local STAGE --check`. It reports `format ikernel-ios`
+with the installed version. A real switch may refresh storage, guest files or
+Android SELinux labels before repeating preflight. Only the switch's initial
+check (`ONEIOS_NATIVE_PREPARED=0`) asks for pending label work. A failed label
+pass cannot block the second preflight or change the app's repair result.
+First installation still requires a complete image.
+Host-tested with both builds. Phone takeover and return remain unverified.
 
 - **Automatic takeover mode:** `engine=ikernel` automatically drives the panel via DRM takeover at its native mode
   (`display=drm` is forced unless given; `display=shm` is refused), without SurfaceFlinger or the hosted display helper.
@@ -471,8 +506,9 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
    /data/local/tmp/oneios/session/wifi.state`: it puts wlan0's GRO and `disable_ipv6` back and removes the file.
    Without it nothing breaks (`docs/hardware.md` section 3, "Return": IPv6 off is how One UI's framework itself
    leaves wlan0 between networks, GRO off only costs receive speed); a clean stop of xnuhost does it itself.
-3. Checks that nothing of the session is left and One UI's vold, keystore2, surfaceflinger and SELinux mode
-   are as they were at the switch, on the same boot. Then starts One UI's zygote in place.
+3. Checks that nothing of the session is left and One UI's vold, keystore2, servicemanager and SELinux mode
+   are as they were at the switch, on the same boot. Restarts the display and other services before starting
+   One UI's zygote in place.
    - **shmem THP restore (2026-12-24, host-tested only, not phone-booted):** `shmem_restore` writes the saved
      bare mode to `/sys/kernel/mm/transparent_hugepage/shmem_enabled` with the shell builtin `echo` (one
      `write()` syscall rather than Toybox `printf`'s two writes that triggered `EINVAL` on the trailing
@@ -484,6 +520,14 @@ integrity and the return safeguards before launch and uses the Gunyah stage inst
      `hwcomposer-3-0`, `composer-hal-3-0`, `composer-3-0`), `control/base/props` and live `getprop` matching
      `running|stopped|restarting`, and a `/vendor/etc/init/*.rc` fallback for `android.hardware.graphics.composer`
      (#486, #514, #507, #505), using `ctl.start` when stopped and `ctl.restart` when running.
+   - **HIDL composer registration (2026-12-27, host-tested, not booted).** After init reports a successful
+     start or restart, Gate B gives [`lshal wait`](https://android.googlesource.com/platform/frameworks/native/+/refs/heads/main/cmds/lshal/WaitCommand.cpp)
+     10 seconds to retrieve `android.hardware.graphics.composer@2.1::IComposer/default`, the base interface
+     [Android 17 SurfaceFlinger requests](https://android.googlesource.com/platform/frameworks/native/+/android-17.0.0_r1/services/surfaceflinger/DisplayHardware/HidlComposerHal.cpp).
+     If that fails, one five-second `lshal list -i -S --types=b --neat` fallback accepts only an exact HIDL 2.x
+     default composer with status `alive`. The init service must still be running. AIDL composer checks stay
+     unchanged. Both paths require a new SurfaceFlinger process and a registered `SurfaceFlinger` service.
+     See the [Galaxy S23 return reports](../docs/s23.md#return-to-one-ui-on-android-17).
    - **`audioserver` restart and Gate C deferral (2026-12-24, host-tested only, not phone-booted):** Gate B
      records the old `audioserver` PID, uses `ctl.restart audioserver` when running (or `ctl.start` when
      stopped) so vendor HAL `onrestart` hooks run, and verifies `init.svc.audioserver=running` with a fresh PID
@@ -532,7 +576,11 @@ What the scripts do (`runtime/scripts/oneios_switch.sh`, `runtime/scripts/oneios
    host ports on Samsung `sec-battery`) and logs the full gadget state when the cable changes or every 30 s when
    different. The watcher reads single-line kernel attributes with shell builtins and shares each full sample
    with that tick's repair checks. Unplugging immediately suspends writes. It takes two consecutive online
-   samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. Online,
+   samples to resume, so a single-sample VBUS bounce never triggers writes or resets the re-arm budget. On a
+   debounced reconnect, the watcher cycles the gadget and stops `adbd` so init creates fresh FunctionFS endpoints.
+   It also detects a configured UDC losing its host while VBUS remains online. The existing repair opt-out applies.
+   A configured UDC or USB `present` also counts as a connection when the charging supply reports offline.
+   Online,
    at most one repair every 21 s. During Android takeover, an `accessory` function in the saved configuration selects
    `adb` alone for the session. If `sys.usb.config` or `sys.usb.state` reports `accessory`, the watcher re-arms the
    gadget through `none` and the session config. This takes Android Auto's Android Open Accessory function out of
@@ -625,10 +673,24 @@ For an unlisted ARM64 phone with a complete identity, OneOS can request
 The app launcher sets `ONEIOS_ENGINE=ikernel`, `ONEIOS_SESSION_MODE=takeover`
 and `ONEIOS_REQUIRE_METAL=1` for this request. Saved engine preferences stay intact.
 The staged switch asks xnuhost for `--host-info` before selecting the engine.
-It requires the prefix `host-info: device=automatic takeover=untested engine=ikernel metal=required `
-and prints `Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
+It accepts `host-info: device=automatic takeover=untested engine=ikernel metal=required `
+or the same prefix with `device=galaxy-s22` or `device=redmagic-11-pro-plus`.
+The named rows use `exact_models` and `requires_metal=true` in `devices.json`.
+OneOS checks the device, SoC, board platform and any required SoC manufacturer,
+then sends the same status and switch arguments as for an automatic profile.
+Their empty `models` lists leave older apps on automatic detection. Updated
+apps limit native image choices to `24C69` and `24B156` and recheck saved
+choices before resuming a download. The switch prints
+`Automatic profile: iKernel with hardware Metal required` when the takeover checks pass.
 OneOS requires that exact line as well as successful preflight. The detached switch checks again,
 records `control/base/require-metal` and passes the requirement to the inner xnuhost.
+
+For a known unsupported device or a confirmed GPU capability failure, the switch emits
+`PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED: <reason>`. Root passes the first 400 characters of
+the reason including the marker to OneOS in `@@RESULT ready 0` or the switch refusal. Keep the marker
+first so truncation cannot turn this into a generic setup failure. OneOS can show **GPU not supported**
+and keep the logs local. A timeout, a missing helper or an unexplained driver failure keeps the regular
+error and reporting path. This uses session ABI 1.
 
 The GPU host must confirm a hardware Metal device before iKernel can start. A missing helper,
 old library, software renderer or missing scanout fails setup. The normal return and battery
@@ -824,7 +886,7 @@ the phone": why there and not in the APK). The fork runs it for one flow at a ti
 ### Native iOS 27.3 update
 
 OneOS reads the installed iKernel build separately from the hosted image.
-The hosted manifest stays on 24B156 after a native upgrade. For a stopped,
+If retained, the hosted manifest stays on 24B156 after a native upgrade. For a stopped,
 standard V54 installation, `status` runs the verified runtime tool's
 `phone ikernel update-v54 --local STAGE --check`. The optional
 `@@RESULT native` record carries one of these values.
@@ -898,3 +960,14 @@ available; do not clear data automatically. After the command exits, run
 `iKernel root ready`. Repair never starts iOS.
 Preparation releases the stage lock on every return, so a follow-up check
 does not need a delay. Concurrent operations still fail with a busy message.
+
+## Native iOS restart and preflight
+
+The session owner advertises restart support with `control/restart-v1`.
+After readiness, exit 3 requests a native relaunch. A host-requested clean
+exit 0 requires a matching `control/restart.PID/ready`. Only the host writes
+this directory. The inner shell mounts replacements read-only in the private
+namespace. A missing child after the bounded handoff triggers normal recovery.
+Preflight batches metadata and SHA-256 checks and requires complete results.
+During return, a stopped SurfaceFlinger needs no old-process grace period.
+Audio startup can overlap display registration. Both readiness checks still apply.

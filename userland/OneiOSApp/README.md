@@ -9,6 +9,13 @@ Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
 [SpringBoard tweak](../ultra-island/README.md) over a local datagram socket and via Darwin notification.
 Use the OneOS Android app to send a diagnostic bundle or share opted-in session history.
 
+In the UIKit companion, open **Logs** during an active iOS session. **Runtime**
+shows the latest host lines and skips stale backlog during busy boots. **iOS errors**
+shows up to 256 recent errors and faults from the local log archive, in UTC.
+If iOS denies access to the archive, the runtime view remains available.
+Pause updates to inspect a line or search within the selected source.
+Copy and Share use only entries matching the current filters.
+
 The native release kit includes this UIKit build. The matching phone tool installs
 it during V54 preparation and restores the two icon filenames declared in the
 app's Info.plist. A first installation updates compatible saved Home Screen
@@ -27,6 +34,24 @@ Both guest app builds use the mint numeral mark on a dark background. The Linux 
 opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog holds the
 1024 px rendering of the same mark and lets iOS derive its appearance variants.
 
+## Apps on native iOS
+
+Build with `oneios-tool build ikernel guest --guest-parts oneios-app,installer`.
+The shipping UIKit app shows **Apps** only in an enabled [jailbreak session](../../docs/jailbreak.md)
+with the matching installer. Choose an IPA from Files or an HTTPS URL, confirm the import and
+open the registered user app from the searchable list. Delete it from the Home Screen.
+The list records successful imports from this tab. Existing standalone installer records are separate.
+The tab adapts [Elijah's work](https://github.com/akshaynexus/OneiOS/pull/632) and retains the
+[TrollStore license](LinuxUIKit/LICENSE.TrollStore). The private inbox and receipt protocol is
+documented in [userland](../../docs/userland.md#install-user-apps).
+
+Run the import tests from the project root after cross-compiling the companion.
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror userland/OneiOSApp/tests/import_test.c -lz -o out/oneios-import-test
+out/oneios-import-test out/ikernel/guest/Applications/OneiOS.app/OneiOS
+```
+
 ## Features
 
 - **Liquid Glass UI**: Uses native Apple iOS 26/27 Liquid Glass APIs (`GlassEffectContainer`, `.glassEffect(...)`, `.glassEffectID(...)`) guarded by `#if compiler(>=6.2)` and `#available(iOS 26.0, *)`, with an adaptive `.ultraThinMaterial` fallback so the project compiles on both Xcode 26/27 SDKs and older SDKs.
@@ -36,7 +61,7 @@ opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog
   - Per-cluster CPU utilization and clocks (`Little cpu0-1`, `Mid cpu2-4`, `Big cpu5-6`, `Prime cpu7`), GPU clock (MHz) and busy %, RAM usage, and swap-out rate (`0 KiB/s`).
   - Hardware bridge status pills: Wi-Fi, Bluetooth, Camera, Audio, GNSS/GPS, Cellular, Brightness/ALS, Haptics, and DT2W/AOD.
   - Subsystem Tools & Reporting card:
-    - Opt-in **Import Saved Wi-Fi Networks** button with confirmation alert (iOS boots cleanly unassociated by default; sends `{"action":"import_wifi"}` over `/private/var/run/oneios/control.sock` with atomic fallback to `/private/var/run/oneios/import_wifi.request`).
+    - The packaged UIKit app supports [Import Saved Wi-Fi](../../docs/userland.md#import-a-saved-wi-fi-network). Select a saved Android network, enter its password if protected and confirm the iOS save. The SwiftUI project uses the older request without a selection UI.
     - **Send Attested Tracker Report** sheet launcher.
   - Return to Android (One UI) action card with confirmation alert, communicating over `/private/var/run/oneios/control.sock` with atomic fallback to `/private/var/run/oneios/return.request`.
   - **Privacy Display (Galaxy S26 Ultra)** switches in the Linux UIKit companion's Overview: **Privacy Display** controls the panel mode and **Maximum Privacy** selects level 1 (maximum) versus level 0 (normal), reading live state from `telemetry.json` and atomically writing `privacy_display.request`; the host writes `/sys/class/lcd/panel/screen_mode` and replies with `privacy_display.response.json`. Both switches remain disabled until the matching reply, a write error or a five-second timeout. The Display footer reports errors. A request still waiting on disk is preserved.
@@ -55,13 +80,13 @@ opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog
   - Persists to `/private/var/mobile/Library/Preferences/com.oneios.island.plist` and posts Darwin notification `org.oneios.island.changed` for live SpringBoard reload.
   - Status readouts for 120 Hz VRR (LTPO), Always-On Display (AOD), and Double-Tap to Wake (DT2W).
 - **Logs & Debug**:
-  - Live tail merging `/private/var/run/oneios/telemetry.json` (`recentLogs`) and `/private/var/run/oneios/recent.log`.
+  - Live tail merging `/private/var/oneios/run/telemetry.json` (`recentLogs`) and `/private/var/oneios/run/recent.log`.
   - Search bar, category filter chips (`All`, `Thermal`, `Display`, `Wi-Fi`, `BT`, `Camera`, `Cellular`, `GPS`), auto-scroll toggle, copy-to-clipboard, and quick **Report** sheet button.
 - **Tracker Reports**:
   - Review the destination and shared fields before sending a report. AirDrop, Dynamic Island and Touch/S Pen start as Untested for manual verification.
   - Sends notes, selected settings and a live snapshot. In OneOS, diagnostic bundles and opt-in performance history have separate sharing controls.
 - **Standalone Fallback**:
-  - When `/private/var/run/oneios/telemetry.json` is absent, automatically falls back to live Mach `host_statistics64` (CPU and RAM), `ProcessInfo.processInfo.thermalState`, `UIDevice.current.batteryLevel`, and `CADisplayLink` measured FPS.
+  - When `/private/var/oneios/run/telemetry.json` is absent, automatically falls back to live Mach `host_statistics64` (CPU and RAM), `ProcessInfo.processInfo.thermalState`, `UIDevice.current.batteryLevel`, and `CADisplayLink` measured FPS.
 
 ## Project Layout
 
@@ -130,13 +155,14 @@ codesign --force --sign - \
 
 | Path | Direction | Purpose |
 |---|---|---|
-| `/private/var/run/oneios/telemetry.json` | Host -> App | Version 1 JSON telemetry snapshot written atomically by `control_link.rs`. |
-| `/private/var/run/oneios/recent.log` | Host -> App | Recent UTF-8 host/guest diagnostic log tail. |
+| `/private/var/oneios/run/telemetry.json` | Host -> App | Version 1 JSON telemetry snapshot written atomically by `control_link.rs`. |
+| `/private/var/oneios/run/recent.log` | Host -> App | Recent UTF-8 host/guest diagnostic log tail. |
 | `/private/var/run/oneios/control.sock` | App -> Host | `AF_UNIX` `SOCK_STREAM` newline-delimited JSON control socket (`return_to_android`, `attest`, `import_wifi`). |
 | `/private/var/run/oneios/return.request` | App -> Host | Atomic plain-text fallback trigger watched by the One UI return watcher. |
 | `/private/var/run/oneios/attest.request` | App -> Host | Atomic JSON fallback request for `oneios-tool` tracker challenge PoW attestation. |
 | `/private/var/run/oneios/attest.response.json` | Host -> App | JSON attestation response (`{ metrics, attestation, fingerprint }`) paired with `attest.request`. |
-| `/private/var/run/oneios/import_wifi.request` | App -> Host | Atomic JSON fallback trigger for opt-in saved Wi-Fi network import. |
+| `/private/var/oneios/run/import_wifi.request` | App -> Host | Atomic UIKit request with `action` set to `import_wifi` and a fresh `request_id`. |
+| `/private/var/oneios/run/import_wifi.response.json` | Host -> App | Matching ID, status and network choices. No passwords. |
 | `/private/var/oneios/run/privacy_display.request` | App -> Host | Atomic JSON request (`action: privacy_display`, optional `enable: true/false`, optional `level: 0/1`, optional `request_id` string) for the S26 Ultra panel privacy mode and level. |
 | `/private/var/oneios/run/privacy_display.response.json` | Host -> App | Result of the last privacy request (`ok`, `enabled`, `mode`, `level`, `message`). Echoes the supplied `request_id` on success or rejection. |
 | `/private/var/oneios/run/pen_button.request` | App -> Host | Atomic JSON request (`action: pen_button`, `mapping`: `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`, `volume_down`, or `mute`, optional `request_id` string) for the S Pen side-button action. |

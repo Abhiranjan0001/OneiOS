@@ -13,6 +13,13 @@ static unsigned oneios_still_port_mask(unsigned sources, unsigned primary, unsig
   return sources & (primary | tele);
 }
 
+// The coordinator gets a tele output only when the device has a tele stream (`stream`) and that stream's
+// port is among the sources (`source`). isBravoVariant alone (`variant`) makes the sink join that output.
+// Where the two disagree the sink aborts with "Output can't be nil".
+static bool oneios_still_lacks_tele(bool variant, bool stream, bool source) {
+  return variant && !(stream && source);
+}
+
 static unsigned oneios_still_port(id name) {
   if ([@"PortTypeBack" isEqual:name]) return STILL_WIDE;
   if ([@"PortTypeBackSuperWide" isEqual:name]) return STILL_ULTRA;
@@ -49,12 +56,58 @@ static NSDictionary *oneios_still_sources(id device, NSDictionary *sources) {
   return selected;
 }
 
+// The device whose tele stream is hidden from the sink being built on this thread.
+static __thread const void *oneios_teleless_device;
+static BOOL (*oneios_original_is_bravo)(id, SEL);
+static id (*oneios_original_bravo_stream)(id, SEL);
+static BOOL oneios_is_bravo(id self, SEL cmd) {
+  return self != (id)oneios_teleless_device && oneios_original_is_bravo(self, cmd);
+}
+static id oneios_bravo_stream(id self, SEL cmd) {
+  return self == (id)oneios_teleless_device ? nil : oneios_original_bravo_stream(self, cmd);
+}
+
+static bool oneios_still_hides_tele(id device, NSDictionary *sources) {
+  if (!oneios_original_is_bravo || !oneios_original_bravo_stream ||
+      ![sources isKindOfClass:[NSDictionary class]] || !sources.count ||
+      ![device isKindOfClass:objc_getClass("BWFigVideoCaptureDevice")]) return false;
+  BOOL variant = oneios_original_is_bravo(device, sel_registerName("isBravoVariant"));
+  id port = oneios_still_get(
+      oneios_original_bravo_stream(device, sel_registerName("bravoTelephotoCaptureStream")), "portType");
+  bool lacks = oneios_still_lacks_tele(variant, port != nil, port && sources[port]);
+  os_log_error(OS_LOG_DEFAULT, "camera-provider still sink: %lu sources, tele device %d, tele port %{public}@: %{public}s",
+               (unsigned long)sources.count, variant, port, lacks ? "single-stream sink" : "unchanged");
+  return lacks;
+}
+
 typedef id (*oneios_sink_init_fn)(id, SEL, id, id, id, id, id, id, id);
 static oneios_sink_init_fn oneios_original_sink_init;
 static id oneios_init_still_sink(id self, SEL cmd, id config, id device, id outputs,
                                   id delegate, id scheduler, id graph, id name) {
-  return oneios_original_sink_init(self, cmd, config, device, oneios_still_sources(device, outputs),
-                                    delegate, scheduler, graph, name);
+  const void *outer = oneios_teleless_device;
+  NSDictionary *sources = oneios_still_sources(device, outputs);
+  oneios_teleless_device = oneios_still_hides_tele(device, sources) ? (const void *)device : NULL;
+  @try {
+    return oneios_original_sink_init(self, cmd, config, device, sources, delegate, scheduler, graph, name);
+  } @finally {
+    oneios_teleless_device = outer;
+  }
+}
+
+static void oneios_install_teleless_device(void) {
+  Class device = objc_getClass("BWFigVideoCaptureDevice");
+  Method variant = class_getInstanceMethod(device, sel_registerName("isBravoVariant"));
+  Method stream = class_getInstanceMethod(device, sel_registerName("bravoTelephotoCaptureStream"));
+  if (!variant || !stream || method_getNumberOfArguments(variant) != 2 || method_getNumberOfArguments(stream) != 2) return;
+  char type[8];
+  method_getReturnType(variant, type, sizeof(type));
+  if (type[0] != 'B' && type[0] != 'c') return;
+  method_getReturnType(stream, type, sizeof(type));
+  if (type[0] != '@') return;
+  oneios_original_is_bravo = (BOOL (*)(id, SEL))method_getImplementation(variant);
+  oneios_original_bravo_stream = (id (*)(id, SEL))method_getImplementation(stream);
+  method_setImplementation(variant, (IMP)oneios_is_bravo);
+  method_setImplementation(stream, (IMP)oneios_bravo_stream);
 }
 
 static void oneios_install_still_sink(void) {
@@ -74,7 +127,9 @@ static void oneios_install_still_sink(void) {
       if (type[0] != '@') return;
     }
     oneios_original_sink_init = (oneios_sink_init_fn)method_getImplementation(m);
-    if (oneios_original_sink_init)
+    if (oneios_original_sink_init) {
+      oneios_install_teleless_device();
       method_setImplementation(m, (IMP)oneios_init_still_sink);
+    }
   }
 }

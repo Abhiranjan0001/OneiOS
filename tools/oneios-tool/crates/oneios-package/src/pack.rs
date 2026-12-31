@@ -393,6 +393,17 @@ fn own_mac_guest_code(dir: &Path, relative: &str, kind: u32, expected_id: Option
     Ok(())
 }
 
+/// A published runtime must contain everything the phone needs for prepare-macos.
+/// The optional input helper is validated when present, just like in a developer package.
+pub fn check_complete_mac_guest(dir: &Path) -> Result<()> {
+    for file in [MAC_GPU_BIN, MAC_AUDIO_BIN, MAC_DNS_BIN] {
+        if !dir.join(file).is_file() {
+            return refused(format!("OneMacOS setup needs {}", dir.join(file).display()));
+        }
+    }
+    check_mac_guest(dir)
+}
+
 /// Validate all present macOS guest bundles in `dir` (`out/ikernel/guest-mac` or `lib/guest-mac`).
 /// Rejects unknown files, partial bundles, wrong platforms, and non-ad-hoc or Apple-signed binaries.
 pub fn check_mac_guest(dir: &Path) -> Result<()> {
@@ -461,8 +472,17 @@ const TAB_S9_PLIST: &str = "lib/guest/TabS9Services.bundle/iDroidAudio.driver/In
 pub const IKERNEL_GUEST: &str = "lib/guest/ikernel/24B156";
 /// New native builds include the Ultra layout helper. Earlier kits can omit it.
 pub const IKERNEL_ISLAND: &str = "usr/local/lib/liboneios-ultra-island.dylib";
+pub const IKERNEL_VPN_AUTH: &str = "usr/local/lib/liboneios-vpn-auth.dylib";
+/// Staged when supplied by the runtime. Only iKernel decides whether to load it in SpringBoard.
+pub const IKERNEL_BOOT_GUARD: &str = "usr/local/lib/liboneios-boot-guard.dylib";
+/// Experimental software passcode. Included only when supplied in the native guest build.
+pub const IKERNEL_PASSCODE: &str = "usr/local/lib/liboneios-passcode.dylib";
+pub const IKERNEL_FACE_ID: &str = "usr/local/lib/liboneios-faceid.dylib";
+pub const IKERNEL_FACE_UNLOCK: &str = "usr/libexec/oneios-faceunlockd";
+pub const IKERNEL_STATUS_BAR: &str = "usr/libexec/idroid-status-bar.dylib";
 /// Camera.app zoom stops shim, automatically prepared only for verified SM-S948 models.
 pub const IKERNEL_CAMERA_ZOOM: &str = "usr/local/lib/liboneios-camera-zoom.dylib";
+pub const IKERNEL_INSTALLER: &str = "usr/libexec/idroid-installd";
 /// The runtime importers accept '-' but not '@'. Only the two UIKit icon names
 /// change between the installed bundle and the transport paths below.
 pub const IKERNEL_APP: &str = "Applications/OneiOS.app";
@@ -498,7 +518,14 @@ pub fn ikernel_guest_files_in(dir: &Path) -> impl Iterator<Item = (&'static str,
     let present = |name| !dir.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
     ikernel_guest_files()
         .chain(present(IKERNEL_ISLAND).then_some((IKERNEL_ISLAND, 0o755)))
+        .chain(present(IKERNEL_VPN_AUTH).then_some((IKERNEL_VPN_AUTH, 0o755)))
+        .chain(present(IKERNEL_BOOT_GUARD).then_some((IKERNEL_BOOT_GUARD, 0o755)))
+        .chain(present(IKERNEL_PASSCODE).then_some((IKERNEL_PASSCODE, 0o755)))
+        .chain(present(IKERNEL_FACE_ID).then_some((IKERNEL_FACE_ID, 0o755)))
+        .chain(present(IKERNEL_FACE_UNLOCK).then_some((IKERNEL_FACE_UNLOCK, 0o755)))
+        .chain(present(IKERNEL_STATUS_BAR).then_some((IKERNEL_STATUS_BAR, 0o755)))
         .chain(present(IKERNEL_CAMERA_ZOOM).then_some((IKERNEL_CAMERA_ZOOM, 0o755)))
+        .chain(present(IKERNEL_INSTALLER).then_some((IKERNEL_INSTALLER, 0o755)))
         .chain(present(IKERNEL_APP).then_some(IKERNEL_APP_FILES).into_iter().flatten())
 }
 
@@ -513,16 +540,36 @@ pub fn check_ikernel_guest_destination(dir: &Path) -> Result<()> {
 }
 
 fn check_guest_layout(dir: &Path, name: fn(&'static str) -> &'static str) -> Result<()> {
+    let present = |path: &'static str| dir.join(name(path)).is_file();
+    if present(IKERNEL_FACE_ID) || present(IKERNEL_FACE_UNLOCK) {
+        if !(present(IKERNEL_FACE_ID) && present(IKERNEL_FACE_UNLOCK) && present(IKERNEL_PASSCODE)) {
+            return refused("Face ID requires the UI library, face daemon and software passcode library".to_owned());
+        }
+    }
     for (member, _) in ikernel_guest_files_in(dir) {
         let relative = name(member);
         let path = dir.join(relative);
         if !path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() > 0) {
             return refused(format!("{}: missing or invalid iKernel guest file", path.display()));
         }
-        if relative == IKERNEL_ISLAND {
+        if relative == IKERNEL_VPN_AUTH {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.VPNAuth")))?;
+        } else if relative == IKERNEL_STATUS_BAR {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.StatusBar")))?;
+        } else if relative == IKERNEL_BOOT_GUARD {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.BootGuard")))?;
+        } else if relative == IKERNEL_PASSCODE {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.Passcode")))?;
+        } else if relative == IKERNEL_FACE_ID {
+            own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.FaceID")))?;
+        } else if relative == IKERNEL_FACE_UNLOCK {
+            own_guest_code(dir, relative, Some((MH_EXECUTE, "org.oneios.FaceUnlock")))?;
+        } else if relative == IKERNEL_ISLAND {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.UltraIsland")))?;
         } else if relative == IKERNEL_CAMERA_ZOOM {
             own_guest_code(dir, relative, Some((MH_DYLIB, "org.oneios.CameraZoom")))?;
+        } else if relative == IKERNEL_INSTALLER {
+            own_guest_code(dir, relative, Some((MH_EXECUTE, "idroid-installd")))?;
         } else if relative == APP_CODE {
             for parent in ["Applications", IKERNEL_APP] {
                 if !dir.join(parent).symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -688,6 +735,7 @@ fn own_guest_code(stage: &Path, relative: &str, native: Option<(u32, &str)>) -> 
         let marker = match id {
             "com.apple.gpsd" => Some("com.apple.gpsd.ikernel"),
             "idroid-dns" => Some("dev.idroid.dns.udp.oneios.v1"),
+            "idroid-installd" => Some("kern.oneios_jailbreak"),
             _ => None,
         };
         if marker.is_some_and(|s| !data.windows(s.len()).any(|w| w == s.as_bytes())) {
@@ -1338,6 +1386,7 @@ mod mac_guest_tests {
         let _ = fs::remove_dir_all(&dir);
         let stage = dir.join("stage");
         let mac = stage.join(MAC_GUEST);
+        assert!(matches!(check_complete_mac_guest(&mac), Err(Stop::Refused(m)) if m.contains(MAC_GPU_BIN)));
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/MacOS")).unwrap();
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/Resources")).unwrap();
         fs::create_dir_all(mac.join(MAC_GPU_BUNDLE).join("Contents/_CodeSignature")).unwrap();
@@ -1359,7 +1408,10 @@ mod mac_guest_tests {
              <key>CFBundleExecutable</key><string>iDroidAudio</string></dict></plist>",
         )
         .unwrap();
+        check_mac_guest(&mac).unwrap();
+        assert!(matches!(check_complete_mac_guest(&mac), Err(Stop::Refused(m)) if m.contains(MAC_DNS_BIN)));
         fs::write(mac.join(MAC_DNS_BIN), signed_macos_macho("idroid-dns", MH_EXECUTE, true)).unwrap();
+        check_complete_mac_guest(&mac).unwrap();
         fs::write(mac.join(MAC_INPUT_BIN), signed_macos_macho("idroid-mac-input", MH_EXECUTE, true)).unwrap();
 
         check(&stage).unwrap();
@@ -1367,6 +1419,7 @@ mod mac_guest_tests {
         // An iOS binary placed under lib/guest-mac must be refused.
         let (ios_dns, _) = oneios_testkit::fixture::signed_macho("idroid-dns", MH_EXECUTE, true, b"ios");
         fs::write(mac.join(MAC_DNS_BIN), ios_dns).unwrap();
+        assert!(matches!(check_complete_mac_guest(&mac), Err(Stop::Refused(m)) if m.contains("not macOS")));
         assert!(matches!(check(&stage), Err(Stop::Refused(m)) if m.contains("not macOS")));
 
         // Restore valid macOS DNS, then add an unexpected file -> refused.

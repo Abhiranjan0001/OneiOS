@@ -1,7 +1,8 @@
 #!/system/bin/sh
+# Native iOS prepares a root-only Wi-Fi network picker before the stage hides Android data.
 # iKernel takeover tries a temporary speaker volume handoff. ONEIOS_AUDIO_HOST_VOLUME=keep disables it.
 # The OneiOS session: One UI's framework stops and xnuhost (XNU as a process,
-# from the OneiOS runtime package) starts with the staged iOS image set.
+# from the OneiOS runtime package) starts with the staged image or a verified native root.
 # docs/oneios.md; the contract with xnuhost is OneiOS's oneos/interface.md
 # (session ABI 1). Modelled on oneos_switch.sh: every refusal comes before the
 # first change, One UI's zygote is stopped and kept stopped, and the way back
@@ -9,9 +10,14 @@
 #
 #   oneios_switch.sh            the session (preflight, stop, start xnuhost)
 #   oneios_switch.sh --check    the preflight only; changes nothing
+# Native iOS can restart after teardown, with optional session-only binaries from phone restart-ios.
 # The first iKernel switch prepares an absent V54 root while One UI still runs.
+# Pending Android label checks get one attempt before the switch repeats preflight.
 # --check only validates an installed root or the inputs for that preparation.
+# An installed 24B156 or 24C69 iKernel root can run after hosted image removal.
+# macOS roots under /data are checked inside the stage that replaces /data at takeover.
 # Automatic phone profiles require iKernel, DRM takeover and hardware Metal.
+# ONEIOS_GPU_UNSUPPORTED identifies a known device or a confirmed Metal requirement failure before takeover.
 #   oneios_switch.sh --inner    (internal) inside the session's mount namespace
 #   oneios_switch.sh --watch    (internal) the watcher that returns to One UI
 #   oneios_switch.sh --keys D TOK        (internal) Volume Up + Volume Down, from device D's events
@@ -20,7 +26,7 @@
 #   oneios_switch.sh --stop-loop X (internal) keeps One UI's zygote (and the takeover's stops) stopped; X: xnuhost, for --prop-wait
 #   oneios_switch.sh --bootui   (internal) the boot screen's stage line, from xnuhost's log
 #   oneios_switch.sh --usb-watch (internal) keeps adb on the USB gadget through the session
-#   oneios_switch.sh --cpu-cap  (internal) the Android takeover's CPU cap (session-mode=takeover only)
+#   oneios_switch.sh --cpu-cap  (internal) takeover CPU cap, including SM-S948B lrp and CPU/GPU junction limits
 #   oneios_switch.sh --takeover-stops (tests only) the Android takeover's stops against a fake phone
 #
 # The session mode (docs/oneios.md, "Android takeover"; OneiOS's oneos/interface.md 4a): session-mode=hosted, the
@@ -81,6 +87,8 @@ SESSION="$STAGE/session"
 CTL="$STAGE/control"
 SELF="$STAGE/oneios_switch.sh"
 ABI=1
+# Capability checked by the app before offering to remove the hosted image.
+ONEIOS_IKERNEL_WITHOUT_IMAGE=1
 APP="${ONEIOS_APP:-0}"
 [ "$APP" = 1 ] || APP=0
 MODE="${1:-session}"
@@ -520,6 +528,11 @@ stage_checks() {
     elif [ -n "${ONEIOS_TEST_XNUHOST:-}" ]; then
         read_host_info "$ONEIOS_TEST_XNUHOST"
     fi
+    # The default engine must see the 20F66 exception on its first selection.
+    # This hint never replaces the full hosted stage checks below.
+    IC="$STAGE/image.conf"
+    I_BUILD=
+    if [ -f "$IC" ] && root_only "$IC"; then I_BUILD=$(conf "$IC" build); fi
     engine_select
     if [ "$ENGINE" = gunyah ]; then
         # Gunyah boots a separate guest disk with its own local preparation.
@@ -534,42 +547,33 @@ stage_checks() {
         I_FORMAT=ikernel-macos I_VERSION=macOS I_BUILD=ikernel
         return 0
     fi
+    if [ "$ENGINE" = ikernel ] && [ "$(takeover_conf ikernel-os)" = macos ] && [ -n "$(takeover_conf ikernel-root)" ]; then
+        refuse "macOS root is unavailable in the session: check ikernel-root or prepare macOS in One UI"
+    fi
+    if [ "$ENGINE" = ikernel ] && [ -d "$STAGE/ikernel-root" ] && hosted_image_absent; then
+        native_ios_stage
+        return 0
+    fi
 
     # The image set: its format must be one this runtime boots.
-    # For engine=ikernel without a hosted image set, read identity from ikernel-root instead.
-    IC="$STAGE/image.conf"
-    IK_ID="$STAGE/ikernel-root/System/Library/Caches/idroid/identity"
-    IK_ONLY=0
-    _eng=${ONEIOS_ENGINE:-}
-    if [ -z "$_eng" ] && [ -f "$STAGE/conf/xnuhost.conf" ]; then
-        _eng=$(grep -E '^[[:space:]]*engine=' "$STAGE/conf/xnuhost.conf" 2>/dev/null | tail -n 1 | sed 's/^[[:space:]]*engine=//' | tr -d ' \t\r')
-    fi
-    if [ "$_eng" = ikernel ] && [ ! -f "$IC" ] && [ -f "$IK_ID" ]; then
-        IK_ONLY=1
-        I_FORMAT=1
-        I_VERSION=$(sed -n 's/^os_version=//p' "$IK_ID" | head -n 1)
-        I_BUILD=$(sed -n 's/^os_build=//p' "$IK_ID" | head -n 1)
-        echo "iOS image: skipped hosted image/ check (engine=ikernel root ${I_VERSION:-?} ${I_BUILD:-?})"
+    checking "Checking staged iOS image…"
+    [ -f "$IC" ] && [ -d "$STAGE/image" ] && [ ! -L "$STAGE/image" ] ||
+        refuse "no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app"
+    root_only "$IC" && root_only "$STAGE/image" || refuse "the staged image set is not root's"
+    I_FORMAT=$(conf "$IC" format)
+    I_VERSION=$(conf "$IC" version)
+    I_BUILD=$(conf "$IC" build)
+    case "$I_FORMAT" in ''|*[!0-9]*) refuse "the image set has no format number (image.conf)" ;; esac
+    case ",$R_FORMATS," in
+        *",$I_FORMAT,"*) ;;
+        *) refuse "the image set is format $I_FORMAT, the runtime ${R_VERSION:-?} boots format(s) ${R_FORMATS:-none}: build the image again or take a matching runtime" ;;
+    esac
+    if [ "$QUICK" = 1 ]; then
+        checking "Checking staged iOS image list…"
     else
-        checking "Checking staged iOS image…"
-        [ -f "$IC" ] && [ -d "$STAGE/image" ] && [ ! -L "$STAGE/image" ] ||
-            refuse "no iOS image set is staged: import the one you built with OneiOS's scripts in the OneOS app"
-        root_only "$IC" && root_only "$STAGE/image" || refuse "the staged image set is not root's"
-        I_FORMAT=$(conf "$IC" format)
-        I_VERSION=$(conf "$IC" version)
-        I_BUILD=$(conf "$IC" build)
-        case "$I_FORMAT" in ''|*[!0-9]*) refuse "the image set has no format number (image.conf)" ;; esac
-        case ",$R_FORMATS," in
-            *",$I_FORMAT,"*) ;;
-            *) refuse "the image set is format $I_FORMAT, the runtime ${R_VERSION:-?} boots format(s) ${R_FORMATS:-none}: build the image again or take a matching runtime" ;;
-        esac
-        if [ "$QUICK" = 1 ]; then
-            checking "Checking staged iOS image list…"
-        else
-            checking "Verifying iOS image hashes…"
-        fi
-        check_list image ids
+        checking "Verifying iOS image hashes…"
     fi
+    check_list image ids
 }
 # <runtime|image> <full|ids>: $STAGE/<kind>.sha256 lists exactly the files of
 # $STAGE/<kind>, each root's. full: every SHA-256 again (the runtime is small).
@@ -592,25 +596,55 @@ check_list() {
         IDS="$STAGE/$kind.ids"
         [ -f "$IDS" ] && root_only "$IDS" || refuse "$kind.ids is missing or not root's: stage the $kind again"
     fi
-    while read -r sum name || [ -n "$sum" ]; do
-        f="$STAGE/$kind/$name"
-        [ -f "$f" ] && [ ! -L "$f" ] || refuse "$kind/$name is missing or a link: stage the $kind again"
-        root_only "$f" || refuse "$kind/$name is not root's or is writable by others"
-        hash=1
-        if [ "$how" != full ]; then
-            want=$(awk -v n="$name" '$2 == n { print $1 }' "$IDS")
-            [ -n "$want" ] && [ "$(file_id "$f")" = "$want" ] ||
-                refuse "$kind/$name changed since it was staged: stage the $kind again"
-            if [ "$how" = quick ]; then hash=0
-            # (awk, not the shell: Android's sh counts in 32 bits, and an image of several GB wraps.)
-            else [ "${ONEIOS_VERIFY_IMAGE:-0}" = 1 ] || awk -v b="$(stat -c %s "$f" 2>/dev/null)" 'BEGIN { exit !(b + 0 < 67108864) }' || hash=0
-            fi
-        fi
-        if [ $hash = 1 ]; then
-            [ "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)" = "$sum" ] ||
-                refuse "$kind/$name does not match its SHA-256: stage the $kind again"
-        fi
-    done < "$SUMS"
+    # Validate names before passing them to xargs. Each batch stays below ARG_MAX.
+    # Compare by path and require complete output, including if a tool fails mid-batch.
+    # No file contents are read until the whole metadata pass succeeds.
+    error=$(
+        cd "$STAGE/$kind" || exit 1
+        names=$(awk '{print $2}' "$SUMS") || exit 1
+        metadata=$(printf '%s\n' "$names" | xargs -n 128 stat -c '%u %A %d:%i:%s:%Y %n' 2>/dev/null) ||
+            { echo "a listed file is missing or unreadable"; exit 1; }
+        selected=$(printf '%s\n' "$metadata" | awk -v owner="$OWNER" -v mode="$how" -v ids="${IDS:-}" \
+            -v all="${ONEIOS_VERIFY_IMAGE:-0}" -v sums="$SUMS" '
+            BEGIN {
+                while ((getline < sums) > 0) expected[$2]=1
+                if (mode != "full") while ((getline < ids) > 0) {
+                    if ($2 in id) id[$2]=""; else id[$2]=$1
+                }
+            }
+            function fail(msg) { print "!" msg; bad=1; exit 1 }
+            {
+                name=$4
+                if (NF!=4 || !(name in expected)) fail("unexpected stat result")
+                delete expected[name]
+                if (substr($2,1,1)!="-") fail(name " is missing or a link")
+                if ($1!=owner || substr($2,6,1)=="w" || substr($2,9,1)=="w")
+                    fail(name " has unsafe ownership or permissions")
+                if (mode!="full" && id[name]!=$3) fail(name " changed since it was staged")
+                split($3,parts,":")
+                if (mode=="full" || (mode!="quick" && (all==1 || parts[3]+0<67108864))) print name
+            }
+            END { if (!bad) for (name in expected) fail(name " is missing") }
+        ') || { printf '%s\n' "$selected" | sed -n 's/^!//p'; exit 1; }
+        [ -n "$selected" ] || exit 0
+        hashes=$(printf '%s\n' "$selected" | xargs -n 128 sha256sum) ||
+            { echo "could not hash staged files"; exit 1; }
+        # Android awk rejects literal newlines in -v values. Feed both lists
+        # through stdin. The validated paths above can never start with '-'.
+        printf '%s\n' "$selected" '--' "$hashes" | awk -v sums="$SUMS" '
+            BEGIN { while ((getline < sums) > 0) sha[$2]=$1 }
+            !reading_hashes && $0=="--" { reading_hashes=1; next }
+            !reading_hashes { need[$0]=1; next }
+            NF!=2 || !($2 in need) || ("x" $1)!=("x" sha[$2]) {
+                print $2 " does not match its SHA-256"; bad=1; exit 1
+            }
+            { delete need[$2] }
+            END {
+                if (!reading_hashes) { print "incomplete hash list"; exit 1 }
+                if (!bad) for (name in need) { print name " was not hashed"; exit 1 }
+            }
+        '
+    ) || refuse "$kind/${error:-cannot verify staged files}: stage the $kind again"
     # Nothing the list does not name (a leftover would be visible to xnuhost): one awk that reads the list once,
     # not one awk for each file.
     extra=$(cd "$STAGE/$kind" && find . ! -type d | sed 's|^\./||' |
@@ -627,7 +661,8 @@ check_list() {
 # Ultra, 2026-11-12; OneiOS docs/hardware.md 7d). These nodes are saved while One
 # UI is whole (clocks_save, into control/base/clocks: node, One UI's value, the
 # session's) and the hardware's range is written once system_server is gone
-# (clocks_tops); the return writes One UI's values back before its zygote starts,
+# (clocks_tops); before its zygote starts, the return releases the floors (and with
+# clocks-top=hardware the ceilings too; clocks-top=oneui writes One UI's saved ceilings back),
 # on every path that stopped One UI, a killed xnuhost's too. The kernel's thermal
 # zones, trips and cooling devices are never written: they, LMh and xnuhost's own
 # thermal step (OneiOS runtime/bridges/thermal) cap the session. Nothing under
@@ -674,7 +709,11 @@ cpufreq_limit_pick() { # <want kHz>: highest frequency in Samsung's cpufreq_tabl
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
-    rm -f "$CTL/base/ikernel-boot-pace"
+    rm -f "$CTL/base/ikernel-boot-pace" "$CTL/base/clocks-release"
+    # What One UI's ceilings read here can be a passing limit (heat, Power saving): scaling_max_freq reads the
+    # effective one. Where the session runs to the hardware's top the return releases them to it as well
+    # (oneios_return.sh, clocks_value); clocks-top=oneui keeps One UI's.
+    [ "$CLOCKS_TOP" != hardware ] || [ "${S26_SOC_POLICY:-0}" = 1 ] || echo 1 > "$CTL/base/clocks-release"
     if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
         echo 1 > "$CTL/base/s26-soc-policy"
     elif [ "${ENGINE:-xnu}" = ikernel ] && [ "${ONEIOS_BOOT_CPU_CAP:-1}" != 0 ]; then
@@ -731,7 +770,7 @@ clocks_save() {
     echo "Clocks of One UI: $(awk '{ printf "%s %s, ", $1, $2 }' "$out" | sed 's/, $//')$pl"
 }
 clocks_tops() {
-    # The mark first: from here the return writes One UI's values back.
+    # The mark first: from here the return restores/releases the clock limits.
     echo "$(date +%s)" > "$CTL/clocks.set"
     rm -f "$CTL/base/s26-cpufreq-limit"
     s26_soc=0
@@ -833,11 +872,15 @@ read_host_info() {
     HOST_RAW=$("$@" 2>&1 </dev/null)
     HOST_RC=$?
     HOST_INFO=$(printf '%s\n' "$HOST_RAW" | grep -m1 '^host-info: ')
-    case "$HOST_INFO" in
-        "host-info: device=automatic takeover=untested engine=ikernel metal=required "*)
-            [ "$HOST_RC" = 0 ] || refuse "automatic profile detection failed"
-            AUTOMATIC=1 ;;
-        "host-info: device=automatic "*) refuse "automatic profiles require a runtime with iKernel and hardware Metal enforcement" ;;
+    # Keep the automatic app handshake and GPU checks when a phone gains a named iKernel-only profile.
+    host_profile=${HOST_INFO#host-info: device=}
+    case "${host_profile%% *}" in
+        automatic|galaxy-s22|redmagic-11-pro-plus)
+            [ "$HOST_RC" = 0 ] || refuse "host profile detection failed"
+            case "${host_profile#* }" in
+                "takeover=untested engine=ikernel metal=required "*) AUTOMATIC=1 ;;
+                *) refuse "these profiles require a runtime with iKernel and hardware Metal enforcement" ;;
+            esac ;;
     esac
 }
 engine_select() {
@@ -894,6 +937,7 @@ engine_pick() {
                 *) refuse "automatic profiles require ikernel-gpu-host=auto" ;;
             esac
             [ "$(takeover_conf gpu)" != 2d ] || refuse "automatic profiles require hardware Metal. Remove gpu=2d"
+            check_known_mali
         fi
     fi
     [ "$ENGINE" != gunyah ] || gunyah_pick
@@ -938,9 +982,75 @@ native_root_failure() { # <exit status> <step>
         END { print substr(reason, 1, 400) }')
     refuse "${native_reason:-iKernel $2 failed (oneios-tool exit $1). Check the staged runtime.}"
 }
-# An image set that passes the hosted checks is not an extracted iKernel
-# filesystem. Check the same guest links/cache the loader will use. Keep the
-# app's status and switch --check paths read-only, including on first install.
+# A partial import, a stale record or a dangling link still needs the hosted checks.
+hosted_image_absent() {
+    for _entry in image image.conf image.ids image.sha256; do
+        [ ! -e "$STAGE/$_entry" ] && [ ! -L "$STAGE/$_entry" ] || return 1
+    done
+}
+
+# Both V54 checks must give one unambiguous status even if the Android linker
+# also warns on stderr. Never invoke update-v54 without --check here.
+native_v54_status() { # <command> <step>
+    native_tool="$STAGE/runtime/bin/oneios-tool"
+    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
+        refuse "iKernel needs the matching runtime's bin/oneios-tool"
+    # Only the switch's first preflight (0) asks about optional label work.
+    # The post-preparation check (1) must still verify the guest after a failed attempt.
+    native_result=$(ONEIOS_NATIVE_PREPARED=${ONEIOS_NATIVE_PREPARED:-0} \
+        "$native_tool" phone ikernel "$1" --local "$STAGE" --check </dev/null 2>&1) ||
+        native_root_failure "$?" "$2"
+    native_result=$(printf '%s\n' "$native_result" | awk '
+        !/^WARNING: linker: / { count++; result = $0 }
+        END { if (count == 1) print result }')
+}
+
+# Only the standard iPhone installation can stand alone. update-v54 checks
+# the stopped session, exchange journal, root, DeviceTree, build and volume
+# markers. Check the sibling disk here too, as for V54 slot selection.
+native_ios_stage() {
+    checking "Checking installed iKernel iOS without a hosted image…"
+    for _dir in runtime/bin ikernel-root disks; do
+        [ -d "$STAGE/$_dir" ] && root_only "$STAGE/$_dir" ||
+            refuse "iKernel needs a root-owned $_dir directory without links or write access by others"
+    done
+    for _dir in config data data/ikernel-scratch; do
+        [ -e "$STAGE/$_dir" ] || [ -L "$STAGE/$_dir" ] || continue
+        [ -d "$STAGE/$_dir" ] && root_only "$STAGE/$_dir" || refuse "unsafe iKernel directory: $_dir"
+    done
+    _conf="$STAGE/config/xnuhost.conf"
+    if [ -e "$_conf" ] || [ -L "$_conf" ]; then
+        [ -f "$_conf" ] && root_only "$_conf" || refuse "unsafe iKernel config/xnuhost.conf"
+    fi
+    [ -z "${ONEIOS_CONFIG:-}" ] && [ "${ONEIOS_GUEST_OS:-ios}" = ios ] ||
+        refuse "without a hosted image, use the installed iOS root and the staged config"
+    case "$(takeover_conf ikernel-os)" in
+        ''|auto|ios) ;;
+        *) refuse "without a hosted image, select iOS or prepare the macOS root" ;;
+    esac
+    case "$(takeover_conf ikernel-root)" in
+        ''|/data/ikernel-root|/data/ikernel-root/) ;;
+        *) refuse "without a hosted image, iOS requires the default iKernel root" ;;
+    esac
+    for _bin in ikernel ikernel-gpuhost; do
+        _exe="$STAGE/runtime/bin/$_bin"
+        [ -f "$_exe" ] && [ -x "$_exe" ] && root_only "$_exe" ||
+            refuse "the installed iKernel root needs staged runtime bin/$_bin"
+    done
+    for _file in ikernel-root/.system-volume ikernel-root/private/var/.data-volume disks/disk0s1; do
+        [ -f "$STAGE/$_file" ] && root_only "$STAGE/$_file" || refuse "missing or unsafe iKernel file: $_file"
+    done
+    [ "$(od -An -tx1 -j32 -N4 "$STAGE/disks/disk0s1" 2>/dev/null | tr -d ' \n')" = 4e585342 ] ||
+        refuse "invalid iKernel APFS disk (disks/disk0s1)"
+    native_v54_status update-v54 "installed build check"
+    case "$native_result" in
+        'iKernel: installed 24B156') I_VERSION=27.2.1 I_BUILD=24B156 ;;
+        'iKernel: installed 24C69') I_VERSION=27.3 I_BUILD=24C69 ;;
+        *) refuse "iKernel did not confirm an installed 24B156 or 24C69 root" ;;
+    esac
+    I_FORMAT=ikernel-ios
+}
+
 # Standalone macOS iKernel root detection: when engine=ikernel and ikernel-root in xnuhost.conf points to an existing
 # macOS root (System/Library/CoreServices/SystemVersion.plist containing <string>macOS</string>), preflight validates
 # the staged runtime (including bin/ikernel and bin/ikernel-gpuhost) and `ikernel --root ... --check-root` without
@@ -951,14 +1061,13 @@ macos_ikernel_root_detect() {
     [ "$ENGINE" = ikernel ] || return 1
     _mr=$(takeover_conf ikernel-root)
     [ -n "$_mr" ] || return 1
+    # --inner replaces /data with the stage. Never approve a host-only
+    # fallback that the loader cannot see after that bind (#648).
+    case "$_mr/" in /data/../*|/data/*/../*) return 1 ;; esac
     case "$_mr" in
         "$STAGE"/*) _mhost="$_mr" ;;
         /data/local/tmp/oneios/*) _mhost="$STAGE/${_mr#/data/local/tmp/oneios/}" ;;
-        /data/*)
-            _stage_path="$STAGE/${_mr#/data/}"
-            if [ -d "$_stage_path" ]; then _mhost="$_stage_path"
-            elif [ -n "$T" ]; then _mhost="$T$_mr"
-            else _mhost="$_mr"; fi ;;
+        /data/*) _mhost="$STAGE/${_mr#/data/}" ;;
         /*)
             if [ -n "$T" ]; then
                 case "$_mr" in "$T"/*) _mhost="$_mr" ;; *) _mhost="$T$_mr" ;; esac
@@ -973,8 +1082,12 @@ macos_ikernel_root_detect() {
     return 0
 }
 native_root_check() {
+    if [ "${I_FORMAT:-}" = ikernel-ios ]; then
+        [ "$ENGINE" = ikernel ] && hosted_image_absent ||
+            refuse "the engine or hosted image changed during iKernel preflight"
+    fi
     [ "$ENGINE" = ikernel ] || return 0
-    if macos_ikernel_root_detect; then
+    if [ "${I_FORMAT:-}" != ikernel-ios ] && macos_ikernel_root_detect; then
         checking "Checking the iKernel macOS guest filesystem…"
         _ik="$STAGE/runtime/bin/ikernel"
         _gh="$STAGE/runtime/bin/ikernel-gpuhost"
@@ -993,19 +1106,19 @@ native_root_check() {
         return 0
     fi
     checking "Checking the iKernel guest filesystem…"
-    native_tool="$STAGE/runtime/bin/oneios-tool"
-    [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
-        refuse "iKernel needs the matching runtime's bin/oneios-tool"
-    native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
-        native_root_failure "$?" "root check"
-    # Android's dynamic linker may warn on stderr even on success. Still
-    # require exactly one status line before allowing preparation or takeover.
-    native_result=$(printf '%s\n' "$native_result" | awk '
-        !/^WARNING: linker: / { count++; result = $0 }
-        END { if (count == 1) print result }')
+    native_v54_status prepare-v54 "root check"
     case "$native_result" in
         'iKernel root ready') ;;
         'iKernel root needs preparation '*)
+            if [ "${I_FORMAT:-}" = ikernel-ios ]; then
+                # Only refreshes reached after the installed root's loader check.
+                case "$native_result" in
+                    'iKernel root needs preparation before takeover (V54 guest update)'|\
+                    'iKernel root needs preparation before takeover (refresh Android labels)'|\
+                    'iKernel root needs preparation before takeover (refresh iOS storage)') ;;
+                    *) refuse "without a hosted image, iKernel requires an existing, verified iOS root" ;;
+                esac
+            fi
             [ "${ONEIOS_NATIVE_PREPARED:-0}" != 1 ] || refuse "iKernel root is still missing after preparation"
             checking "$native_result"
             [ "$MODE" = session ] || return 0
@@ -1013,7 +1126,7 @@ native_root_check() {
             # Stream preparation progress to switch.log. Collect stderr for
             # the same single-line refusal as --check and retain it in full.
             {
-                native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
+                native_result=$(ONEIOS_NATIVE_PREPARED=0 "$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
                 native_status=$?
             } 3>&1
             [ -z "$native_result" ] || printf '%s\n' "$native_result" >&2
@@ -1343,6 +1456,96 @@ inner_cgroup_setup() {
         echo "oneios inner: cpuctl / (uclamp.max $(cat "$T/dev/cpuctl/cpu.uclamp.max" 2>/dev/null || echo -))"
     fi
 }
+# OneOS takes just the first 400 characters of a refusal. Keep the marker first and
+# the Mali tracking advice in that line even with older versions of the app.
+unsupported_metal() {
+    _m_note=""
+    case "$1 $HOST_INFO " in
+        *[Mm][Aa][Ll][Ii][-:[:space:]]*) _m_note=" See OneiOS #549 for Mali support. No new report needed." ;;
+    esac
+    refuse "ONEIOS_GPU_UNSUPPORTED: This GPU does not meet iKernel's hardware Metal requirements. ${1%.}.$_m_note"
+}
+
+# Only automatic profiles require this path. Match the reported model families
+# or exact codenames, never a shared SoC, a driver name or Vulkan 1.3 alone.
+check_known_mali() {
+    # Match OneOS model codes (SM-A346E, A346E/DS, etc.) without matching a
+    # firmware version that happens to start with the same characters.
+    _m_model=${P_MODEL-$(getprop ro.product.model 2>/dev/null)}
+    _m_device=${P_DEVICE-$(getprop ro.product.device 2>/dev/null)}
+    [ -n "$_m_model" ] || _m_model=$(getprop ro.product.vendor.model 2>/dev/null)
+    [ -n "$_m_device" ] || _m_device=$(getprop ro.product.vendor.device 2>/dev/null)
+    _m_id=$(printf '%s\n%s\n' "$_m_model" "$_m_device" | awk '
+        { sub(/^[[:space:]]+/, ""); sub(/[[:space:]]+$/, "") }
+        NR == 1 {
+            model = toupper($0)
+            sub(/^(SAMSUNG )?(SM[-_ ]?)?/, "", model)
+            if (model ~ /^A(075|245)F(\/DSN?)?$/) code = substr(model, 1, 5)
+            else if (model ~ /^[AX][0-9][0-9][0-9]([A-Z]1?|0)?(\/DSN?)?$/) code = substr(model, 1, 4)
+        }
+        NR == 2 { print code ":" tolower($0) }')
+    case "$_m_id" in
+        A346:*|*:a34x)
+            unsupported_metal "Galaxy A34 (Mali-G68 MC4) lacks shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
+        A266:*|*:a26x|X510:*|*:gts9fewifi)
+            unsupported_metal "Mali-G68 lacks shaderInt64 and shaderOutputLayer and allows 512 of the required 1024 workgroup invocations." ;;
+        X115:*|*:gta9|A165:*|*:a16|A175:*|*:a17|A075F:*|*:a07|A245F:*|*:a24)
+            unsupported_metal "This Mali-G57 MC2 driver lacks a required Vulkan feature or compute limit." ;;
+        A336:*|*:a33x)
+            unsupported_metal "Galaxy A33 (Mali-G68) reports Vulkan 1.1. Hardware Metal needs Vulkan 1.3." ;;
+        A155:*|*:a15|*:lagos)
+            unsupported_metal "The Mali driver on this model exposes no compatible hardware Metal device." ;;
+    esac
+}
+
+metal_preflight_failure() {
+    case "$_m_rc" in
+        124) refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal timed out" ;;
+        137|143) refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal was terminated (exit $_m_rc)" ;;
+    esac
+    # Reims logs all rejected candidates at info level, even if a later one
+    # works. Only a failed probe (exit 1) and a concrete requirement count.
+    # Read the entire output before bounding the reason, including on noisy ICDs.
+    _m_reason=$(printf '%s\n' "$_m_out" | awk -v rc="$_m_rc" '
+        {
+            gsub(/[[:cntrl:]\\]/, " ")
+            if (sub(/^.*MTLCreateSystemDefaultDevice: /, "") || /metal2vulkan-runtime refused it \(/) {
+                sub(/^.*metal2vulkan-runtime refused it \(/, "")
+                sub(/\)(; refused .*)?$/, "")
+                sub(/; BelowFloor.*/, "")
+                device = $0
+            }
+        }
+        /^WARNING: linker: / || /^gpu-host: --driver .* not used:/ { next }
+        /not a candidate for the rt platform/ { next }
+        /Could not open module param file/ || /Successfully parsed .*environment variable/ { next }
+        {
+            if (rc == 1 && (/below the runtime\047s floor/ ||
+                    /Vulkan 1\.[012](\.[0-9]+)?(,| is)? below (Vulkan )?1\.3/ ||
+                    /(^|: |; )(it lacks|lacks|missing) (required )?(VkPhysicalDevice[[:alnum:]]*Features\.|shaderInt64|shaderOutputLayer)/ ||
+                    /missing required (Vulkan )?extension VK_/ ||
+                    /maxComputeWorkGroup(Invocations|Size\[[012]\]) [0-9]+, below [0-9]+/)) {
+                sub(/the device is below the runtime\047s floor: it lacks Vulkan /, "Vulkan ")
+                sub(/the device is below the runtime\047s floor: it lacks /, "missing ")
+                gsub(/VkPhysicalDevice[[:alnum:]]*Features\./, "")
+                unsupported = $0
+                exit
+            }
+        }
+        /^gpu-host: hardware Metal unavailable/ { host = $0 }
+        /VK_ERROR_/ && !device { device = $0 }
+        NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
+        END {
+            if (unsupported) print "unsupported " substr(unsupported, 1, 220)
+            else print "error " substr(device ? device : (host ? host : reason), 1, 360)
+        }')
+    case "$_m_reason" in
+        "unsupported "*) unsupported_metal "${_m_reason#unsupported }" ;;
+    esac
+    _m_reason=${_m_reason#error }
+    refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc}"
+}
+
 metal_preflight_check() {
     [ "$AUTOMATIC" = 1 ] || [ "${ONEIOS_REQUIRE_METAL:-0}" = 1 ] || return 0
     _gh="$STAGE/runtime/bin/ikernel-gpuhost"
@@ -1378,15 +1581,10 @@ metal_preflight_check() {
         _m_out=$(ONEIOS_REQUIRE_METAL=1 LD_LIBRARY_PATH="$_ld" $_m_tmo "$_gh" --check-metal </dev/null 2>&1)
         _m_rc=$?
     fi
-    if [ "$_m_rc" != 0 ]; then
-        _m_reason=$(printf '%s\n' "$_m_out" | awk '
-            /^WARNING: linker: / { next }
-            /^gpu-host: --driver .* not used:/ { next }
-            { gsub(/[[:cntrl:]]/, " ") }
-            NF && length(reason) < 360 { reason = reason (reason == "" ? "" : " | ") $0 }
-            END { print substr(reason, 1, 360) }')
-        refuse "hardware Metal preflight failed: ${_m_reason:-ikernel-gpuhost --check-metal exited $_m_rc (GPU does not meet Vulkan 1.3 / metal2vulkan requirements)}"
-    fi
+    [ "$_m_rc" = 0 ] || metal_preflight_failure
+    # A terminated probe can exit 0 through the GPU host SIGTERM handler.
+    printf '%s\n' "$_m_out" | grep -Fxq 'gpu-host: hardware Metal ready' ||
+        refuse "hardware Metal preflight failed: ikernel-gpuhost --check-metal did not confirm readiness"
     _m_gpu=$(printf '%s\n' "$_m_out" | grep -m1 '^reims-vgpu: hardware Metal via Vulkan on ' || true)
     if [ -n "$_m_gpu" ]; then
         echo "Hardware Metal preflight: ok (${_m_gpu#reims-vgpu: })"
@@ -1472,7 +1670,8 @@ takeover_checks() {
 
 # The Android takeover's CPU cap (--cpu-cap) uses two independent readings in tenths of a degree C. The case sensor
 # (Samsung's lrp; the board thermistor where there is none) applies the reversible cap already used by the app's
-# takeover path: 45/47/50 C, with 2 C hysteresis, at 80/65/50 % of each policy's top. The cell
+# takeover path: 45/47/50 C (42/44/46 C on SM-S948B iKernel with lrp), with 2 C hysteresis,
+# at 80/65/50 % of each policy's top. The cell
 # (power_supply/battery/temp) caps at 80 % at 50 C and 60 % at 52 C. At 55 C it requests return to One UI
 # and holds the cap until the session ends. Case levels and battery levels 1-2 recover one step after three
 # readings 2 C below the holding threshold. S26 junction caps recover independently after 24 quarter-second ticks.
@@ -1492,11 +1691,11 @@ cap_battery_level() { # <cell> <margin>, tenths of a degree: LV
     elif [ $cl_b -ge 500 ]; then LV=1
     else LV=0; fi
 }
-cap_case_level() { # <case> <margin>, tenths of a degree: LV; matches app/switcher/assets/oneos_switch.sh
+cap_case_level() { # <case> <margin>, tenths of a degree: LV
     cl_b=$(($1 + $2))
-    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge 500 ]; then LV=3
-    elif [ $cl_b -ge 470 ]; then LV=2
-    elif [ $cl_b -ge 450 ]; then LV=1
+    if [ "$CASE_POLICY" != s25-lrp ] && [ "$cl_b" -ge "$CASE_L3" ]; then LV=3
+    elif [ "$cl_b" -ge "$CASE_L2" ]; then LV=2
+    elif [ "$cl_b" -ge "$CASE_L1" ]; then LV=1
     else LV=0; fi
 }
 cap_pct() { # choose the stricter percentage, battery wins ties
@@ -1677,6 +1876,17 @@ usb_cable() {
             case "$_ac" in ''|0|*[!0-9]*) _ac="" ;; *) cable=1; _ac=" (ac $_ac)" ;; esac ;;
         *) cable=1 ;;
     esac
+    # Samsung's charging supply may report offline even with a configured
+    # USB data connection. The UDC is authoritative for enumeration.
+    if [ "$cable" != 1 ] && [ -n "${CTRL:-}" ]; then
+        usb_udc_state "$CTRL"
+        case "$udc_state" in
+            configured|addressed|default|powered) cable=1; _ac=" (UDC $udc_state)" ;;
+            *)
+                _present=""; IFS= read -r _present 2>/dev/null < "$T/sys/class/power_supply/usb/present" || :
+                case "$_present" in ''|0|*[!0-9]*) ;; *) cable=1; _ac=" (USB present)" ;; esac ;;
+        esac
+    fi
 }
 usb_now() { # full sample, also used by this tick's repair checks
     _uc=$(usb_name "$(getprop sys.usb.controller)")
@@ -1786,7 +1996,7 @@ case "$MODE" in
         csay() { echo "$(date '+%F %T') cpu-cap: $*"; }
         CASE_F="$T/sys/class/power_supply/battery/lrp" CASE_N=lrp
         [ -r "$CASE_F" ] || CASE_F="$T/sys/class/sec/sec-ap-thermistor/temperature" CASE_N=sec-ap-thermistor
-        CASE_POLICY=standard
+        CASE_POLICY=standard CASE_L1=450 CASE_L2=470 CASE_L3=500
         if [ "$(getprop ro.product.model)" = SM-S931B ]; then
             CASE_POLICY=off
             case "$(takeover_conf s25-case-cpu-cap):$(getprop ro.product.device):$(getprop ro.soc.model):$CASE_N" in
@@ -1890,6 +2100,11 @@ case "$MODE" in
         SOC_ON=0 SOC_PCT=100 SOC_LEVEL=0 SOC_ASKED=0 SOC_LOW=0
         if [ -s "$CTL/base/s26-soc-policy" ]; then
             SOC_ON=1
+            # #650: the enclosure stayed above 42 C for minutes below the 70 C junction trip.
+            # Use the thermal bridge's moderate/heavy/trapping case steps only with Samsung lrp.
+            if [ "$CASE_N" = lrp ]; then
+                CASE_POLICY=s26-lrp CASE_L1=420 CASE_L2=440 CASE_L3=460
+            fi
             SOC_ZONES=$(soc_zones)
         fi
         soc_tick() {
@@ -2155,8 +2370,16 @@ case "$MODE" in
             tries=$((tries + 1)); fix=$n
             usay "$1: re-armed (sys.usb.config none, then $CFG; $tries of 2 for this plug-in)$OFF"
             act setprop sys.usb.config none
+            if [ "${2:-}" = restart-adbd ]; then
+                # A running adbd can retain the old FunctionFS endpoints after
+                # unplugging. Stop it before init recreates the ADB function.
+                act setprop ctl.stop adbd
+            fi
             sleep 1
             act setprop sys.usb.config "$CFG"
+            if [ "${2:-}" = restart-adbd ]; then
+                act setprop ctl.start adbd
+            fi
             sleep 2
             usb_binding
             if [ -n "$CTRL" ] && [ -z "$b" ] && usb_ffs_ready; then
@@ -2169,6 +2392,7 @@ case "$MODE" in
         }
         usay "watching every ${EVERY} s: keeps config $CFG, adbd and UDC ${CTRL:-?} (bound '${BOUND}' at the switch), repairs $([ "$REPAIR" = 1 ] && echo on || echo off)"
         last=""; was_cable=-; n=0; fix=-100; plug=0; tries=0; offline=1; online_samples=0; failed_bind=0
+        unplugged=0; reconnect_adbd=0; last_udc=""
         while [ ! -e "$CTL/usb-watch.off" ]; do
             st=""; IFS= read -r st 2>/dev/null < "$CTL/state" || :
             case "$st" in returning|returned|failed) usay "the session is over: the watcher ends"; exit 0 ;; esac
@@ -2184,15 +2408,28 @@ case "$MODE" in
             # (SuperManzDev/oneios-s25u-bringup 109c3bce, thermalsafe4).
             if [ "$cable" != 1 ]; then
                 [ "$offline" = 1 ] || usay "cable is '${cable_raw:-unreadable}': offline immediately; USB repairs suspended"
-                offline=1; online_samples=0
+                unplugged=1
+                offline=1; online_samples=0; last_udc=""
             elif [ "$offline" = 1 ]; then
                 online_samples=$((online_samples + 1))
                 if [ "$online_samples" -ge 2 ]; then
                     offline=0; plug=$n; tries=0; failed_bind=0
+                    if [ "$unplugged" = 1 ]; then reconnect_adbd=1; unplugged=0; fi
                     usay "cable=1 for two samples in a row: online after debounce; USB repairs may resume"
                 else
                     usay "cable=1 once: still offline (1 of 2 samples)"
                 fi
+            fi
+            # Some USB-C reconnects leave VBUS online. Detect the controller
+            # losing its configured host even when the power sensor never falls.
+            if [ "$offline" = 0 ] && [ -n "$CTRL" ]; then
+                usb_udc_state "$CTRL"
+                if [ "$last_udc" = configured ] && [ "$tries" -lt 2 ] && [ $((n - fix)) -ge 7 ]; then
+                    case "$udc_state" in
+                        "not attached"|attached|powered) reconnect_adbd=1 ;;
+                    esac
+                fi
+                last_udc=$udc_state
             fi
             if [ "$offline" = 0 ] && [ $((n - fix)) -ge 7 ]; then
                 if [ "$full" = 0 ]; then
@@ -2200,7 +2437,13 @@ case "$MODE" in
                     adbd=$(getprop init.svc.adbd)
                 fi
                 [ -z "$b" ] || failed_bind=0
-                if [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
+                if [ "$reconnect_adbd" = 1 ]; then
+                    reconnect_adbd=0
+                    usb_rearm_gadget "USB reconnected: restart adbd on fresh FunctionFS endpoints" restart-adbd
+                    if [ "$REPAIR" = 1 ] && [ "$(getprop init.svc.adbd)" != running ]; then
+                        act setprop ctl.start adbd
+                    fi
+                elif [ "$TAKEOVER_USB" = 1 ] && usb_has_accessory "$cfg"; then
                     if [ $tries -lt 2 ]; then
                         usb_rearm_gadget "Android Open Accessory in sys.usb.config '$cfg'"
                     fi
@@ -2398,11 +2641,38 @@ case "$MODE" in
         # xnuhost, so the file holds xnuhost's own pid, as the switch, the watcher and the return expect. It runs in
         # the foreground: a shell without job control starts a background (&) command with SIGINT and SIGQUIT
         # ignored, and xnuhost takes SIGINT as a return and SIGQUIT as its dump.
-        AT="running /data/runtime/$R_XNUHOST"
-        echo "oneios inner: $(date '+%F %T') starting /data/runtime/$R_XNUHOST"
-        /system/bin/sh -c 'echo $$ > /data/session/xnuhost.pid || exit 70; exec "$@"' xnuhost "$@"
-        rc=$?
-        XP=$(cat /data/session/xnuhost.pid 2>/dev/null)
+        restarts=0
+        while :; do
+            AT="running /data/runtime/$R_XNUHOST"
+            echo "oneios inner: $(date '+%F %T') starting /data/runtime/$R_XNUHOST"
+            /system/bin/sh -c 'echo $$ > /data/session/xnuhost.pid || exit 70; exec "$@"' xnuhost "$@"
+            rc=$?
+            XP=$(cat /data/session/xnuhost.pid 2>/dev/null)
+            [ "$ENG" = ikernel ] && [ -f /data/session/ready ] || break
+            case "$XP" in ''|*[!0-9]*) break ;; esac
+            # Only an explicit guest restart (EXIT_RESTART), or a clean stop
+            # requested by the host for this PID. A return always wins.
+            request=/data/control/restart.$XP
+            [ "$rc" = 3 ] || { [ "$rc" = 0 ] && [ -f "$request/ready" ]; } || break
+            [ "$(cat /data/control/state)" = running ] && [ ! -e /data/session/return.request ] || break
+            [ "$restarts" -lt 16 ] || die_inner "restart limit reached"
+            restarts=$((restarts + 1))
+            rm -f /data/session/ready || die_inner "could not reset readiness"
+            if [ -f "$request/ready" ]; then
+                # The host verified and published these private files under the
+                # read-only control bind. Mount only in this session's namespace.
+                for binary in xnuhost ikernel ikernel-gpuhost; do
+                    [ -f "$request/$binary" ] || continue
+                    dest=/data/runtime/bin/$binary
+                    /data/control/busybox mount --bind "$request/$binary" "$dest" &&
+                        /data/control/busybox mount -o remount,bind,ro "$dest" "$dest" ||
+                        die_inner "could not mount session patch for $binary"
+                    echo "oneios inner: session patch applied to $binary"
+                done
+            fi
+            [ "$(cat /data/control/state)" = running ] && [ ! -e /data/session/return.request ] || break
+            echo "oneios inner: restarting native iOS after xnuhost $XP teardown"
+        done
         how=$(end_how "$rc")
         echo "oneios inner: $(date '+%F %T') xnuhost ${XP:-?} ended: $how"
         echo "pid ${XP:-?} $(end_record "$rc")" 2>/dev/null > /data/session/xnuhost.exit
@@ -2652,7 +2922,23 @@ case "$MODE" in
         kd=$2 tok=$3
         KS="$CTL/keys"
         reader_start
-        getevent -lq "$kd" 2>/dev/null | while read -r typ code val rest; do
+        # A removed evdev fd can keep getevent alive in a tight error loop.
+        # Watch the path identity separately so only this device's reader dies.
+        key_stream() {
+            node="$T$kd"
+            identity=$(stat -c '%d:%i' "$node" 2>/dev/null) || return 0
+            getevent -lq "$kd" 2>/dev/null &
+            ge=$!
+            while command kill -0 "$ge" 2>/dev/null; do
+                current=$(stat -c '%d:%i' "$node" 2>/dev/null) || current=
+                [ "$current" = "$identity" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :
+                [ "$cur" = "$tok" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                sleep 1
+            done
+            wait "$ge" 2>/dev/null
+        }
+        key_stream | while read -r typ code val rest; do
             [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ] || reader_end
             case "$code" in KEY_VOLUMEUP) k=up ;; KEY_VOLUMEDOWN) k=down ;; *) continue ;; esac
             # DOWN and UP only (getevent -l's names, or the bare values). The
@@ -2808,6 +3094,8 @@ case "$MODE" in
         esac
         pid=$(cat "$CTL/xnuhost.pid" 2>/dev/null)
         ns=$(cat "$CTL/mntns" 2>/dev/null)
+        inner=$(cat "$CTL/inner.pid" 2>/dev/null)
+        handoff=0
         t=0
         while :; do
             # A return someone else started (the app, adb, the key readers) is
@@ -2819,14 +3107,33 @@ case "$MODE" in
             esac
             [ -e "$SESSION/return.request" ] && SCREEN="A return to One UI was asked for" && go "return asked ($(head -c 200 "$SESSION/return.request" 2>/dev/null))"
             if ! { [ -n "$pid" ] && [ "$(readlink "$P/$pid/ns/mnt" 2>/dev/null)" = "$ns" ]; }; then
+                # session/ is guest-writable. Only adopt the inner shell's own
+                # xnuhost child, in the original namespace. Keep checking returns
+                # and feeding the wakelock during the bounded handoff.
+                if [ -f "$CTL/restart-v1" ] && [ "$handoff" -lt 10 ] &&
+                    [ -n "$inner" ] && [ "$(readlink "$P/$inner/ns/mnt" 2>/dev/null)" = "$ns" ]; then
+                    handoff=$((handoff + 1))
+                    next=$(cat "$SESSION/xnuhost.pid" 2>/dev/null)
+                    case "$next" in ''|*[!0-9]*) next= ;; esac
+                    if [ -n "$next" ] && [ "$next" != "$pid" ] &&
+                        [ "$(readlink "$P/$next/ns/mnt" 2>/dev/null)" = "$ns" ] &&
+                        [ "$(awk '/^PPid:/ {print $2}' "$P/$next/status" 2>/dev/null)" = "$inner" ] &&
+                        [ "$(cat "$P/$next/comm" 2>/dev/null)" = xnuhost ]; then
+                        echo "$next" > "$CTL/xnuhost.pid.tmp" && mv -f "$CTL/xnuhost.pid.tmp" "$CTL/xnuhost.pid" ||
+                            go "cannot record new xnuhost"
+                        echo "watcher: native restart $pid -> $next"
+                        pid=$next handoff=0 t=0
+                    fi
+                else
                 # How it ended (the inner shell's record) and what the host saw of it, before anything else.
                 how=$(end_of "$pid")
                 death_notes "$pid"
                 SCREEN=$(why_ended)
                 [ "$SCREEN" != "xnuhost ended" ] || [ "$how" = "how is not recorded" ] || SCREEN="xnuhost ended: $how"
                 go "xnuhost $pid ended: $how (last log lines: $(tail -n 3 "$SESSION/xnuhost.log" 2>/dev/null | tr '\n' '|' | cut -c1-300))"
+                fi
             fi
-            if [ "$MAX" -gt 0 ] && [ ! -e "$SESSION/ready" ] && [ $t -ge "$MAX" ]; then
+            if [ "$handoff" = 0 ] && [ "$MAX" -gt 0 ] && [ ! -e "$SESSION/ready" ] && [ $t -ge "$MAX" ]; then
                 SCREEN="iOS did not come up within ${MAX} s"
                 go "the guest did not report ready within ${MAX}s"
             fi
@@ -2847,7 +3154,10 @@ if [ -n "$T" ]; then
     stage_checks
     [ -z "$HOST_INFO" ] || echo "Host profile: $HOST_INFO"
     engine_pick
-    [ "$MODE" != --check ] || native_root_check
+    if [ "$MODE" = --check ] || [ "$I_FORMAT" = ikernel-ios ]; then
+        MODE=--check
+        native_root_check
+    fi
     echo "TEST ROOT: stage checks passed (runtime $R_VERSION, xnuhost $R_XNUHOST, image $I_VERSION $I_BUILD format $I_FORMAT); nothing was started"
     exit 0
 fi
@@ -2856,7 +3166,7 @@ command -v sha256sum >/dev/null 2>&1 || refuse "no sha256sum"
 
 # Mainly tested on: the Galaxy S24 Ultra (docs/oneios.md, "Scope"): e3q on an
 # SM8650, the SM-S928 models. The owner (2026-11-16): another phone may try it,
-# told what to expect; nothing here refuses one any more. The Galaxy A56
+# subject to the automatic profile's hardware Metal checks. The Galaxy A56
 # (SM-A566 models, a56x on an s5e8855; docs/oneios.md, "Galaxy A56") has a path
 # of its own: iOS 16.5 (20F66), OneiOS's galaxy-a56 host row. Untested on an A56.
 P_MODEL=$(getprop ro.product.model)
@@ -3115,6 +3425,7 @@ if [ "$SMODE" = takeover ]; then
 fi
 if [ "$ENGINE" = ikernel ]; then
     echo ikernel > "$B/engine" || refuse "could not make $B/engine (the runtime engine)"
+    [ -n "$MACOS_IKERNEL_ROOT" ] || echo 1 > "$CTL/restart-v1"
     if [ "$AUTOMATIC" = 1 ]; then
         echo 1 > "$B/require-metal" || refuse "could not record the automatic profile's Metal requirement"
     fi
@@ -3266,7 +3577,7 @@ if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
     fi
     echo "S26_SOC_BOOT_CLOCKS=VERIFIED"
 fi
-# The Android takeover's CPU cap: case 45/47/50 C, battery 50/52/55 C; only battery level 3 asks for return.
+# The Android takeover's CPU cap: model-specific case policy, battery 50/52/55 C.
 # Not a condition of the session: without it the session runs as a hosted one does (the kernel's trips, xnuhost's
 # thermal step); the return writes One UI's clocks back either way.
 if [ "$SMODE" = takeover ]; then
@@ -3320,6 +3631,18 @@ return_asked && end_for_return "xnuhost was started"
 
 echo "=== [4/5] $(date +%T) Starting xnuhost ==="
 if [ "$ENGINE" = ikernel ]; then screen status "Starting iKernel"; else screen status "Starting xnuhost"; fi
+# xnuhost cannot read One UI's /data once --inner mounts the stage over it.
+# Prepare only picker metadata in the root-only control directory. The control
+# link shares names with iOS only on request. Failure must never prevent a boot.
+rm -f "$CTL/wifi-choices.json"
+if [ "$ENGINE" = ikernel ] && [ -z "$MACOS_IKERNEL_ROOT" ] && [ "${ONEIOS_GUEST_OS:-ios}" = ios ]; then
+    case "$(takeover_conf ikernel-os)" in
+        ''|ios|auto)
+            "$STAGE/runtime/$R_XNUHOST" --prepare-wifi-picker >/dev/null 2>&1 ||
+                echo "Saved Wi-Fi picker unavailable"
+            ;;
+    esac
+fi
 # A new mount namespace made from init's; --inner binds the stage over /data
 # there and execs xnuhost, so the pid it writes is xnuhost's own.
 "$BB" setsid "$BB" unshare -m /system/bin/sh "$SELF" --inner </dev/null >>"$SESSION/xnuhost.log" 2>&1 &

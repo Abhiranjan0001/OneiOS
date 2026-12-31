@@ -28,6 +28,10 @@ Optional, not part of the default `core` build. Two external sources that fit, b
 
 Copy `dropbear` (and the shell it logs into) into the helpers output directory before `oneios-tool image tweaks apply`:
 `services.d/dropbear.conf` starts it on port 2222 (`-R`: host keys made at first use) when the binary is there.
+The build applies `dropbear-pty.patch` to use the slave name returned by `openpty`.
+On native iKernel, Darwin's `ttyname` can return null for a working devpts slave.
+The patched server supports SSH terminal sessions even in that case.
+
 Keys go in `/private/var/root/.ssh/authorized_keys`, which the image build may add to the Data tree.
 Build them explicitly with `oneios-tool build helpers dropbear [OUT_DIR]` (dropbear 2022.83, pubkey-only, fixed shell
 and authorized-keys path) and `oneios-tool build helpers zsh [OUT_DIR]` (the login shell), or build the core helpers

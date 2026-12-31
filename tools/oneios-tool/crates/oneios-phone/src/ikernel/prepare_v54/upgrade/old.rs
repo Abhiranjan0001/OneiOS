@@ -63,19 +63,23 @@ fn transfers(slot: &Path) -> Result<Vec<PathBuf>> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
-fn no_mounts(stage: &Path) -> Result<()> {
-    let stage = stage.to_str().context("stage path")?;
-    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
-    let inside = mounts
+fn has_stage_mount(stage: &str, mounts: &str) -> bool {
+    mounts
         .lines()
         .filter_map(|l| l.split(' ').nth(4))
-        .any(|m| m.strip_prefix(stage).is_some_and(|rest| rest.starts_with('/')));
-    ensure!(!inside, "something is mounted in the OneiOS stage. Restart the phone first");
+        .any(|m| m == stage || m.strip_prefix(stage).is_some_and(|rest| rest.starts_with('/')))
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub(super) fn no_mounts(stage: &Path) -> Result<()> {
+    let stage = stage.to_str().context("stage path")?;
+    let mounts = fs::read_to_string("/proc/self/mountinfo")?;
+    ensure!(!has_stage_mount(stage, &mounts), "something is mounted in the OneiOS stage. Restart the phone first");
     Ok(())
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
-fn no_mounts(_: &Path) -> Result<()> {
+pub(super) fn no_mounts(_: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -176,6 +180,20 @@ mod tests {
     use super::super::super::tests::fixture;
     use super::*;
     use std::os::unix::fs::{symlink, DirBuilderExt};
+
+    #[test]
+    fn detects_mounts_on_or_under_the_stage_only() {
+        let stage = "/data/local/tmp/oneios";
+        let other = format!(
+            "1 0 8:1 / /data rw - ext4 /dev/block/data rw\n\
+             2 1 8:1 {stage} {stage}-backup rw - ext4 /dev/block/data rw\n"
+        );
+        assert!(!has_stage_mount(stage, &other));
+        for suffix in ["", "/ikernel-root/private/var", "/.v54-24C69/root"] {
+            let mounts = format!("{other}3 1 8:1 /src {stage}{suffix} rw - ext4 /dev/block/data rw\n");
+            assert!(has_stage_mount(stage, &mounts), "{stage}{suffix}");
+        }
+    }
 
     fn tree(root: &Path, build: &str) {
         fs::create_dir_all(root.join("System/Library/CoreServices")).unwrap();

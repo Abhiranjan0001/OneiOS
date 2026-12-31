@@ -34,6 +34,17 @@ macro_rules! cam_log {
 /// CLOCK_MONOTONIC in nanoseconds.
 pub use xh_core::time::monotonic_ns;
 
+/// `CLOCK_BOOTTIME` in nanoseconds: the clock of the sensor's shutter timestamps (it keeps counting through suspend,
+/// which `monotonic_ns` does not).
+pub fn boottime_ns() -> u64 {
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: a valid timespec to fill.
+    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+        return 0;
+    }
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 /// CLOCK_MONOTONIC in seconds (camctl's `now()`).
 pub fn now() -> f64 {
     monotonic_ns() as f64 / 1e9

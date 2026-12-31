@@ -33,7 +33,8 @@ pub fn wifi_cmd(args: &[String]) -> Result<()> {
 /// When another `en0` service was primary before this sync, its `Proxies` are copied
 /// to `dev.idroid.en0` so IPMonitor publishes the system proxy for the service
 /// `idroid-dns` exposes. On a first boot before iOS creates `preferences.plist`,
-/// this is a no-op.
+/// this is a no-op. Removal also clears links and service order entries in
+/// inactive sets, even if the global service was already removed.
 pub fn sync_wifi_service(root: &Path, enable: bool) -> Result<()> {
     let path = root.join(SC_PREFS_REL_PATH);
     let raw = match read_file(&path) {
@@ -202,38 +203,28 @@ pub fn sync_wifi_service(root: &Path, enable: bool) -> Result<()> {
                 changed = true;
             }
         }
-        if let Some(net_map) = doc
-            .get_mut("Sets")
-            .and_then(Value::as_dictionary_mut)
-            .and_then(|sets| sets.get_mut(&set_id))
-            .and_then(Value::as_dictionary_mut)
-            .and_then(|set| set.get_mut("Network"))
-            .and_then(Value::as_dictionary_mut)
-        {
-            if let Some(set_svc) = net_map.get_mut("Service").and_then(Value::as_dictionary_mut) {
-                if set_svc.remove(WIFI_SERVICE_ID).is_some() {
-                    changed = true;
-                }
+        // iDroid ccd79e43: the global service may have belonged to several
+        // previously active locations. Never create missing keys on removal.
+        let sets = doc.get_mut("Sets").and_then(Value::as_dictionary_mut).unwrap();
+        for (_, set) in sets.iter_mut() {
+            let Some(network) =
+                set.as_dictionary_mut().and_then(|set| set.get_mut("Network")).and_then(Value::as_dictionary_mut)
+            else {
+                continue;
+            };
+            if let Some(links) = network.get_mut("Service").and_then(Value::as_dictionary_mut) {
+                changed |= links.remove(WIFI_SERVICE_ID).is_some();
             }
-            if let Some(ipv4) = net_map
+            if let Some(Value::Array(order)) = network
                 .get_mut("Global")
                 .and_then(Value::as_dictionary_mut)
                 .and_then(|g| g.get_mut("IPv4"))
                 .and_then(Value::as_dictionary_mut)
+                .and_then(|ipv4| ipv4.get_mut("ServiceOrder"))
             {
-                if let Some(cur_order) = ipv4.get("ServiceOrder").and_then(Value::as_array) {
-                    if !cur_order.is_empty() {
-                        let new_order: Vec<Value> = cur_order
-                            .iter()
-                            .filter(|item| item.as_string() != Some(WIFI_SERVICE_ID))
-                            .cloned()
-                            .collect();
-                        if new_order.len() != cur_order.len() {
-                            ipv4.insert("ServiceOrder".into(), Value::Array(new_order));
-                            changed = true;
-                        }
-                    }
-                }
+                let before = order.len();
+                order.retain(|item| item.as_string() != Some(WIFI_SERVICE_ID));
+                changed |= order.len() != before;
             }
         }
     }
@@ -408,6 +399,63 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(order, &vec![s(EXISTING_ID)]);
+    }
+
+    #[test]
+    fn remove_wifi_service_from_all_locations_including_stale_links() {
+        use std::os::unix::fs::MetadataExt;
+        let location = |wifi: bool| {
+            let mut links = dict([
+                ("vpn", dict([("__LINK__", s("/NetworkServices/vpn"))])),
+                ("real", dict([("__LINK__", s("/NetworkServices/real"))])),
+            ]);
+            let order = if wifi {
+                links.as_dictionary_mut().unwrap().insert(
+                    WIFI_SERVICE_ID.into(),
+                    dict([("__LINK__", s(&format!("/NetworkServices/{WIFI_SERVICE_ID}")))]),
+                );
+                strs(&[WIFI_SERVICE_ID, "vpn", WIFI_SERVICE_ID, "real"])
+            } else {
+                strs(&["vpn", "real"])
+            };
+            dict([(
+                "Network",
+                dict([("Service", links), ("Global", dict([("IPv4", dict([("ServiceOrder", order)]))]))]),
+            )])
+        };
+        let preferences = |current: &str, registered: bool, stale: bool| {
+            let mut services =
+                dict([("real", dict([("Proxies", dict([("HTTPProxy", s("192.0.2.10"))]))])), ("vpn", dict([]))]);
+            if registered {
+                services.as_dictionary_mut().unwrap().insert(WIFI_SERVICE_ID.into(), dict([]));
+            }
+            dict([
+                ("CurrentSet", s(current)),
+                ("NetworkServices", services),
+                ("Sets", dict([("A", location(stale)), ("B", location(registered)), ("broken", s("invalid"))])),
+            ])
+        };
+        for (current, registered) in [("/Sets/B", true), ("/Sets/B", false), ("/Sets/broken", true)] {
+            let root = TempDir::new();
+            let path = root.join(SC_PREFS_REL_PATH);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let original = preferences(current, registered, true);
+            write_plist(&path, &original).unwrap();
+            let before = fs::metadata(&path).unwrap().ino();
+            let remove =
+                || wifi_cmd(&["-root".into(), root.path().to_string_lossy().into_owned(), "-remove".into()]).unwrap();
+            remove();
+            let after = fs::metadata(&path).unwrap().ino();
+            let expected = if current == "/Sets/B" {
+                preferences(current, false, false)
+            } else {
+                assert_eq!(before, after);
+                original
+            };
+            assert_eq!(Value::Dictionary(read_doc(&path)), expected);
+            remove();
+            assert_eq!(after, fs::metadata(&path).unwrap().ino(), "repeated removal rewrote preferences");
+        }
     }
 
     #[test]

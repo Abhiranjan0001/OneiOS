@@ -111,6 +111,95 @@ uint64_t oneios_nac_arm64_find_export(const uint8_t *buf, size_t len, const char
 /* Compute SHA-256 of `data[0..len]` into `out_digest[32]`. */
 void oneios_nac_arm64_sha256(const uint8_t *data, size_t len, uint8_t out_digest[32]);
 
+/* --- Paired macOS 27.0.1 (26A434) FairPlayIOKit + fairplayd Unicorn ARM64 runtime --- */
+
+/* Expected pinned size and SHA-256 of the macOS 27.0.1 (26A434) arm64e fairplayd slice. */
+#define ONEIOS_FAIRPLAY_DAEMON_26A434_SIZE 17389744ULL
+#define ONEIOS_FAIRPLAY_DAEMON_26A434_SHA256 \
+    "1e58d37e9602dd0ca5e24b14762063b6c310248b4d3a94272771d815e4ea1784"
+
+/* Create a paired FairPlayIOKit kext + fairplayd daemon Unicorn ARM64 runtime.
+ * `host_uuid_16` may be NULL to use a deterministic fallback UUID.
+ * Boots FairPlayIOKit (start/setup/init) and fairplayd (+0x332040 until CFRunLoopRun).
+ * Returns 0 on success and writes an opaque handle to `*out`. */
+int oneios_fairplay_rt_create(const uint8_t *fairplayd_image,
+                              size_t fairplayd_len,
+                              const uint8_t *kext_image,
+                              size_t kext_len,
+                              const uint8_t *host_uuid_16,
+                              void **out,
+                              char *err_buf,
+                              size_t err_cap);
+
+/* Destroy a runtime created by `oneios_fairplay_rt_create` (NULL-safe). */
+void oneios_fairplay_rt_destroy(void *rt);
+
+/* Dispatch a Mach RPC request to the resident fairplayd CFMachPort callback.
+ * Allocates `*out_reply` (`*out_reply_len` bytes); free with `oneios_nac_arm64_free_buf`. */
+int oneios_fairplay_rt_mach_rpc(void *rt,
+                                const uint8_t *request,
+                                size_t request_len,
+                                size_t receive_cap,
+                                uint8_t **out_reply,
+                                size_t *out_reply_len,
+                                char *err_buf,
+                                size_t err_cap);
+
+/* Dispatch a serialized "FPME" Mach RPC envelope (supporting complex OOL descriptors)
+ * to the resident fairplayd CFMachPort callback and return an "FPME" reply envelope.
+ * Allocates `*out_env` (`*out_env_len` bytes); free with `oneios_nac_arm64_free_buf`. */
+int oneios_fairplay_rt_mach_rpc_envelope(void *rt,
+                                         const uint8_t *env,
+                                         size_t env_len,
+                                         size_t receive_cap,
+                                         uint8_t **out_env,
+                                         size_t *out_env_len,
+                                         char *err_buf,
+                                         size_t err_cap);
+
+/* Dispatch a serialized "FPXE" XPC dictionary RPC envelope to the resident
+ * fairplayd `com.apple.fairplayd.xpc` listener/peer event handler and return
+ * an "FPXE" reply dictionary envelope. Allocates `*out_env` (`*out_env_len` bytes);
+ * free with `oneios_nac_arm64_free_buf`. */
+int oneios_fairplay_rt_xpc_rpc(void *rt,
+                               const uint8_t *env,
+                               size_t env_len,
+                               uint8_t **out_env,
+                               size_t *out_env_len,
+                               char *err_buf,
+                               size_t err_cap);
+
+/* Copy a concise summary of VFS/IOKit events from the most recent RPC into `out_buf`. */
+size_t oneios_fairplay_rt_last_trace(void *rt, char *out_buf, size_t out_cap);
+
+/* Forward an IOKit struct-method call (e.g. selector 26 with optional indirect buffer)
+ * to the emulated FairPlayIOKit kext. Allocates `*out_buf` and optionally `*out_indirect`;
+ * free non-NULL outputs with `oneios_nac_arm64_free_buf`. */
+int oneios_fairplay_rt_iokit_call(void *rt,
+                                  uint32_t selector,
+                                  const uint8_t *input,
+                                  size_t input_len,
+                                  const uint8_t *indirect,
+                                  size_t indirect_len,
+                                  size_t output_cap,
+                                  uint8_t **out_buf,
+                                  size_t *out_len,
+                                  uint8_t **out_indirect,
+                                  size_t *out_indirect_len,
+                                  int32_t *out_code,
+                                  char *err_buf,
+                                  size_t err_cap);
+
+/* Pure-logic helper: emulate IOAESAccelerator AES-128-CBC (key handle 0x89c, zero key).
+ * `op`: 0 = encrypt, 1 = decrypt. Returns 0 on success. */
+int oneios_fairplay_emulate_ioaes(const uint8_t *src,
+                                  size_t len,
+                                  const uint8_t iv[16],
+                                  uint32_t op,
+                                  const uint8_t key_data[40],
+                                  uint8_t *dst,
+                                  uint8_t out_iv[16]);
+
 #ifdef __cplusplus
 }
 #endif

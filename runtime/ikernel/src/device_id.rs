@@ -172,7 +172,7 @@ fn parse_code(s: &[u8], dst: &mut [u8]) -> bool {
     true
 }
 
-fn parse_uuid(s: &[u8], bytes: &mut [u8; 16], str_out: &mut [u8; 37]) -> bool {
+pub(crate) fn parse_uuid(s: &[u8], bytes: &mut [u8; 16], str_out: &mut [u8; 37]) -> bool {
     if s.len() != 36 {
         return false;
     }

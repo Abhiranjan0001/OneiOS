@@ -36,8 +36,34 @@ pub(super) fn gsi_stopped(adb: &Adb) -> Result<Option<bool>> {
 // Fixed-depth globs only. The shell's -nt is the file-by-file equivalent of find -newer.
 // Only traces contain log entries. Time mappings and UUID string tables can predate the session.
 // adb exec-out does not reliably convey the remote exit status, so require a final success marker.
-fn script(stopped: bool) -> String {
+fn script_with(stopped: bool, min_mtime: Option<u64>, include_uuidtext: bool) -> String {
     let hex = "[0-9A-Fa-f]";
+    let mtime_filter = match min_mtime {
+        Some(ts) => format!(
+            r#"
+        mtime=$(stat -c %Y "$f") || continue
+        [ "$mtime" -ge {ts} ] || continue
+"#
+        ),
+        None => String::new(),
+    };
+    let uuidtext_loop = if include_uuidtext {
+        format!(
+            r#"[ ! -L uuidtext ] || exit 1
+for dir in uuidtext/{pair} uuidtext/dsc; do
+    [ ! -L "$dir" ] && [ -d "$dir" ] || continue
+    if [ "$dir" = uuidtext/dsc ]; then pattern="{uuid}"; else pattern="{tail}"; fi
+    for f in "$dir"/$pattern; do
+        [ ! -L "$f" ] && [ -f "$f" ] && set -- "$@" "$f"
+    done
+done"#,
+            pair = hex.repeat(2),
+            uuid = hex.repeat(32),
+            tail = hex.repeat(30),
+        )
+    } else {
+        String::new()
+    };
     format!(
         r#"
 exec 2>/dev/null
@@ -101,6 +127,9 @@ set --
 [ ! -L diagnostics ] || exit 1
 for dir in diagnostics/Persist diagnostics/Special; do
     [ ! -L "$dir" ] || exit 1
+    dir_newest=""
+    dir_newest_t=0
+    dir_matched=0
     for f in "$dir"/{seq}.tracev3; do
         [ ! -L "$f" ] && [ -f "$f" ] || continue
         case "$pid" in
@@ -109,30 +138,34 @@ for dir in diagnostics/Persist diagnostics/Special; do
                  [ "$modified" -gt "${{span%:*}}" ] && [ "$modified" -lt "${{span#*:}}" ] || continue ;;
             *) [ "$f" -nt "$marker" ] || continue ;;
         esac
+        ft=$(stat -c %Y "$f") || ft=0
+        if [ "$ft" -ge "$dir_newest_t" ]; then dir_newest="$f"; dir_newest_t="$ft"; fi{mtime_filter}
         set -- "$@" "$f"
+        dir_matched=1
     done
+    if [ "$dir_matched" -eq 0 ] && [ -n "$dir_newest" ]; then
+        set -- "$@" "$dir_newest"
+    fi
 done
 [ "$#" -gt 0 ] || {{ echo EMPTY; exit 1; }}
-[ ! -L diagnostics/timesync ] && [ ! -L uuidtext ] || exit 1
+[ ! -L diagnostics/timesync ] || exit 1
 for f in diagnostics/timesync/{seq}.timesync; do
     [ ! -L "$f" ] && [ -f "$f" ] && set -- "$@" "$f"
 done
-for dir in uuidtext/{pair} uuidtext/dsc; do
-    [ ! -L "$dir" ] && [ -d "$dir" ] || continue
-    if [ "$dir" = uuidtext/dsc ]; then pattern="{uuid}"; else pattern="{tail}"; fi
-    for f in "$dir"/$pattern; do
-        [ ! -L "$f" ] && [ -f "$f" ] && set -- "$@" "$f"
-    done
-done
+{uuidtext_loop}
 [ "$#" -le {MAX_FILES} ] && [ "$(session)" = "$pid" ] || exit 1
 echo START
 toybox tar -cf - "$@" && [ "$(session)" = "$pid" ] && echo DONE
 "#,
         seq = hex.repeat(16),
-        pair = hex.repeat(2),
-        uuid = hex.repeat(32),
-        tail = hex.repeat(30)
+        mtime_filter = mtime_filter,
+        uuidtext_loop = uuidtext_loop,
     )
+}
+
+#[cfg(test)]
+fn script(stopped: bool) -> String {
+    script_with(stopped, None, true)
 }
 
 fn member(name: &str) -> Result<bool> {
@@ -221,10 +254,20 @@ fn receive(mut input: impl Read, root: &Path) -> Result<(usize, u64)> {
 }
 
 fn transfer(adb: &Adb, dir: &Path, stopped: bool) -> Result<(usize, u64)> {
+    transfer_with(adb, dir, stopped, None, true)
+}
+
+fn transfer_with(
+    adb: &Adb,
+    dir: &Path,
+    stopped: bool,
+    min_mtime: Option<u64>,
+    include_uuidtext: bool,
+) -> Result<(usize, u64)> {
     let mut child = adb
         .adb()
         .arg("exec-out")
-        .arg(adb.root_cmd(&script(stopped)))
+        .arg(adb.root_cmd(&script_with(stopped, min_mtime, include_uuidtext)))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -259,6 +302,126 @@ pub fn pull(serial: Option<&str>, out: &Path, keep: bool, cache: Option<&Path>, 
 }
 
 pub(super) fn pull_rooted(adb: &Adb, out: &Path, keep: bool, cache: Option<&Path>, stopped: bool) -> Result<()> {
+    pull_with(adb, out, keep, cache, stopped, Decode::EntireBoot)
+}
+
+pub fn pull_apple_account(
+    adb: &Adb,
+    out_dir: &str,
+    since: Option<&str>,
+    stopped: bool,
+    keep: bool,
+    cache: Option<&Path>,
+) -> Result<()> {
+    if let Some(since) = since {
+        oneios_ioslog::parse_time(since).context("invalid --since timestamp")?;
+    }
+    adb.need_root().map_err(|_| anyhow::anyhow!("native log pull requires root"))?;
+    pull_with(adb, Path::new(out_dir), keep, cache, stopped, Decode::AppleAccount { since })
+}
+
+/// Fast native iOS log pull scoped to a recent time window and Apple Music / FairPlay / audio processes.
+/// Transfers recent `.tracev3` files from both `Persist` and `Special` (at least the newest in each) and
+/// caches `uuidtext/` locally per live `session_pid` so repeated benchmark iterations only transfer ~2–5 MiB
+/// instead of ~85+ MiB.
+pub fn pull_music_window(
+    adb: &Adb,
+    out: &Path,
+    min_mtime: u64,
+    since_utc: &str,
+    cache: Option<&Path>,
+    session_pid: Option<&str>,
+) -> Result<(usize, u64)> {
+    oneios_ioslog::parse_time(since_utc).context("invalid --since timestamp")?;
+    if let Some(path) = cache {
+        ensure!(path.is_file(), "--dyld-cache requires a readable local main cache");
+    }
+    adb.need_root().map_err(|_| anyhow::anyhow!("native log pull requires root"))?;
+    DirBuilder::new().recursive(true).mode(0o700).create(out)?;
+    ensure!(!out.is_symlink(), "refusing a symlink output directory");
+    let dir = out.join("native");
+    DirBuilder::new().mode(0o700).create(&dir).context("use a fresh output directory for each music pull")?;
+    let _archive = Archive { dir: dir.clone(), keep: false };
+
+    let uuid_cache_root = session_pid
+        .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        .map(|pid| out.parent().unwrap_or(out).join(".oneios-uuidtext-cache").join(pid));
+    let cached_uuidtext = uuid_cache_root
+        .as_ref()
+        .filter(|root| root.join(".ready").is_file() && root.join("uuidtext").is_dir())
+        .map(|root| root.join("uuidtext"));
+
+    let (traces, bytes) = transfer_with(adb, &dir, false, Some(min_mtime), cached_uuidtext.is_none())?;
+    let db_uuidtext = dir.join("db/uuidtext");
+    if let Some(cached) = cached_uuidtext {
+        let abs = fs::canonicalize(&cached).unwrap_or(cached);
+        std::os::unix::fs::symlink(&abs, &db_uuidtext).context("linking cached uuidtext")?;
+    } else if let Some(cache_root) = uuid_cache_root {
+        if db_uuidtext.is_dir() && DirBuilder::new().recursive(true).mode(0o700).create(&cache_root).is_ok() {
+            let dest = cache_root.join("uuidtext");
+            let _ = fs::remove_dir_all(&dest);
+            if fs::rename(&db_uuidtext, &dest).is_ok() {
+                let _ = private_file(&cache_root.join(".ready"));
+                let abs = fs::canonicalize(&dest).unwrap_or(dest);
+                std::os::unix::fs::symlink(&abs, &db_uuidtext).context("linking populated uuidtext cache")?;
+            }
+        }
+    }
+
+    let mut show = Command::new(std::env::current_exe()?);
+    show.args(["ioslog", "show"]).arg(&dir).args(["--boot", "last", "--since", since_utc]);
+    if let Some(main) = cache {
+        show.arg("--dyld-cache").arg(main);
+    }
+    for proc_name in [
+        "Music",
+        "mediaplaybackd",
+        "lskdP7d",
+        "fairplayd.H2",
+        "itunescloudd",
+        "audiomxd",
+        "adid",
+        "launchd",
+        "mediaremoted",
+    ] {
+        show.arg("--proc").arg(proc_name);
+    }
+    let text = out.join(TEXT_FILE);
+    let file = private_file(&text).context("creating music ioslog.txt")?;
+    let status = show.stdin(Stdio::null()).stdout(file).stderr(Stdio::null()).status()?;
+    if !status.success() {
+        let _ = fs::remove_file(&text);
+        bail!("native ioslog decode failed for music window");
+    }
+    Ok((traces, bytes))
+}
+
+#[derive(Clone, Copy)]
+enum Decode<'a> {
+    EntireBoot,
+    AppleAccount { since: Option<&'a str> },
+}
+
+impl Decode<'_> {
+    fn add_filters(self, show: &mut Command) {
+        if let Self::AppleAccount { since } = self {
+            if let Some(since) = since {
+                show.arg("--since").arg(since);
+            }
+            for process in oneios_ioslog::appleid::ACCOUNT_PROGRAMS.iter().copied().chain([
+                "launchd",
+                "amsengagementd",
+                "storekitd",
+                "oneios-anisetted",
+                "oneios-fairplayd",
+            ]) {
+                show.arg("--proc").arg(process);
+            }
+        }
+    }
+}
+
+fn pull_with(adb: &Adb, out: &Path, keep: bool, cache: Option<&Path>, stopped: bool, decode: Decode<'_>) -> Result<()> {
     if let Some(path) = cache {
         ensure!(path.is_file(), "--dyld-cache requires a readable local main cache");
     }
@@ -283,29 +446,40 @@ pub(super) fn pull_rooted(adb: &Adb, out: &Path, keep: bool, cache: Option<&Path
     if let Some(main) = cache {
         show.arg("--dyld-cache").arg(main);
     }
+    decode.add_filters(&mut show);
     let text = out.join(TEXT_FILE);
     let file = private_file(&text).context("use a fresh output directory for each native pull")?;
     let status = show.stdin(Stdio::null()).stdout(file).stderr(Stdio::null()).status()?;
     if !status.success() || text.metadata()?.len() == 0 {
         fs::remove_file(&text)?;
+        if status.success() && matches!(decode, Decode::AppleAccount { .. }) {
+            bail!("no Apple Account log entries in that window; check --since or allow the guest log to flush");
+        }
         bail!("native ioslog decode failed or produced no entries; check the cache and retry with --keep");
     }
     drop(archive);
     let source = text.to_str().context("non-UTF8 output path")?;
-    for (table, name) in [
-        (oneios_ioslog::health::KINDS, HEALTH_FILE),
-        (oneios_ioslog::keyboard::KEYBOARD, KEYBOARD_FILE),
-        (oneios_ioslog::haptics::HAPTICS, HAPTICS_FILE),
-    ] {
-        let report = oneios_ioslog::health::read_with(table, source, &Default::default(), "last", 3)
-            .map_err(|_| anyhow::anyhow!("could not read native log for {name}"))?;
-        private_file(&out.join(name))?.write_all(report.text(oneios_ioslog::health::TOP, true).as_bytes())?;
+    if matches!(decode, Decode::EntireBoot) {
+        for (table, name) in [
+            (oneios_ioslog::health::KINDS, HEALTH_FILE),
+            (oneios_ioslog::keyboard::KEYBOARD, KEYBOARD_FILE),
+            (oneios_ioslog::haptics::HAPTICS, HAPTICS_FILE),
+        ] {
+            let report = oneios_ioslog::health::read_with(table, source, &Default::default(), "last", 3)
+                .map_err(|_| anyhow::anyhow!("could not read native log for {name}"))?;
+            private_file(&out.join(name))?.write_all(report.text(oneios_ioslog::health::TOP, true).as_bytes())?;
+        }
     }
     let (appleid, json) = oneios_ioslog::appleid::report(&[source.to_string()])
         .map_err(|_| anyhow::anyhow!("could not read native log for {APPLEID_FILE}"))?;
     private_file(&out.join(APPLEID_FILE))?.write_all(appleid.as_bytes())?;
     private_file(&out.join(APPLEID_JSON))?.write_all((serde_json::to_string_pretty(&json)? + "\n").as_bytes())?;
-    println!("pull-log: private ioslog.txt and health, keyboard, haptics and Apple ID reports written");
+    match decode {
+        Decode::EntireBoot => {
+            println!("pull-log: private ioslog.txt and health, keyboard, haptics and Apple ID reports written");
+        }
+        Decode::AppleAccount { .. } => println!("pull-log: private Apple Account log and text/JSON reports written"),
+    }
     println!("pull-log: {}", oneios_ioslog::appleid::stopped_line(&appleid));
     Ok(())
 }
@@ -322,6 +496,30 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("oneios-native-{tag}-{}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&dir).unwrap();
         Archive { dir, keep: false }
+    }
+
+    #[test]
+    fn apple_account_decode_applies_time_and_process_filters_only_when_requested() {
+        let since = "2026-12-29T18:32:01.123Z";
+        let mut show = Command::new("oneios-tool");
+        Decode::EntireBoot.add_filters(&mut show);
+        assert_eq!(show.get_args().count(), 0);
+        Decode::AppleAccount { since: Some(since) }.add_filters(&mut show);
+        let args = show.get_args().map(|arg| arg.to_str().unwrap()).collect::<Vec<_>>();
+        assert_eq!(&args[..2], &["--since", since]);
+        let processes: Vec<_> = args[2..]
+            .chunks_exact(2)
+            .map(|pair| {
+                assert_eq!(pair[0], "--proc");
+                pair[1]
+            })
+            .collect();
+        for required in ["akd", "adid", "appleaccountd", "Preferences", "launchd"] {
+            assert!(processes.contains(&required));
+        }
+        let mut show = Command::new("oneios-tool");
+        Decode::AppleAccount { since: None }.add_filters(&mut show);
+        assert_ne!(show.get_args().next(), Some(std::ffi::OsStr::new("--since")));
     }
 
     #[test]

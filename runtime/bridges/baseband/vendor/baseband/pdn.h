@@ -10,6 +10,7 @@
 // must have joined their readers before destroy. Discovery never owns a PDN.
 typedef struct br_pdn br_pdn;
 br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot);
+br_pdn *br_pdn_create_with_apn(const char *scratch, const char *fallback_apn, bool radio, bool enabled, unsigned slot);
 void br_pdn_destroy(br_pdn *p);
 void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot);
 void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary_slot, bool sole);

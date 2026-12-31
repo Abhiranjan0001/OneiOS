@@ -23,6 +23,13 @@ const UNICORN_HOST_SHA: &str = "ddb196ec82b52e502c18e4a34478bf7b9f61c83c2ebaa95c
 const UNICORN_HOST_WHEEL_SHA: &str = "9d6e6dea140560de4ebd8446661f7ef84a357d428c14a3ef09dacd306ec8c239";
 const UNICORN_WHEEL_URL: &str = "https://files.pythonhosted.org/packages/e7/df/ded5e3684c2d7600b30cc8a7530277b8cb36644a1a9d34cade7ebb45604c/unicorn-2.1.4-cp37-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl";
 const UNICORN_TAR_URL: &str = "https://github.com/unicorn-engine/unicorn/archive/refs/tags/2.1.4.tar.gz";
+/// The AOSKit x86-64 NAC slice `sapd assets fetch --flavor macos` stages into `sapd-home/fp-engines`.
+const NAC_ENGINE_FILES: [&str; 2] = ["AOSKit_x86_64.zlib", "AOSKit_x86_64"];
+
+/// The `sapd-home/fp-engines` directory under a sapd build output.
+fn fp_engines(out: &Path) -> PathBuf {
+    out.join("sapd-home/fp-engines")
+}
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, ValueEnum)]
 pub enum Component {
@@ -38,7 +45,7 @@ pub enum Component {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 pub enum SapdFlavor {
-    /// macOS x86-64 CoreFP SAP engine + AOSKit NAC slice (default; runs end to end).
+    /// macOS x86-64 CoreFP SAP engine + AOSKit NAC slice + arm64 AppleAccount NAC engine (default).
     Macos,
     /// Also stage and verify the Android arm64-v8a CoreFP engines into fp-engines.
     Android,
@@ -79,6 +86,9 @@ pub struct Options {
     /// Pinned hakios injection source revision.
     #[arg(long, default_value = "507298ae")]
     hakios_inject_commit: String,
+    /// Reuse prebuilt signed compatibility shims from this directory instead of compiling them again.
+    #[arg(long)]
+    compat: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -94,6 +104,7 @@ struct SapdBuild<'a> {
     unicorn_tarball: Option<PathBuf>,
     archive: OnceLock<std::result::Result<PathBuf, String>>,
     inject_commit: &'a str,
+    compat: Option<PathBuf>,
 }
 
 impl<'a> SapdBuild<'a> {
@@ -255,9 +266,6 @@ impl<'a> SapdBuild<'a> {
             .args([
                 "-G",
                 "Ninja",
-                "-DCMAKE_AR=/usr/bin/llvm-ar",
-                "-DCMAKE_RANLIB=/usr/bin/llvm-ranlib",
-                "-DCMAKE_INSTALL_NAME_TOOL=/usr/bin/llvm-install-name-tool",
                 "-DCMAKE_BUILD_TYPE=Release",
                 "-DBUILD_SHARED_LIBS=OFF",
                 "-DUNICORN_ARCH=x86;aarch64",
@@ -267,6 +275,9 @@ impl<'a> SapdBuild<'a> {
                 "-DCMAKE_SYSTEM_PROCESSOR=arm64",
                 "-DCMAKE_OSX_ARCHITECTURES=arm64",
             ])
+            .arg(format!("-DCMAKE_AR={}", archive_tool(&ios, "ar")?))
+            .arg(format!("-DCMAKE_RANLIB={}", archive_tool(&ios, "ranlib")?))
+            .arg(format!("-DCMAKE_INSTALL_NAME_TOOL={}", archive_tool(&ios, "install_name_tool")?))
             .arg(format!("-DCMAKE_OSX_SYSROOT={}", ios.sdk.display()))
             .arg(format!("-DCMAKE_OSX_DEPLOYMENT_TARGET={minimum}"))
             .arg(format!("-DCMAKE_C_COMPILER={}", wrappers.join("clang").display()))
@@ -329,6 +340,8 @@ impl<'a> SapdBuild<'a> {
             .env("CC_aarch64_apple_ios", wrappers.join("clang"))
             .env("CARGO_TARGET_AARCH64_APPLE_IOS_LINKER", wrappers.join("clang"))
             .env("SAPD_UNICORN_LIB", unicorn)
+            // Unicorn's minimum: rustc's own default is iOS 10, which has no ___chkstk_darwin.
+            .env("IPHONEOS_DEPLOYMENT_TARGET", std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into()))
             .env("CARGO_BUILD_JOBS", jobs.to_string())
             .args(["build", "--release", "--target", "aarch64-apple-ios", "--manifest-path"])
             .arg(self.root.join("tools/sapd/Cargo.toml"))
@@ -336,10 +349,15 @@ impl<'a> SapdBuild<'a> {
             .arg(jobs.to_string());
         ios.apply(&mut cargo);
         if ios.host != "Darwin" {
-            cargo
-                .env("SDKROOT", &ios.sdk)
-                .env("IPHONEOS_DEPLOYMENT_TARGET", std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into()));
+            cargo.env("SDKROOT", &ios.sdk);
         }
+        // rustc links aarch64-apple-ios (no version suffix) at the 10.0 default,
+        // where libSystem.tbd hides ___chkstk_darwin; name the deployment min so
+        // the linker resolves it (Unicorn's large-frame helpers reference it).
+        let min = std::env::var("UNICORN_IOS_MIN").unwrap_or_else(|_| "16.5".into());
+        cargo
+            .env("IPHONEOS_DEPLOYMENT_TARGET", &min)
+            .env("RUSTFLAGS", format!("-C link-arg=-miphoneos-version-min={min}"));
         checked(&mut cargo, "build iOS sapd")?;
         let built = self.root.join("tools/sapd/target/aarch64-apple-ios/release/sapd");
         if let Some(ldid) = find_ldid(&ios) {
@@ -362,15 +380,37 @@ impl<'a> SapdBuild<'a> {
     fn assets(&self, binary: &Path) -> Result<PathBuf> {
         job::step("sapd verified assets");
         let home = self.out.join("sapd-home");
-        checked(Command::new(binary).arg("assets").arg("fetch").arg(&home), "fetch and verify sapd Apple assets")?;
+        // --flavor macos fetches the four pinned CoreFP files AND the AOSKit x86-64
+        // NAC slice into sapd-home/fp-engines; without --flavor only the four are fetched.
+        android::fetch_macos(binary, &home)?;
         let cache = home.join("Library/Caches/ipatool/sap/apple-assets-v2");
         for name in ["CoreFP", "CommerceKit", "CommerceCore", "CoreFP.icxs"] {
             if !cache.join(name).is_file() {
                 return Err(format!("sapd-build: verified asset cache lacks {} ({})", name, cache.display()).into());
             }
         }
+        let engines = fp_engines(&self.out);
+        if !NAC_ENGINE_FILES.iter().any(|name| engines.join(name).is_file()) {
+            return Err(format!(
+                "sapd-build: verified asset cache lacks the AOSKit x86-64 NAC slice ({})",
+                engines.display()
+            )
+            .into());
+        }
         println!("sapd-build: verified assets: {}", cache.display());
+        println!("sapd-build: verified NAC engine: {}", engines.display());
         Ok(cache)
+    }
+
+    /// Fetch the arm64 `AppleAccount` NAC engine (macOS 27.0.1 26A434) beside AOSKit into
+    /// `sapd-home/fp-engines`; the kit's arm64 AppleAccount handshake prefers it over AOSKit.
+    fn apple_account(&self) -> Result<PathBuf> {
+        job::step("sapd arm64 AppleAccount NAC engine");
+        let engines = fp_engines(&self.out);
+        let opts = oneios_sapd::nac_fetch::Opts { out: engines.clone(), ipsw: None, key_cache: None };
+        let path = oneios_sapd::nac_fetch::fetch(&opts)?;
+        println!("sapd-build: verified arm64 NAC engine: {}", path.display());
+        Ok(path)
     }
 
     fn inject(&self, jobs: usize) -> Result<()> {
@@ -445,7 +485,10 @@ impl<'a> SapdBuild<'a> {
             checked(Command::new(&ldid).arg("-S").arg(library), "sign sapd injection dylib")?;
             copy_artifact(library, &self.out.join("lib").join(library.file_name().unwrap()))?;
         }
-        let compat_dir = build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?;
+        let compat_dir = match &self.compat {
+            Some(dir) => dir.clone(),
+            None => build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?,
+        };
         for name in oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB]) {
             copy_artifact(&compat_dir.join(name), &self.out.join("lib").join(name))?;
         }
@@ -475,7 +518,18 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
         source: "OneiOSAppleID.mm",
         // The iOS-27 clean sign-in/sign-out hooks (GPL-3.0, ported from tiann/iauth) ship in the
         // same AppleID shim; they call thin bridges exported from OneiOSAppleID.mm.
-        extra_sources: &["OneiOSSignInCompat.mm"],
+        // OneiOSGsaIdentity.mm and OneiOSICloudSignIn.mm (MIT, from UniXNU/AppleAuthStore) use the same bridges.
+        // OneiOSFairPlayCompat.mm bridges Apple ID to the on-device oneios-fairplayd (:6968).
+        extra_sources: &[
+            "OneiOSSignInCompat.mm",
+            "OneiOSGsaIdentity.mm",
+            "OneiOSICloudSignIn.mm",
+            "OneiOSSignInAnswer.mm",
+            "OneiOSStoreGuid.mm",
+            "OneiOSStoreMachine.mm",
+            "OneiOSStoreSignIn.mm",
+            "OneiOSFairPlayCompat.mm",
+        ],
         dylib: "liboneios-appleid.dylib",
         identifier: "org.oneios.compat.appleid",
         frameworks: &["CoreFoundation", "Foundation", "Security"],
@@ -705,6 +759,40 @@ exports:
 ...
 ";
 
+/// Arms the Mescal hooks of `inject_mescal.m` when AppleMediaServices loads after the library.
+const MESCAL_LATE_ARM: &str = r#"static void hakios_mescal_init(void);
+static dispatch_queue_t mescal_arm_queue;
+static _Atomic bool mescal_arm_queued;
+
+static void
+mescal_arm(__unused void *context)
+{
+	mescal_arm_queued = false;
+	if (!ours && (objc_getClass("AMSMescalSession") != Nil || objc_getClass("AMSMescal") != Nil ||
+	    objc_getClass("AMSMescalFairPlay") != Nil)) {
+		hakios_mescal_init();
+	}
+}
+
+static void
+mescal_objc_image_loaded(__unused const struct mach_header *header)
+{
+	if (!ours && !atomic_exchange(&mescal_arm_queued, true)) {
+		dispatch_async_f(mescal_arm_queue, NULL, mescal_arm);
+	}
+}
+
+static void
+mescal_arm_when_loaded(void)
+{
+	if (mescal_arm_queue == NULL) {
+		mescal_arm_queue = dispatch_queue_create("org.oneios.mescal.arm", DISPATCH_QUEUE_SERIAL);
+		objc_addLoadImageFunc(mescal_objc_image_loaded);
+	}
+}
+
+"#;
+
 /// Stage OneiOS compile-time fixes onto the fetched hakios `inject_mescal.m`:
 /// 1. Mirror `say()` to `os_log` and cache `/dev/console` `EPERM`/`EACCES` so sandboxed apps
 ///    (Weather, App Store, Music) record `hakios: mescal:` in `ioslog.txt` without spamming
@@ -721,7 +809,8 @@ exports:
 /// 4. Fix `new_fp_initType` / `old_fp_initType` (`-[AMSMescalFairPlay initWithMescalType:logKey:error:]`):
 ///    `mescalType` is an `NSInteger` (typically 1), not `id`, and `-init...` under `-fobjc-arc`
 ///    requires `ns_consumed` + `ns_returns_retained`.
-/// 5. Hook `AppleMediaServices` from `pat_image_added` too if a process loads AMS after the constructor.
+/// 5. Arm the hooks later ([`MESCAL_LATE_ARM`]) if a process loads AMS after the constructor (accountsd does, with
+///    its first sign-in).
 fn stage_mescal_source(path: &Path) -> Result<()> {
     let mut text = fs::read_to_string(path)?;
     let include_target = "#include <unistd.h>";
@@ -730,7 +819,7 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
     }
     text = text.replacen(
         include_target,
-        "#include <errno.h>\n#include <os/log.h>\n#include <pthread.h>\n#include <sys/time.h>\n#include <unistd.h>",
+        "#include <errno.h>\n#include <os/log.h>\n#include <pthread.h>\n#include <stdatomic.h>\n#include <sys/time.h>\n#include <unistd.h>",
         1,
     );
     let say_old = concat!(
@@ -1087,45 +1176,20 @@ fn stage_mescal_source(path: &Path) -> Result<()> {
         return Err("sapd-build: inject_mescal.m missing expected old_fp_initType cast".into());
     }
     text = text.replacen(fp_init_cast_old, "old_fp_initType = (oneios_fp_init_fn_t)method_getImplementation(im);", 1);
-    let pat_decl = "static void\npat_image_added(";
-    if !text.contains(pat_decl) {
-        return Err("sapd-build: inject_mescal.m missing pat_image_added".into());
+    // accountsd loads AppleMediaServices long after this library, as a plug-in of the first store sign-in. dyld's
+    // add-image callback is too early for it (objc has not registered the classes yet), so the late arming hangs on
+    // objc's own load-image callback. That one runs under objc's runtime lock: it only queues the lookup, which then
+    // waits for the lock. The queue is serial, so the hooks are installed once.
+    let constructor = "__attribute__((constructor))\nstatic void\nhakios_mescal_init(void)\n{\n";
+    if !text.contains(constructor) {
+        return Err("sapd-build: inject_mescal.m missing hakios_mescal_init constructor".into());
     }
-    text = text.replacen(pat_decl, "static void hakios_mescal_init(void);\n\nstatic void\npat_image_added(", 1);
-    let pat_guard = "\tif (pat_hooked || header == NULL || header->magic != MH_MAGIC_64) {";
-    if !text.contains(pat_guard) {
-        return Err("sapd-build: inject_mescal.m missing pat_image_added guard".into());
-    }
-    text =
-        text.replacen(pat_guard, "\tif ((pat_hooked && ours) || header == NULL || header->magic != MH_MAGIC_64) {", 1);
-    let pat_check =
-        "\tif (base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}";
-    if !text.contains(pat_check) {
-        return Err("sapd-build: inject_mescal.m missing NetworkServiceProxy check".into());
-    }
-    text = text.replacen(
-        pat_check,
-        "\tif (!pat_hooked && base != NULL && strcmp(base + 1, \"NetworkServiceProxy\") == 0) {\n\t\thook_pat_fetcher();\n\t}\n\tif (!ours && base != NULL && strcmp(base + 1, \"AppleMediaServices\") == 0) {\n\t\thakios_mescal_init();\n\t}",
-        1,
-    );
-    let end_register = "\t_dyld_register_func_for_add_image(pat_image_added);";
-    if !text.contains(end_register) {
-        return Err("sapd-build: inject_mescal.m missing pat_image_added registration".into());
-    }
-    text = text.replacen(
-        end_register,
-        "\tif (!image_cb_registered) {\n\t\timage_cb_registered = true;\n\t\t_dyld_register_func_for_add_image(pat_image_added);\n\t}",
-        1,
-    );
+    text = text.replacen(constructor, &format!("{MESCAL_LATE_ARM}{constructor}"), 1);
     let early_return = "\tif (!ours) {\n\t\treturn;\n\t}";
     if !text.contains(early_return) {
         return Err("sapd-build: inject_mescal.m missing early !ours return".into());
     }
-    text = text.replacen(
-        early_return,
-        "\tstatic bool image_cb_registered;\n\tif (!ours) {\n\t\tif (!image_cb_registered) {\n\t\t\timage_cb_registered = true;\n\t\t\t_dyld_register_func_for_add_image(pat_image_added);\n\t\t}\n\t\treturn;\n\t}",
-        1,
-    );
+    text = text.replacen(early_return, "\tif (!ours) {\n\t\tmescal_arm_when_loaded();\n\t\treturn;\n\t}", 1);
     fs::write(path, text)?;
     Ok(())
 }
@@ -1145,6 +1209,7 @@ pub fn full_kit(root: &Path, out: Option<PathBuf>) -> Result<PathBuf> {
         unicorn_tarball: std::env::var_os("UNICORN_TARBALL").map(PathBuf::from),
         unicorn_src: std::env::var_os("UNICORN_SRC").map(PathBuf::from),
         hakios_inject_commit: std::env::var("HAKIOS_INJECT_COMMIT").unwrap_or_else(|_| "507298ae".into()),
+        compat: None,
     };
     build(root, &options)
 }
@@ -1195,6 +1260,7 @@ pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
             .or_else(|| std::env::var_os("UNICORN_TARBALL").map(PathBuf::from)),
         archive: OnceLock::new(),
         inject_commit: &options.hakios_inject_commit,
+        compat: options.compat.clone(),
     };
     let host_lane = selected.contains(&Component::Host) || selected.contains(&Component::Assets);
     let ios_lane = selected.contains(&Component::Ios);
@@ -1220,13 +1286,13 @@ pub fn build(root: &Path, options: &Options) -> Result<PathBuf> {
         let jobs = lane_jobs(0);
         let binary = build.host_binary(selected.contains(&Component::Host), jobs)?;
         if selected.contains(&Component::Assets) {
+            // The signer is mandatory and both NAC engines are on by default: assets()
+            // fetches the CoreFP files plus the AOSKit x86-64 slice, and apple_account()
+            // fetches the arm64 AppleAccount engine beside it into fp-engines.
             build.assets(&binary)?;
-            // The signer is mandatory and its NAC engine is on by default, so the
-            // AOSKit slice is fetched beside the four CoreFP files (cache reused).
-            let home = build.out.join("sapd-home");
-            android::fetch_macos(&binary, &home)?;
+            build.apple_account()?;
             if matches!(options.flavor, SapdFlavor::Android) {
-                android::fetch_android(&home.join("fp-engines"), android::DEFAULT_APK_URL, &[])?;
+                android::fetch_android(&fp_engines(&build.out), android::DEFAULT_APK_URL, &[])?;
             }
         }
         Ok(selected.contains(&Component::Host).then_some(binary))
@@ -1304,6 +1370,17 @@ where
     })
 }
 
+/// The iOS archive tool `name`: Xcode's on macOS, LLVM's on Linux.
+fn archive_tool(ios: &IosEnv, name: &str) -> Result<String> {
+    if ios.host == "Darwin" {
+        return super::output_text(
+            Command::new("xcrun").args(["--sdk", "iphoneos", "--find", name]),
+            &format!("find {name}"),
+        );
+    }
+    Ok(format!("/usr/bin/llvm-{}", name.replace('_', "-")))
+}
+
 fn require_tool(name: &str) -> Result<PathBuf> {
     find_tool(name).ok_or_else(|| format!("sapd-build: no {name} in PATH").into())
 }
@@ -1376,7 +1453,22 @@ mod tests {
             unicorn_tarball: Some(root.join("out/unicorn.tar.gz")),
             archive: OnceLock::new(),
             inject_commit: "",
+            compat: None,
         }
+    }
+
+    #[test]
+    fn nac_engines_share_the_sapd_home_fp_engines_directory() {
+        let out = Path::new("/tmp/sapd-out");
+        let engines = fp_engines(out);
+        assert_eq!(engines, out.join("sapd-home/fp-engines"));
+        for rel in [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL] {
+            assert_eq!(out.join(rel).parent(), Some(engines.as_path()), "{rel}");
+        }
+        assert_eq!(oneios_sapd::AOSKIT_ZLIB_REL, "sapd-home/fp-engines/AOSKit_x86_64.zlib");
+        assert_eq!(oneios_sapd::APPLE_ACCOUNT_REL, "sapd-home/fp-engines/AppleAccount_26A434");
+        assert!(NAC_ENGINE_FILES.contains(&"AOSKit_x86_64.zlib"));
+        assert!(COMPAT_SPECS[0].extra_sources.contains(&"OneiOSFairPlayCompat.mm"));
     }
 
     #[test]

@@ -413,14 +413,7 @@ impl Cycle<'_> {
                     self.say(&format!("app: oneios-tool app build && app install ({} {}) of {at}", v.name, v.code));
                     if !self.dry {
                         app::build(&fork, false)?;
-                        app::install(
-                            Some(&fork),
-                            self.a.serial.as_deref(),
-                            None,
-                            None,
-                            "akshaynexus/OneOS",
-                            Path::new("out/app"),
-                        )?;
+                        app::install(Some(&fork), self.a.serial.as_deref(), None, None, None, Path::new("out/app"))?;
                     }
                 } else {
                     self.say(&format!("app: the source is {} (versionCode {}) in {at}; the stage step compares it with the installed app (--force app builds and installs it)", v.name, v.code));
@@ -560,8 +553,8 @@ impl Cycle<'_> {
             after.get("conf:version").map(String::as_str).unwrap_or("?")
         ));
         println!("  the phone's sums are the local files' (sums.txt)");
-        if let Ok(Some((code, name))) = phone::installed_app(adb, phone::APP_ID) {
-            self.notes.push(format!("app installed: {name} (versionCode {code})"));
+        if let Ok(Some((id, code, name))) = phone::installed_manager(adb) {
+            self.notes.push(format!("app installed: {name} (versionCode {code}) {id}"));
         }
         Ok(())
     }

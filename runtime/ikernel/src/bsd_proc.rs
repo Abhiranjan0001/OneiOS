@@ -15,6 +15,27 @@ use crate::proc;
 use crate::trap::{Ctx, Sys};
 use crate::{bsd_fs, bsd_net, memobj, vm};
 
+pub(crate) fn proc_number(name: &[u8]) -> Option<c_int> {
+    if name.is_empty() {
+        return None;
+    }
+    name.iter().try_fold(0i32, |v, &b| {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        v.checked_mul(10)?.checked_add(i32::from(b - b'0'))
+    })
+}
+
+#[test]
+fn proc_number_accepts_only_complete_nonnegative_decimal_ids() {
+    for name in [b"".as_slice(), b"+1", b"-1", b"1a", b" 2", b"2147483648", b"99999999999999999"] {
+        assert_eq!(proc_number(name), None);
+    }
+    assert_eq!(proc_number(b"0"), Some(0));
+    assert_eq!(proc_number(b"2147483647"), Some(i32::MAX));
+}
+
 fn exe_name(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|&b| b == b'/') {
         Some(s) => &path[s + 1..],
@@ -36,16 +57,135 @@ fn copy_out(buf: u64, cap: u64, src: &[u8]) -> Sys {
     Sys::ok(len as u64)
 }
 
-/// strncpy(dst, src, n) into a zeroed buffer.
-fn strncpy(dst: &mut [u8], src: &[u8]) {
-    let n = src.len().min(dst.len());
+fn proc_name(dst: &mut [u8], src: &[u8]) {
+    let n = src.len().min(dst.len().saturating_sub(1));
     dst[..n].copy_from_slice(&src[..n]);
+    dst[n..].fill(0);
+}
+
+#[test]
+fn proc_name_terminates_both_info_widths() {
+    for len in [16, 32] {
+        let mut buf = [0xff; 32];
+        for n in [0, len - 1, len, len + 1] {
+            proc_name(&mut buf[..len], &[b'a'; 33][..n]);
+            assert_eq!(buf[..len].iter().position(|&b| b == 0), Some(n.min(len - 1)));
+        }
+    }
 }
 
 fn put_u32s(b: &mut [u8], v: &[u32]) {
     for (i, x) in v.iter().enumerate() {
         b[i * 4..i * 4 + 4].copy_from_slice(&x.to_ne_bytes());
     }
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TaskCounters {
+    resident: u64,
+    user: u64,
+    system: u64,
+    faults: u32,
+    pageins: u32,
+    threads: i32,
+}
+
+fn mach_ticks(ticks: u64, hz: u64) -> u64 {
+    let scaled = u128::from(ticks) * u128::from(crate::commpage::kFrequency);
+    scaled.checked_div(u128::from(hz)).unwrap_or(0).min(u128::from(u64::MAX)) as u64
+}
+
+// Linux /proc/PID/stat fields are numbered from 1. The comm field may
+// contain spaces, newlines, non-UTF-8 bytes and closing parentheses.
+fn parse_task_stat(line: &[u8], hz: u64, page_size: u64) -> Option<TaskCounters> {
+    let end = line.iter().rposition(|&c| c == b')')?;
+    let tail = core::str::from_utf8(&line[end + 1..]).ok()?.strip_suffix('\n')?;
+    if tail.contains(['\r', '\n']) {
+        return None;
+    }
+    let mut tokens = tail.split_ascii_whitespace();
+    let mut field = [""; 25];
+    for f in &mut field[3..] {
+        *f = tokens.next()?;
+        if f.starts_with('+') {
+            return None;
+        }
+    }
+    let minor = field[10].parse::<u64>().ok()?;
+    let major = field[12].parse::<u64>().ok()?;
+    let user = field[14].parse::<u64>().ok()?;
+    let system = field[15].parse::<u64>().ok()?;
+    let threads = field[20].parse::<i64>().ok()?;
+    // Validate the Linux virtual size, but never expose its PROT_NONE reservation.
+    field[23].parse::<u64>().ok()?;
+    let pages = field[24].parse::<i64>().ok()?;
+    Some(TaskCounters {
+        resident: (pages.max(0) as u64).saturating_mul(page_size),
+        user: mach_ticks(user, hz),
+        system: mach_ticks(system, hz),
+        // Darwin exports the low 32 bits of these monotonically increasing counts.
+        faults: (minor as u32).wrapping_add(major as u32),
+        pageins: major as u32,
+        threads: threads.clamp(0, i64::from(i32::MAX)) as i32,
+    })
+}
+
+fn task_counters(host: i32) -> Option<TaskCounters> {
+    use std::io::Read;
+    if host <= 0 {
+        return None;
+    }
+    // SAFETY: sysconf takes no pointers.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+    if hz <= 0 {
+        return None;
+    }
+    let mut f = std::fs::File::open(format!("/proc/{host}/stat")).ok()?;
+    let mut line = [0; 1024];
+    let n = loop {
+        match f.read(&mut line) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => break result.ok()?,
+        }
+    };
+    parse_task_stat(&line[..n], hz as u64, vm::host_page())
+}
+
+fn guest_virtual_size(host: i32, local: bool) -> u64 {
+    if local {
+        return vm::mapped_bytes();
+    }
+    let maps = std::ffi::CString::new(format!("/proc/{host}/maps")).unwrap();
+    let mut total = 0u64;
+    let top = vm::guest_hi();
+    memobj::visit_maps_in(&maps, vm::kGuestLo, |lo, hi, _, prot, _, _| {
+        if lo >= top {
+            return false;
+        }
+        if prot != libc::PROT_NONE {
+            total += hi.min(top).saturating_sub(lo.max(vm::kGuestLo));
+        }
+        true
+    });
+    total
+}
+
+fn task_info(host: i32, local: bool) -> [u8; 96] {
+    // Preserve the old sizes when procfs is unavailable or a record is incomplete.
+    let mut b = [0; 96];
+    let mut virtual_size = 1u64 << 32;
+    let mut resident = 64u64 << 20;
+    if let Some(stat) = task_counters(host) {
+        resident = stat.resident;
+        virtual_size = guest_virtual_size(host, local).max(resident);
+        b[16..24].copy_from_slice(&stat.user.to_ne_bytes());
+        b[24..32].copy_from_slice(&stat.system.to_ne_bytes());
+        put_u32s(&mut b[52..60], &[stat.faults, stat.pageins]);
+        b[84..88].copy_from_slice(&stat.threads.to_ne_bytes());
+    }
+    b[..8].copy_from_slice(&virtual_size.to_ne_bytes());
+    b[8..16].copy_from_slice(&resident.to_ne_bytes());
+    b
 }
 
 /// Darwin proc_uniqidentifierinfo, also the tail of proc_bsdinfowithuniqid.
@@ -123,11 +263,8 @@ fn visible_fd_count_for_host_pid(target: i32, caller: i32, hp: c_int) -> u32 {
             if ent.is_null() {
                 break;
             }
-            let first = (*ent).d_name[0] as u8;
-            if !first.is_ascii_digit() {
-                continue;
-            }
-            let fd = libc::atoi((*ent).d_name.as_ptr());
+            let name = core::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+            let Some(fd) = proc_number(name.to_bytes()) else { continue };
             if !is_hidden_fd(target, caller, fd, skip) {
                 count = count.saturating_add(1);
             }
@@ -317,6 +454,14 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
     let buf = a[4];
     let cap = a[5];
     match call {
+        15 => {
+            // PROC_INFO_CALL_SET_DYLD_IMAGES: dyld replaces the disk anchor after entering the cache.
+            if pid != proc::self_pid() || cap > u32::MAX as u64 || !proc::register_dyld_info(buf, cap) {
+                Sys::fail(d::EINVAL_)
+            } else {
+                Sys::ok(0)
+            }
+        }
         1 => {
             // LISTPIDS
             if buf == 0 {
@@ -371,11 +516,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                             if ent.is_null() {
                                 break;
                             }
-                            let first = (*ent).d_name[0] as u8;
-                            if !first.is_ascii_digit() {
-                                continue;
-                            }
-                            let fd = libc::atoi((*ent).d_name.as_ptr());
+                            let name = core::ffi::CStr::from_ptr((*ent).d_name.as_ptr());
+                            let Some(fd) = proc_number(name.to_bytes()) else { continue };
                             if is_hidden_fd(pid, caller, fd, skip) {
                                 continue;
                             }
@@ -419,8 +561,8 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                         0,
                     ];
                     put_u32s(&mut b[..48], &v);
-                    strncpy(&mut b[48..64], exe_name(tpath));
-                    strncpy(&mut b[64..96], exe_name(tpath));
+                    proc_name(&mut b[48..64], exe_name(tpath));
+                    proc_name(&mut b[64..96], exe_name(tpath));
                     let nfiles = visible_fd_count(pid, caller);
                     b[96..100].copy_from_slice(&nfiles.to_ne_bytes());
                     let pgid = pid as u32;
@@ -438,7 +580,7 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     let mut b = [0u8; 64];
                     let v: [u32; 4] = [pid as u32, info.ppid as u32, pid as u32, 2];
                     put_u32s(&mut b[..16], &v);
-                    strncpy(&mut b[16..32], exe_name(tpath));
+                    proc_name(&mut b[16..32], exe_name(tpath));
                     let tail: [u32; 7] = [0x10 /*LP64*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid];
                     put_u32s(&mut b[32..60], &tail);
                     copy_out(buf, cap, &b)
@@ -456,12 +598,17 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                 17 => copy_out(buf, cap, &unique_info(pid, &info)), // PROC_PIDUNIQIDENTIFIERINFO
                 4 => {
                     // PROC_PIDTASKINFO: virtual/resident size, times, counts
-                    let mut b = [0u8; 96];
-                    let vsz: u64 = 1 << 32;
-                    let rsz: u64 = 64 << 20;
-                    b[0..8].copy_from_slice(&vsz.to_ne_bytes());
-                    b[8..16].copy_from_slice(&rsz.to_ne_bytes());
-                    copy_out(buf, cap, &b)
+                    if !can_inspect(pid) {
+                        return Sys::fail(d::EPERM_);
+                    }
+                    if cap < 96 {
+                        return Sys::fail(d::ENOMEM_);
+                    }
+                    let b = task_info(if info.exited { -1 } else { proc::host_pid_of(pid) }, pid == caller);
+                    if !crate::trap::copy_out(buf, b.as_ptr().cast(), b.len()) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    Sys::ok(b.len() as u64)
                 }
                 30 => {
                     // PROC_PIDPLATFORMINFO: the platform the binary was built for
@@ -596,20 +743,36 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
         }
         9 => {
-            // PIDRUSAGE (proc_pid_rusage): rusage_info_v0..v6, all zero
+            // PIDRUSAGE: counters common to all rusage_info versions. No maps walk.
             const kSizes: [u32; 7] = [96, 144, 160, 248, 296, 304, 464];
             if !(0..=6).contains(&flavor) {
                 return Sys::fail(d::EINVAL_);
             }
-            if !proc::path_of(pid, &mut []) {
+            let host = proc::host_pid_of(pid);
+            if pid <= 0 || host <= 0 {
                 return Sys::fail(d::ESRCH_);
             }
-            // SAFETY: as the C++: the guest's buffer.
-            unsafe { core::ptr::write_bytes(buf as usize as *mut u8, 0, kSizes[flavor as usize] as usize) };
+            if !can_inspect(pid) {
+                return Sys::fail(d::EPERM_);
+            }
+            let mut usage = [0u64; 58];
+            if let Some(stat) = task_counters(host) {
+                usage[2] = stat.user;
+                usage[3] = stat.system;
+                usage[6] = u64::from(stat.pageins);
+                usage[8] = stat.resident;
+                if flavor >= 3 {
+                    usage[20] = stat.user.saturating_add(stat.system);
+                }
+            }
+            if !crate::trap::copy_out(buf, usage.as_ptr().cast(), kSizes[flavor as usize] as usize) {
+                return Sys::fail(d::EFAULT_);
+            }
             Sys::ok(0)
         }
-        // SETCONTROL, DIRTYCONTROL, SET_DYLD_IMAGES, UDATA_INFO
-        5 | 8 | 0xf | 0xe => Sys::ok(0),
+        8 => proc::dirty_control(pid, flavor, a[3] as u32),
+        // SETCONTROL, SET_DYLD_IMAGES, UDATA_INFO
+        5 | 0xf | 0xe => Sys::ok(0),
         _ => {
             ilog!(kMissing, "proc_info call %d flavor %d", call, flavor);
             Sys::fail(d::ENOTSUP_)
@@ -620,6 +783,69 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn proc_stat_finds_the_last_parenthesis_and_scales_guest_counters() {
+        let line = b"12 (one )\xff two\n) S\t1 2 3 4 5 6 11 0 3 0 250 1 0 0 0 0 7 0 100 40960 5 0\n";
+        assert_eq!(
+            parse_task_stat(line, 100, 4096),
+            Some(TaskCounters {
+                resident: 20480,
+                user: 60_000_000,
+                system: 240_000,
+                faults: 14,
+                pageins: 3,
+                threads: 7,
+            })
+        );
+        assert!(parse_task_stat(&line[..line.len() - 1], 100, 4096).is_none());
+        assert!(parse_task_stat(b"12 (cut) S 1 2 3\n", 100, 4096).is_none());
+        assert_eq!(mach_ticks(u64::MAX, crate::commpage::kFrequency), u64::MAX);
+        assert_eq!(mach_ticks(u64::MAX, 100), u64::MAX);
+        assert_eq!(mach_ticks(100, 0), 0);
+    }
+
+    #[test]
+    fn proc_stat_rejects_overflow_before_publishing_any_field() {
+        let parse = |user: &str, threads: &str, pages: &str| {
+            let line = format!("1 (x) R 1 2 3 4 5 6 {} 0 2 0 {user} 0 0 0 0 0 {threads} 0 0 0 {pages}\n", u64::MAX);
+            parse_task_stat(line.as_bytes(), 100, 4096)
+        };
+        for bad in ["", "-1", "+2", "12x", "18446744073709551616", "184467440737095516150"] {
+            assert!(parse(bad, "7", "1").is_none());
+        }
+        for bad in ["-", "+1", "9223372036854775808", "-9223372036854775809"] {
+            assert!(parse("0", bad, "1").is_none());
+            assert!(parse("0", "7", bad).is_none());
+        }
+        let hi = parse("18446744073709551615", "2147483648", "9223372036854775807").unwrap();
+        assert_eq!((hi.user, hi.resident, hi.threads, hi.faults), (u64::MAX, u64::MAX, i32::MAX, 1));
+        let lo = parse("0", "-3", "-9223372036854775808").unwrap();
+        assert_eq!((lo.threads, lo.resident), (0, 0));
+    }
+
+    #[test]
+    fn proc_stat_reaches_taskinfo_and_rusage_in_guest_memory() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        proc::init_first(42);
+        let out = vm::test_guest_page();
+        let query = |call, flavor, ptr, cap| {
+            let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            proc_info(&mut ctx, &[call, 42, flavor, 0, ptr, cap])
+        };
+        assert_eq!(query(2, 4, out, 95), Sys::fail(d::ENOMEM_));
+        assert_eq!(query(2, 4, out, 96), Sys::ok(96));
+        // SAFETY: the output is a page-aligned guest page owned by this test.
+        let value = |n: u64| unsafe { *((out + n) as *const u64) };
+        assert!(value(0) >= value(8) && value(8) > 0);
+        assert!(unsafe { *((out + 84) as *const i32) } > 0);
+        assert_eq!(query(9, 6, out, 0), Sys::ok(0));
+        assert!(value(64) > 0);
+        assert_eq!(value(160), value(16).saturating_add(value(24)));
+        assert_eq!(query(2, 4, 1, 96), Sys::fail(d::EFAULT_));
+        assert_eq!(query(9, 0, 1, 0), Sys::fail(d::EFAULT_));
+    }
 
     #[test]
     fn visible_fd_count_tracks_open_descriptors_and_hides_private_fds() {

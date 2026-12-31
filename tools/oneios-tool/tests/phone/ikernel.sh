@@ -10,19 +10,45 @@
 # status; log --file; diff (same after the addresses are masked; differ with --raw).
 ikernel_checks() {
   local P=$W/ikphone O=$W/ikout before=${FAKE_PHONE:-} out st
-  local I=$P/data/local/tmp/oneios/ikernel
+  local I=$P/data/local/tmp/oneios/ikernel cache=$P/data/local/tmp/oneios/data/.cache
+  # Every child writes /proc/self/oom_score_adj. Keep that write inside this stand-in in both suite modes.
+  local -x FAKE_PROC=stand-in
   export FAKE_PHONE=$P
   make_phone "$P"
-  mkdir -p "$P/sys/fs/cgroup"
+  mkdir -p "$P/sys/fs/cgroup" "$P/.fake/proc/self"
+  mkfifo "$P/.fake/launchd"
+  # Record the expanded arguments of the cache measurements without walking any host directories.
+  cat > "$P/.fake/bin/du" <<'SH'
+#!/bin/sh
+printf '%s\n' "$@" >> "$FAKE_PHONE/.fake/du.log"
+echo 32
+SH
+  cat > "$P/.fake/bin/df" <<'SH'
+#!/bin/sh
+[ "$*" = "-k /data" ] || exit 1
+echo "fake 100000000 50000000 50000000 50% /data"
+SH
+  chmod +x "$P/.fake/bin/du" "$P/.fake/bin/df"
   rm -rf "$O"; mkdir -p "$O/bin" "$O/guest/usr/local/bin" "$O/cache"
   for ik in ikernel ikernel-ref; do
-    cat > "$O/bin/$ik" <<SH
-#!/bin/sh
-# the stand-in $ik: its arguments, then an address that is not the same from one run to the next
-echo "args: \$*"
-case "\$*" in *--log*) echo "trap at 0x\$(printf '%x' \$((\$\$ + 1048576)))" ;; esac
-case "\$*" in */sbin/launchd*) exec sleep 30 ;; esac
-case "\$*" in *fail*) exit 7 ;; esac
+    cat > "$O/bin/$ik" <<'SH'
+#!/bin/bash
+# A real cgroup removes an exiting member and lets rmdir remove its virtual files.
+procs=$FAKE_PHONE/sys/fs/cgroup/oneios_ikernel/cgroup.procs
+grep -Fxq "$$" "$procs" || exit 125
+trap 'rm -f "$procs"' EXIT
+grep -Fxq 0 "$FAKE_PHONE/.fake/proc/self/oom_score_adj" || exit 125
+rm -f "$FAKE_PHONE/.fake/proc/self/oom_score_adj"
+echo "args: $*"
+case "$*" in *--log*) echo "trap at 0x$(printf '%x' $(($$ + 1048576)))" ;; esac
+case "$*" in
+  */sbin/launchd*)
+    # SIGKILL skips EXIT. The reader sees EOF when launchd dies, even on a forced stop.
+    exec 3<> "$FAKE_PHONE/.fake/launchd"
+    (cat "$FAKE_PHONE/.fake/launchd" >/dev/null; rm -f "$procs") 3>&- &
+    read -r -t 30 _ <&3 ;;
+  *fail*) exit 7 ;;
+esac
 exit 0
 SH
   done
@@ -40,7 +66,7 @@ SH
   check "ikernel: ONEIOS_ADB_DENY" 1 "is in ONEIOS_ADB_DENY" env ONEIOS_ADB_DENY=x,FAKE0001 ANDROID_SERIAL=FAKE0001 "$TOOL" phone ikernel status
   printf '[ro.product.model]: [iPhone]\n' > "$P/.fake/props"
   check "ikernel: another model is refused" 1 "says it is \"iPhone\", not one of SM-S928" ik status
-  check "ikernel: ONEIOS_IKERNEL_MODELS names others" 0 "root: none" env ONEIOS_IKERNEL_MODELS=iPhone ANDROID_SERIAL=FAKE0001 "$TOOL" phone ikernel status
+  check "ikernel: ONEIOS_IKERNEL_MODELS names others" 0 "root: none" env FAKE_ROOT_LOG="$W/ik-status.log" ONEIOS_IKERNEL_MODELS=iPhone ANDROID_SERIAL=FAKE0001 "$TOOL" phone ikernel status
   rm -f "$P/.fake/props"
 
   # ---- stage
@@ -75,7 +101,11 @@ SH
     && ok "ikernel boot: launchd's command line, its pid in the cgroup" || bad "ikernel boot: log or cgroup" "$(cat "$I/logs/boot.log" 2>/dev/null)"
   check "ikernel run while booted is refused" 1 "ikernel is running .*phone ikernel stop first" ik run /usr/local/bin/hello
   check "ikernel boot while booted is refused" 1 "ikernel is running" ik boot
-  check "ikernel status" 0 "running: [1-9][0-9]* processes" ik status
+  mkdir -p "$cache/mesa_shader_cache" "$cache/reims-vgpu-rt" "$cache/other"
+  ln -s other "$cache/mesa_shader_cache_link"
+  FAKE_ROOT_LOG="$W/ik-status.log" check "ikernel status" 0 "running: [1-9][0-9]* processes" ik status
+  printf '%s\n' -sk "$cache/mesa_shader_cache" -sk "$cache/reims-vgpu-rt" | cmp -s - "$P/.fake/du.log" \
+    && ok "ikernel status: only the two GPU cache directories measured" || bad "ikernel status: cache paths" "$(cat "$P/.fake/du.log" 2>/dev/null)"
   check "ikernel log" 0 "only SpringBoard /sbin/launchd" ik log --tail 5
   local pid; pid=$(head -n 1 "$P/sys/fs/cgroup/oneios_ikernel/cgroup.procs")
   check "ikernel stop" 0 "ikernel stopped: [1-9][0-9]* processes ended" ik stop
@@ -91,7 +121,7 @@ SH
   check "ikernel prepare-root: no staged runtime tool" 1 "runtime/bin/oneios-tool" ik prepare-root --force
   printf '#!/bin/sh\nexit 0\n' > "$P/data/local/tmp/oneios/runtime/bin/oneios-tool"; chmod 755 "$P/data/local/tmp/oneios/runtime/bin/oneios-tool"
   check "ikernel prepare-root: the root is there" 1 "the root is made already" ik prepare-root
-  check "ikernel prepare-root: too little free space" 1 "less than 999999 GB" ik prepare-root --force --min-free-gb 999999
+  check "ikernel prepare-root: too little free space" 1 "/data has 50000000 KB free, less than 999999 GB" ik prepare-root --force --min-free-gb 999999
   check "ikernel prepare-root: --ipsw on this computer" 1 "an https URL or the absolute path" ik prepare-root --ipsw x.ipsw
   export FAKE_PHONE=$before
 }

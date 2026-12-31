@@ -59,10 +59,12 @@ pub struct Request {
     // Filled by parse(): inline data after the descriptors and the NDR record, and the
     // port names carried by port descriptors (in order).
     pub kobj_data: u64, // the destination kernel object's data (task index, ...)
+    pub(crate) bank: Option<ipc::BankVoucher>, // copied under the IPC lock for voucher queries
     pub data: *const u8,
     pub data_size: u32,
     pub nports: u32,
     pub ports: [u32; 8],
+    pub port_disps: [u8; 8],
 }
 
 impl Default for Request {
@@ -76,10 +78,12 @@ impl Default for Request {
             id: 0,
             body: core::ptr::null(),
             kobj_data: 0,
+            bank: None,
             data: core::ptr::null(),
             data_size: 0,
             nports: 0,
             ports: [0; 8],
+            port_disps: [0; 8],
         }
     }
 }
@@ -326,7 +330,10 @@ impl<'a> Reply<'a> {
 
 /// host_info / host_statistics flavors, as integer_t arrays.
 fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
+    let cap = cap.min(out.len() as u32);
     match flavor {
+        3 | 12 if cap < 2 => 0,
+        11 if cap == 0 => 0,
         1 => {
             // HOST_BASIC_INFO
             let mut v: [i32; 12] = [
@@ -357,8 +364,8 @@ fn host_info(flavor: i32, out: &mut [i32], cap: u32) -> u32 {
             2
         }
         5 => {
-            // HOST_PRIORITY_INFO
-            let v: [i32; 8] = [31, 47, 31, 0, 4, 63, 80, 127];
+            // HOST_PRIORITY_INFO: kernel, system, server, user, depress, idle, min, max.
+            let v: [i32; 8] = [80, 80, 64, 31, 0, 0, 0, 79];
             let n = if cap < 8 { cap } else { 8 };
             out[..n as usize].copy_from_slice(&v[..n as usize]);
             n
@@ -405,11 +412,20 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
             8
         }
         17 => {
-            // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
-            if cap < 5 {
-                cap
-            } else {
+            // TASK_DYLD_INFO is packed to four bytes. Older clients request the first four words.
+            if cap < 4 {
+                return 0;
+            }
+            let Some((addr, size)) = proc::dyld_info_of_pid(ipc::pid_of_task(task)) else { return 0 };
+            out[0] = addr as i32;
+            out[1] = (addr >> 32) as i32;
+            out[2] = size as i32;
+            out[3] = (size >> 32) as i32;
+            if cap >= 5 {
+                out[4] = 1; // TASK_DYLD_ALL_IMAGE_INFO_64
                 5
+            } else {
+                4
             }
         }
         _ => {
@@ -537,6 +553,7 @@ pub fn parse(rq: &mut Request) -> bool {
                 {
                     if rq.nports < 8 {
                         rq.ports[rq.nports as usize] = ptr::read_unaligned(p.cast::<u32>());
+                        rq.port_disps[rq.nports as usize] = *p.add(10);
                         rq.nports += 1;
                     }
                     p = p.add(12);
@@ -605,6 +622,10 @@ pub fn serve(
             return 0;
         }
         MIG_host_info | MIG_host_statistics64_from_user | MIG_host_statistics_from_user => {
+            if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.data_size != 8 {
+                *n = r.simple(-304 /* MIG_BAD_ARGUMENTS */, &[]);
+                return 0;
+            }
             let flavor: i32 = arg(rq, 0);
             let mut cnt: u32 = arg(rq, 4);
             if cnt > 128 {
@@ -625,6 +646,10 @@ pub fn serve(
                 }
                 _ => host_info(flavor, &mut buf, cnt),
             };
+            if rq.id == MIG_host_info && got == 0 && matches!(flavor, 3 | 11 | 12) {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             // reply: NDR, RetCode, count, data
             let mut payload = [0u8; 4 + 128 * 4];
             payload[..4].copy_from_slice(&got.to_ne_bytes());
@@ -712,21 +737,98 @@ pub fn serve(
             *n = r.simple(KERN_SUCCESS, &payload[..(4 + got * 4) as usize]);
             return 0;
         }
+        MIG_thread_get_mach_voucher => {
+            // XNU accepts a single "which" word but always returns the adopted voucher.
+            *n = if rq.bits & MACH_MSGH_BITS_COMPLEX != 0 || rq.size != 36 || rq.data_size != 4 {
+                r.simple(-304 /* MIG_BAD_ARGUMENTS */, &[])
+            } else if kind != Kobj::kThread {
+                r.simple(KERN_INVALID_ARGUMENT, &[])
+            } else {
+                match ipc::thread_get_voucher(rq.remote) {
+                    Ok(name) => r.ports(&[name], &[MACH_MSG_TYPE_MOVE_SEND], 1, &[]),
+                    Err(kr) => r.simple(kr, &[]),
+                }
+            };
+            return 0;
+        }
+        MIG_thread_set_mach_voucher | MIG_thread_swap_mach_voucher => {
+            let count = if rq.id == MIG_thread_set_mach_voucher { 1 } else { 2 };
+            let valid = rq.bits & MACH_MSGH_BITS_COMPLEX != 0
+                && rq.size == 28 + 12 * count
+                && rq.nports == count
+                && rq.data_size == 0
+                && !rq.body.is_null()
+                // SAFETY: a parsed complex request of this size has a descriptor count.
+                && unsafe { rq.body.cast::<u32>().read_unaligned() } == count;
+            let kr = if !valid {
+                -304 // MIG_BAD_ARGUMENTS
+            } else if kind != Kobj::kThread {
+                KERN_INVALID_ARGUMENT
+            } else if rq.id == MIG_thread_swap_mach_voucher {
+                KERN_NOT_SUPPORTED
+            } else {
+                // The startup guard must cover both checking a peer and
+                // adopting the descriptor. Even a missing target consumes it.
+                let set = |key, eligible| ipc::thread_set_voucher(key, rq.ports[0], rq.port_disps[0], eligible);
+                crate::signals::with_thread_voucher_target(rq.remote, c.th, set).unwrap_or_else(|| set(0, false))
+            };
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
         MIG_mach_voucher_attr_command if kind == Kobj::kVoucher => {
             // (voucher) key, command, in_content[*], out_content size -> out_content[*].
-            // The bank attribute's BANK_PERSONA_ID (3) returns the voucher's persona;
-            // BANK_PERSONA_ADOPT_ANY (4) reports whether the caller may adopt arbitrary personas.
+            // Bank commands: TOKEN (2), ID (3), ADOPT_ANY (4), originator/proximate PID (5).
             let key: u32 = arg(rq, 0);
             let command: u32 = arg(rq, 4);
             let in_count: u32 = arg(rq, 8);
             let out_cap: u32 = if in_count <= 4096 { arg(rq, 12 + ((in_count + 3) & !3u32)) } else { 0 };
-            if key != 3 || (command != 3 && command != 4) || out_cap < 4 {
+            if key != 3 || !matches!(command, 1..=5) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
-            let val: u32 = if command == 3 { rq.kobj_data as u32 } else { 1 };
-            let payload: [u32; 2] = [4, val];
-            *n = r.simple(KERN_SUCCESS, bytes_of(&payload));
+            let Some(bank) = rq.bank else {
+                *n = r.simple(17, &[]); // KERN_INVALID_OBJECT
+                return 0;
+            };
+            let mut payload = [0u8; 100];
+            let size = match command {
+                2 => {
+                    // proc_persona_info describes the two tasks as they were
+                    // when the voucher was created and sent. Either may have
+                    // exited, and the adopted persona can differ from both.
+                    for (token, task) in payload[4..].chunks_exact_mut(48).zip([bank.originator, bank.proximate]) {
+                        token[0..8].copy_from_slice(&(task.pid as u64).to_ne_bytes());
+                        token[8..12].copy_from_slice(&task.pid.to_ne_bytes());
+                        token[12..16].copy_from_slice(&1u32.to_ne_bytes());
+                        token[16..20].copy_from_slice(&1u32.to_ne_bytes());
+                        token[20..24].copy_from_slice(&task.persona.to_ne_bytes());
+                        token[24..28].copy_from_slice(&task.euid.to_ne_bytes());
+                        token[28..32].copy_from_slice(&task.egid.to_ne_bytes());
+                        token[32..48].copy_from_slice(&task.uuid);
+                    }
+                    96u32
+                }
+                1 => {
+                    payload[4..8].copy_from_slice(&bank.originator.pid.to_ne_bytes());
+                    4
+                }
+                5 => {
+                    payload[4..8].copy_from_slice(&bank.originator.pid.to_ne_bytes());
+                    payload[8..12].copy_from_slice(&bank.proximate.pid.to_ne_bytes());
+                    8
+                }
+                _ => {
+                    let val = if command == 3 { bank.persona } else { 1 };
+                    payload[4..8].copy_from_slice(&val.to_ne_bytes());
+                    4
+                }
+            };
+            if out_cap < size {
+                *n = r.simple(3, &[]); // KERN_NO_SPACE
+                return 0;
+            }
+            payload[..4].copy_from_slice(&size.to_ne_bytes());
+            *n = r.simple(KERN_SUCCESS, &payload[..4 + size as usize]);
             return 0;
         }
         MIG_semaphore_destroy => {
@@ -1000,12 +1102,31 @@ pub fn serve(
             *n = r.ports(&[name], &[disp], 1, &[]);
             return 0;
         }
-        MIG_mach_vm_read => {
-            // (address, size) -> data (out-of-line copy), dataCnt; the target task's memory
+        MIG_mach_vm_read | MIG_mach_vm_read_overwrite | MIG_vm_read_overwrite => {
+            let overwrite = rq.id != MIG_mach_vm_read;
+            if kind != Kobj::kTask || rq.data_size < if overwrite { 24 } else { 16 } {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
             let addr: u64 = arg(rq, 0);
             let size: u64 = arg(rq, 8);
+            let dst: u64 = if overwrite { arg(rq, 16) } else { 0 };
             let hp = proc::host_pid_of(ipc::pid_of_task(rq.kobj_data as c_int));
-            if hp < 0 || size == 0 || size > (64u64 << 20) {
+            if !overwrite && (hp <= 0 || size == 0 || size > (64u64 << 20)) {
+                *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+                return 0;
+            }
+            if hp <= 0
+                || (size != 0 && (!vm::range_in_guest(addr, size) || (overwrite && !vm::range_in_guest(dst, size))))
+            {
+                *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
+                return 0;
+            }
+            if size == 0 {
+                *n = r.simple(KERN_SUCCESS, &size.to_ne_bytes());
+                return 0;
+            }
+            if size > (64u64 << 20) {
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
@@ -1025,6 +1146,19 @@ pub fn serve(
                     *buf = Vec::new();
                 }
                 *n = r.simple(1, &[]); // KERN_INVALID_ADDRESS
+                return 0;
+            }
+            if overwrite {
+                // Stage the entire source first. Overlap is allowed and a short
+                // read must leave the caller's destination unchanged.
+                *n = if crate::bsd_sysctl::copy_out(dst, buf.as_ptr().cast(), buf.len()) {
+                    r.simple(KERN_SUCCESS, &size.to_ne_bytes())
+                } else {
+                    r.simple(1, &[])
+                };
+                if buf.capacity() > kMaxRetainedReplyBuf {
+                    *buf = Vec::new();
+                }
                 return 0;
             }
             let mut sp =
@@ -1095,6 +1229,12 @@ pub fn serve(
         }
         // A garbage collector stopping the world (Boehm GC in Unity's IL2CPP): the thread is the
         // one the message was sent to, named by the port in the sender's space (this process's).
+        MIG_thread_suspend | MIG_thread_resume | MIG_thread_get_state_to_user if kind != Kobj::kThread => {
+            // The destination was resolved under the IPC lock. A later lookup
+            // by name must never turn a non-thread request into a thread call.
+            *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
+            return 0;
+        }
         MIG_thread_suspend => {
             *n = r.simple(thread_suspend_port(rq.remote), &[]);
             return 0;
@@ -1117,10 +1257,9 @@ pub fn serve(
             // (flavor, old_stateCnt) -> old_stateCnt, old_state[old_stateCnt]
             let flavor: u32 = arg(rq, 0);
             let mut count: u32 = arg(rq, 4);
-            let mut reply = [0u32; 1 + 70];
-            if count > 70 {
-                count = 70;
-            }
+            const STATE_WORDS: usize = 130; // ARM_DEBUG_STATE64_COUNT
+            let mut reply = [0u32; 1 + STATE_WORDS];
+            count = count.min(STATE_WORDS as u32);
             let kr = thread_get_state_port(rq.remote, flavor, reply[1..].as_mut_ptr(), &mut count);
             reply[0] = count;
             *n = if kr != 0 {
@@ -1810,6 +1949,31 @@ mod tests {
     }
 
     #[test]
+    fn host_info_priority_fields_follow_xnu_order() {
+        let expected = [80, 80, 64, 31, 0, 0, 0, 79];
+        for cap in 0..=9 {
+            let reply = wire_reply(MIG_host_info, Kobj::kHost, 0, &[5, cap]);
+            assert_eq!(reply[9], cap.min(8));
+            assert_eq!(&reply[10..], &expected[..cap.min(8) as usize]);
+        }
+    }
+
+    #[test]
+    fn host_info_checks_wire_size_and_capacity() {
+        for id in [MIG_host_info, MIG_host_statistics_from_user, MIG_host_statistics64_from_user] {
+            for input in [&[1][..], &[1, 2, 3]] {
+                assert_eq!(wire_reply(id, Kobj::kHost, 0, input)[8] as i32, -304);
+            }
+        }
+        for (flavor, count) in [(3, 2), (11, 1), (12, 2)] {
+            let call = |cap| wire_reply(MIG_host_info, Kobj::kHost, 0, &[flavor, cap]);
+            assert_eq!(call(count - 1)[8], KERN_INVALID_ARGUMENT as u32);
+            assert_eq!(call(count)[9], count);
+            assert_eq!(host_info(flavor as i32, &mut [], count), 0);
+        }
+    }
+
+    #[test]
     fn vm_statistics_are_versioned_on_the_wire() {
         let call = |id, flavor, cap| wire_reply(id, Kobj::kHost, 0, &[flavor, cap]);
         for (id, flavor, revisions) in [
@@ -2016,6 +2180,51 @@ mod tests {
         assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr(), out.len() as u32, &mut size, &mut 0), 0);
         assert!(size >= 36);
         std::array::from_fn(|i| u32::from_ne_bytes(out[4 * i..4 * i + 4].try_into().unwrap()))
+    }
+
+    #[test]
+    fn vm_read_checks_task_and_full_guest_ranges_before_copying() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let task = ipc::current_task() as u64;
+        let page = vm::test_guest_page();
+        let input = |src: u64, size: u64, dst: u64| {
+            [src as u32, (src >> 32) as u32, size as u32, (size >> 32) as u32, dst as u32, (dst >> 32) as u32]
+        };
+        let args = input(page, 8, page + 1);
+        for id in [MIG_mach_vm_read, MIG_mach_vm_read_overwrite, MIG_vm_read_overwrite] {
+            assert_eq!(wire_reply(id, Kobj::kHost, task, &args)[8], KERN_INVALID_ARGUMENT as u32);
+            assert_eq!(wire_reply(id, Kobj::kTask, task, &args[..3])[8], KERN_INVALID_ARGUMENT as u32);
+            for src in [vm::kGuestLo - 1, vm::kGuestHiMax - 4, u64::MAX] {
+                assert_eq!(wire_reply(id, Kobj::kTask, task, &input(src, 8, page))[8], 1);
+            }
+            assert_eq!(
+                wire_reply(id, Kobj::kTask, task, &input(page, (64 << 20) + 1, page))[8],
+                KERN_INVALID_ARGUMENT as u32
+            );
+        }
+        let bytes = *b"abcdefgh";
+        assert!(crate::bsd_sysctl::copy_out(page, bytes.as_ptr().cast(), bytes.len()));
+        let ool = wire_reply(MIG_mach_vm_read, Kobj::kTask, task, &args[..4]);
+        assert_eq!((ool[6], ool[10], ool[13]), (1, 8, 8));
+        for id in [MIG_mach_vm_read_overwrite, MIG_vm_read_overwrite] {
+            assert_eq!(wire_reply(id, Kobj::kTask, task, &args[..4])[8], KERN_INVALID_ARGUMENT as u32);
+            assert_eq!(wire_reply(id, Kobj::kTask, task, &input(page, 8, u64::MAX))[8], 1);
+            assert_eq!(&wire_reply(id, Kobj::kTask, task, &input(0, 0, 0))[8..], &[0, 0, 0]);
+            assert!(crate::bsd_sysctl::copy_out(page, bytes.as_ptr().cast(), bytes.len()));
+            assert_eq!(&wire_reply(id, Kobj::kTask, task, &args)[8..], &[0, 8, 0]);
+            let mut after = [0u8; 8];
+            assert!(crate::bsd_sysctl::copy_in(after.as_mut_ptr().cast(), page + 1, 8));
+            assert_eq!(after, bytes);
+        }
+        // SAFETY: the protected half of this private page is unused by other tests.
+        assert_eq!(unsafe { libc::mprotect((page + 8192) as *mut _, 8192, libc::PROT_NONE) }, 0);
+        assert_eq!(wire_reply(MIG_mach_vm_read_overwrite, Kobj::kTask, task, &input(page + 8190, 8, page + 1))[8], 1);
+        let mut after = [0u8; 8];
+        assert!(crate::bsd_sysctl::copy_in(after.as_mut_ptr().cast(), page + 1, 8));
+        assert_eq!(after, bytes);
     }
 
     #[test]
@@ -2297,6 +2506,115 @@ mod tests {
         // (the old call has no such flags to refuse, and the same layout up to the protections)
         data[24..28].copy_from_slice(&2u32.to_ne_bytes());
         assert_eq!(ask(Kobj::kTask, 100, &data), KERN_INVALID_ARGUMENT);
+    }
+
+    #[test]
+    fn thread_voucher_requests_check_wire_layout_and_transfer_dispositions() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        let thread = ipc::ThreadPort::create();
+        let ask = |kind, remote, id, bits, body: &[u32]| {
+            let mut rq = Request {
+                remote,
+                id,
+                bits,
+                body: body.as_ptr().cast(),
+                size: 24 + core::mem::size_of_val(body) as u32,
+                ..Default::default()
+            };
+            assert!(parse(&mut rq));
+            let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let mut out = [0u32; 16];
+            let mut size = 0;
+            assert_eq!(serve(&mut c, kind, &rq, out.as_mut_ptr().cast(), 64, &mut size, &mut 0), 0);
+            assert_eq!(out[5], id + 100);
+            assert_eq!(out[1], size);
+            out
+        };
+        let get = |kind, body: &[u32]| ask(kind, thread.name, MIG_thread_get_mach_voucher, 0, body);
+        assert_eq!(get(Kobj::kTask, &[0; 3])[8] as i32, KERN_INVALID_ARGUMENT);
+        assert_eq!(get(Kobj::kThread, &[0; 2])[8] as i32, -304);
+        let null = get(Kobj::kThread, &[0; 3]);
+        assert_eq!((null[1], null[6], null[7], null[9] >> 16), (40, 1, 0, 17));
+        let voucher = ipc::kobject_port(Kobj::kVoucher, 1234);
+        assert_eq!(ipc::thread_set_voucher_by_key(thread.key, voucher), 0);
+        let out = get(Kobj::kThread, &[0; 3]);
+        assert_ne!(out[0] & MACH_MSGH_BITS_COMPLEX, 0);
+        assert_eq!((out[1], out[6], out[7], out[9] >> 16), (40, 1, voucher, 17));
+        assert_eq!(ipc::port_deallocate(out[7]), 0);
+
+        let set = |bits, body: &[u32]| ask(Kobj::kThread, 0, MIG_thread_set_mach_voucher, bits, body)[8] as i32;
+        let complex = MACH_MSGH_BITS_COMPLEX;
+        let moved = [1, voucher, 0, 17 << 16];
+        assert_eq!(set(0, &moved), -304);
+        assert_eq!(set(complex, &[1, voucher, 0, 17 << 16, 0]), -304);
+        assert_eq!(set(complex, &[1, voucher, 0, 18 << 16]), 17);
+        assert_eq!(set(complex, &[1, voucher, 0, 19 << 16]), KERN_INVALID_ARGUMENT);
+        assert_eq!(ipc::kobject_of(voucher, None), Kobj::kVoucher);
+        assert_eq!(set(complex, &moved), KERN_INVALID_ARGUMENT);
+        assert_eq!(ipc::port_deallocate(voucher), 15);
+        assert_eq!(ipc::thread_voucher_persona_by_key(thread.key), Some(1234));
+
+        let swap = |kind, body: &[u32]| ask(kind, thread.name, MIG_thread_swap_mach_voucher, complex, body)[8] as i32;
+        let pair = [2, 0, 0, 19 << 16, 0, 0, 19 << 16];
+        assert_eq!(swap(Kobj::kThread, &moved), -304);
+        assert_eq!(swap(Kobj::kHost, &pair), KERN_INVALID_ARGUMENT);
+        assert_eq!(swap(Kobj::kThread, &pair), KERN_NOT_SUPPORTED);
+        thread.terminate(thread.name);
+    }
+
+    #[test]
+    fn a_live_thread_can_adopt_and_clear_its_own_voucher() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        crate::proc::init_first(1);
+        // Give the synthetic guest thread its own host signal stack and TLS.
+        std::thread::spawn(|| {
+            let th = crate::signals::thread_prepare();
+            let thread = ipc::ThreadPort::create();
+            // SAFETY: this host block belongs to the current test thread.
+            unsafe { (*th).set_thread_port(thread) };
+            let set = |name: u32, disposition: u32| {
+                let body = [1, name, 0, disposition << 16];
+                let mut rq = Request {
+                    bits: MACH_MSGH_BITS_COMPLEX,
+                    size: 40,
+                    remote: thread.name,
+                    id: MIG_thread_set_mach_voucher,
+                    body: body.as_ptr().cast(),
+                    ..Default::default()
+                };
+                assert!(parse(&mut rq));
+                let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+                let mut out = [0u32; 16];
+                let mut size = 0;
+                assert_eq!(serve(&mut c, Kobj::kThread, &rq, out.as_mut_ptr().cast(), 64, &mut size, &mut 0), 0);
+                assert_eq!((size, out[8]), (36, 0));
+            };
+            let voucher = ipc::kobject_port(Kobj::kVoucher, 42);
+            set(voucher, 19);
+            assert_eq!(ipc::thread_voucher_persona_by_key(thread.key), Some(42));
+            set(voucher, 17);
+            assert_eq!(ipc::port_deallocate(voucher), 15);
+            assert_eq!(ipc::thread_voucher_persona_by_key(thread.key), Some(42));
+            set(0, 19);
+            assert_eq!(ipc::thread_voucher_persona_by_key(thread.key), None);
+            thread.terminate(thread.name);
+            crate::signals::thread_retire();
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn thread_operations_require_a_thread_destination() {
+        for id in [MIG_thread_suspend, MIG_thread_resume, MIG_thread_get_state_to_user, MIG_thread_info] {
+            let reply = wire_reply(id, Kobj::kTask, 0, &[15, 130]);
+            assert_eq!(reply.len(), 9);
+            assert_eq!(reply[8] as i32, KERN_INVALID_ARGUMENT);
+        }
     }
 
     #[test]

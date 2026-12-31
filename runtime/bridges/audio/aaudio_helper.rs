@@ -807,6 +807,29 @@ impl Ring {
         (self.ring.len() / 2) as u32
     }
 
+    fn rewind_native(
+        &mut self,
+        pending: &VecDeque<std::ops::Range<i64>>,
+        mut read: i64,
+        written: i64,
+        buffer_capacity: i32,
+    ) {
+        // After a pause the MMAP position can lag writes by more than the entire
+        // endpoint buffer (#623). Older accepted frames cannot still be in that
+        // buffer. Keep a partial write's unsent suffix beyond 'written' as well.
+        if self.continuous && buffer_capacity > 0 {
+            read = read.max(written.saturating_sub(i64::from(buffer_capacity)));
+        }
+        let left: u32 = pending.iter().map(|s| (s.end - s.start.max(read)).max(0) as u32).sum();
+        // A real overflow may have overwritten the oldest pending samples. Never rewind into new data.
+        let capacity = self.capacity_frames();
+        let restore = if self.discontinuity { 0 } else { left.min(capacity - self.count) };
+        self.stats.played = self.stats.played.saturating_sub(u64::from(left));
+        self.stats.dropped += u64::from(left - restore);
+        self.head = (self.head + capacity - restore) % capacity;
+        self.count += restore;
+    }
+
     /// The old writer has joined and rewound unread guest PCM. Make room for packets queued
     /// during close/open without letting that tail consume the new stream's burst budget.
     fn reserve_native_carry(&mut self) {
@@ -2553,16 +2576,10 @@ impl Helper {
             }
         }
         if !pending.is_empty() && self.ring().reopen != Reopen::None {
-            let read = d.stream.frames_read().min(d.stream.frames_written()).max(read_seen);
-            let left: u32 = pending.iter().map(|s| (s.end - s.start.max(read)).max(0) as u32).sum();
-            let mut r = self.ring();
-            // A real overflow may have overwritten the oldest pending samples. Never rewind into new data.
-            let capacity = r.capacity_frames();
-            let restore = if r.discontinuity { 0 } else { left.min(capacity - r.count) };
-            r.stats.played = r.stats.played.saturating_sub(u64::from(left));
-            r.stats.dropped += u64::from(left - restore);
-            r.head = (r.head + capacity - restore) % capacity;
-            r.count += restore;
+            let written = d.stream.frames_written();
+            let read = d.stream.frames_read().min(written).max(read_seen);
+            let capacity = d.stream.buffer_capacity();
+            self.ring().rewind_native(&pending, read, written, capacity);
         }
     }
 
@@ -3007,10 +3024,7 @@ impl Helper {
                         locked(&self.out_open).want = None;
                         OutOpened::Ready(s)
                     }
-                    None => {
-                        self.out_failed(self.out_open_rc.load(Ordering::Relaxed));
-                        OutOpened::Failed
-                    }
+                    None => self.out_failed(self.out_open_rc.load(Ordering::Relaxed)),
                 };
             }
             o.rx.take()
@@ -3018,16 +3032,15 @@ impl Helper {
         let Some(rx) = rx else { return OutOpened::Pending };
         let wait = Duration::from_millis(u64::from(self.settings.open_wait_ms));
         match rx.recv_timeout(wait) {
-            Ok(done) => {
-                locked(&self.out_open).want = None;
-                match done.stream {
-                    Some(s) => OutOpened::Ready(s),
-                    None => {
-                        self.out_failed(done.rc);
-                        OutOpened::Failed
-                    }
+            Ok(done) => match done.stream {
+                Some(s) => {
+                    locked(&self.out_open).want = None;
+                    OutOpened::Ready(s)
                 }
-            }
+                // A fast failure still needs the requested format for the retry. Returning
+                // Pending also lets restart_speaker restore guest_on for the next packet.
+                None => self.out_failed(done.rc),
+            },
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 eprintln!(
                     "oneios-audio: speaker: AAudio's open has not returned in {} ms: the receive loop goes on reading \
@@ -3074,12 +3087,12 @@ impl Helper {
     }
 
     /// A failed speaker open (`rc`: AAudio's result): tried again later when it can recover, else given up.
-    fn out_failed(&self, rc: i32) {
+    fn out_failed(&self, rc: i32) -> OutOpened {
         let mut o = locked(&self.out_open);
         if !open_error_retryable(rc) || o.want.is_none() {
             o.want = None;
             o.retry = None;
-            return;
+            return OutOpened::Failed;
         }
         let now = time::monotonic_s();
         let retry = o.retry.get_or_insert_with(OpenRetry::default);
@@ -3092,6 +3105,7 @@ impl Helper {
             self.aaudio.result_text(rc),
             self.services_text()
         );
+        OutOpened::Pending
     }
 
     /// The receive loop's look at the speaker's open (each pass; a lock and a try_recv when nothing is pending): an open
@@ -3161,8 +3175,7 @@ impl Helper {
         }
         let Some(stream) = done.stream else {
             eprintln!("oneios-audio: speaker: the open off the receive loop failed after {} ms", done.ms);
-            self.out_failed(done.rc);
-            if locked(&self.out_open).want.is_none() {
+            if matches!(self.out_failed(done.rc), OutOpened::Failed) {
                 self.report(true, libc::EIO);
             }
             return;
@@ -3831,6 +3844,23 @@ mod raise_tests {
             assert!(r.guest_on);
             assert_eq!(r.count, 512);
         }
+    }
+
+    #[test]
+    fn native_mmap_stale_read_cannot_replay_a_full_ring_on_mixer_fallback() {
+        let mut r = Ring::new();
+        r.ring.resize(2 * NATIVE_RING_FRAMES as usize, 0);
+        r.continuous = true;
+        r.count = 6_144;
+        r.stats.played = 425_984;
+        // Report 143 had 75,776 frames outstanding at fallback with a 6,144-frame MMAP.
+        // Model a stale read, a full endpoint and 128 frames still waiting to be written.
+        let pending = VecDeque::from_iter(std::iter::once(356_352..425_984));
+        r.rewind_native(&pending, 356_352, 425_856, 6_144);
+        assert_eq!(r.count, 6_144 + 6_144 + 128);
+        assert_eq!(r.head, NATIVE_RING_FRAMES - 6_144 - 128);
+        assert_eq!(r.stats.played + u64::from(r.count), 432_128);
+        assert_eq!(r.stats.dropped, 0);
     }
 
     #[test]

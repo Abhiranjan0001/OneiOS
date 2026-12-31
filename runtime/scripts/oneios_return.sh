@@ -15,8 +15,10 @@
 #      keystore2 and servicemanager with the pids of the switch, SELinux as it
 #      was.
 #   B  the stop loop is gone; One UI's boot counters are back; the display is
-#      One UI's again (the composer and surfaceflinger restarted, the boot
-#      animation); audioserver and the rest of zygote's restart list; the
+#      One UI's again (the composer and surfaceflinger restarted and their
+#      services verified, the HIDL composer by a targeted lshal wait, the boot
+#      animation); audioserver starts alongside SurfaceFlinger once the composer
+#      is ready, then the rest of zygote's restart list; the
 #      services One UI's framework waits for are registered; the USB gadget and
 #      adbd are One UI's again (control/base/usb); in the Android takeover each
 #      service it stopped (control/base/stopped) runs again; zygote starts.
@@ -124,6 +126,7 @@ sync_bounded() {
 # Unlinks any copied host Wi-Fi credential files staged for ikernel's net_uplink so saved
 # credentials never persist on disk across returns, early exits, or failsafe reboots.
 scrub_ikernel_wifi_creds() {
+    rm -f "$CTL/wifi-choices.json" 2>/dev/null
     rm -f "$S/data/ikernel-scratch/WifiConfigStore.xml" \
           "$S/data/ikernel-scratch/WifiConfigStore-legacy.xml" \
           "$S/data/ikernel-scratch/wpa_supplicant.conf" \
@@ -165,6 +168,21 @@ failsafe() {
 # Android takeover whose CPU cap was in force (level 1 or more): a policy's
 # scaling_max_freq left at the cap would slow One UI until a restart, so that is
 # the restart.
+#
+# Not every saved value is One UI's setting: scaling_max_freq and scaling_min_freq read the effective limits, so
+# the baseline can hold a throttle or a boost of the moment, and written back that stays until a reboot (an
+# SM-S918B kept 1593600 of 3360000 on policy7). So a floor always goes back to the session's released value (the
+# third column: cpuinfo_min_freq, -1), and a ceiling does where the switch marked it (base/clocks-release,
+# clocks-top=hardware): One UI's own services limit again from there. Otherwise the saved value.
+clocks_value() { # <node> <saved> <session's>: CV, CV_FROM
+    CV=$2 CV_FROM="One UI's"
+    case "${3#-}" in ''|*[!0-9]*) return 0 ;; esac
+    case "$1" in
+        */scaling_min_freq|*/cpufreq_min_limit) ;;
+        *) [ -e "$CTL/base/clocks-release" ] || return 0 ;;
+    esac
+    CV=$3 CV_FROM="released; One UI's read $2"
+}
 clocks_restore() {
     rm -f "$CTL/clocks.unwritten" "$CTL/clocks.pending"
     if [ -e "$CTL/clocks.set" ]; then
@@ -176,10 +194,11 @@ clocks_restore() {
                 case "$node" in *..*) continue ;; esac
                 case "${old#-}" in ''|*[!0-9]*) continue ;; esac
                 was=$(cat "$T$node" 2>/dev/null)
-                if echo "$old" 2>/dev/null > "$T$node"; then
-                    say "clocks: $node $was -> $old (One UI's)"
+                clocks_value "$node" "$old" "$new"
+                if echo "$CV" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $CV ($CV_FROM)"
                 else
-                    say "clocks: $node could not be written back to $old (logged only)"
+                    say "clocks: $node could not be written back to $CV (logged only)"
                 fi
             done 2>/dev/null < "$CTL/base/clocks"
             awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$CTL/base/clocks" 2>/dev/null | while read -r node old new; do
@@ -187,21 +206,22 @@ clocks_restore() {
                 case "$node" in *..*) continue ;; esac
                 case "${old#-}" in ''|*[!0-9]*) continue ;; esac
                 was=$(cat "$T$node" 2>/dev/null)
-                if echo "$old" 2>/dev/null > "$T$node"; then
-                    say "clocks: $node $was -> $old (One UI's)"
+                clocks_value "$node" "$old" "$new"
+                if echo "$CV" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $CV ($CV_FROM)"
                 else
                     case "$node" in
-                        */scaling_max_freq) echo "$node $old" >> "$CTL/clocks.pending" ;;
-                        *) say "clocks: $node could not be written back to $old (logged only)" ;;
+                        */scaling_max_freq) echo "$node $CV" >> "$CTL/clocks.pending" ;;
+                        *) say "clocks: $node could not be written back to $CV (logged only)" ;;
                     esac
                 fi
             done
         fi
         if [ -s "$CTL/clocks.pending" ]; then
-            while read -r node old; do
+            while read -r node value; do
                 was=$(cat "$T$node" 2>/dev/null)
-                if echo "$old" 2>/dev/null > "$T$node"; then
-                    say "clocks: $node $was -> $old (One UI's; retry)"
+                if echo "$value" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $value (retry)"
                     continue
                 fi
                 now_val=$(cat "$T$node" 2>/dev/null)
@@ -209,24 +229,24 @@ clocks_restore() {
                 case "$now_val" in
                     ''|*[!0-9]*) verified=0 ;;
                     *)
-                        if [ "$now_val" -gt 0 ] && [ "$now_val" -ge "$old" ]; then
+                        if [ "$now_val" -gt 0 ] && [ "$now_val" -ge "$value" ]; then
                             verified=1
                         fi ;;
                 esac
                 if [ "$verified" = 1 ]; then
-                    say "clocks: $node could not be written back to $old, but reads $now_val (>= One UI's $old; no takeover cap remains)"
+                    say "clocks: $node could not be written back to $value, but reads $now_val (>= target $value; no takeover cap remains)"
                 elif [ "$TAKEOVER" = 1 ] && [ "$CAP_LEVEL" != 0 ]; then
-                    say "clocks: $node could not be written back to $old (it reads ${now_val:-unreadable}; the Android takeover's CPU cap was at level $CAP_LEVEL)"
+                    say "clocks: $node could not be written back to $value (it reads ${now_val:-unreadable}; the Android takeover's CPU cap was at level $CAP_LEVEL)"
                     echo "$node" >> "$CTL/clocks.unwritten"
                 else
-                    say "clocks: $node could not be written back to $old (logged only)"
+                    say "clocks: $node could not be written back to $value (logged only)"
                 fi
             done < "$CTL/clocks.pending"
         fi
         rm -f "$CTL/clocks.pending" "$CTL/clocks.set"
     fi
     if [ "$TAKEOVER" = 1 ] && grep -q '/scaling_max_freq$' "$CTL/clocks.unwritten" 2>/dev/null; then
-        failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value"
+        failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be restored"
     fi
 }
 # The shmem THP mode back to the bare mode the switch saved ($BASE/shmem_enabled;
@@ -1191,27 +1211,46 @@ while [ $n -lt 20 ]; do
     sleep 0.5; n=$((n + 1))
 done
 [ $n -lt 20 ] || failsafe "the display composer $COMPOSER_SVC did not restart (pid still '$C_OLD', $(getprop "init.svc.$COMPOSER_SVC"))"
+# SurfaceFlinger asks for the 2.1 base interface even on HIDL 2.4. Wait for
+# that instance directly. A full lshal list also calls unrelated HALs. On
+# the S23 and S23 Ultra (#625, #628) 20 timed scans took 72-73 s of Gate B.
+# Some vendor tools lack wait. Allow one bounded binderized list there, with
+# an explicit live status. A declared or unresponsive entry cannot pass.
+wait_hidl_composer() {
+    timeout 10 lshal wait android.hardware.graphics.composer@2.1::IComposer/default >/dev/null 2>&1 && return 0
+    timeout 5 lshal list -i -S --types=b --neat 2>/dev/null |
+        grep -Eq '^[[:space:]]*android\.hardware\.graphics\.composer@2\.[0-9]+::IComposer/default[[:space:]]+alive[[:space:]]*$'
+}
 # The vendor manifest says which composer interface this phone serves.
 if grep -rqs 'android.hardware.graphics.composer3' "$T/vendor/etc/vintf/"; then
     wait_found android.hardware.graphics.composer3.IComposer/default 10 || failsafe "the display composer did not come back"
 else
-    n=0
-    while [ $n -lt 20 ] && ! timeout 3 lshal list -i 2>/dev/null | grep -q 'android\.hardware\.graphics\.composer@[0-9.]*::IComposer/default'; do
-        sleep 0.5; n=$((n + 1))
-    done
-    [ $n -lt 20 ] || failsafe "the display composer (HIDL) did not come back"
+    wait_hidl_composer && [ "$(getprop "init.svc.$COMPOSER_SVC")" = running ] ||
+        failsafe "the display composer (HIDL) did not come back"
 fi
-# surfaceflinger was the old composer's client: it ends with it and init
-# starts it again. One that is still the old process after 5 s is restarted by
-# name; one that is not running is started.
-n=0; sf=""
-while [ $n -lt 10 ]; do
-    sf=$(pidof surfaceflinger 2>/dev/null)
-    [ -n "$sf" ] && [ "$sf" != "$SF_OLD" ] && break
+# Give an existing SurfaceFlinger 5 s to follow the composer restart. DRM
+# takeover can leave both stopped. There is then no old client to exit and
+# ctl.start is idempotent if init is already bringing up the new one.
+n=0; sf=$(pidof surfaceflinger 2>/dev/null)
+while [ -n "$SF_OLD" ] && { [ -z "$sf" ] || [ "$sf" = "$SF_OLD" ]; } && [ $n -lt 10 ]; do
     sleep 0.5; n=$((n + 1))
+    sf=$(pidof surfaceflinger 2>/dev/null)
 done
 if [ -z "$sf" ]; then setprop ctl.start surfaceflinger
 elif [ "$sf" = "$SF_OLD" ]; then setprop ctl.restart surfaceflinger; fi
+
+# Let init bring audio up while SurfaceFlinger registers. Only issue the
+# request here. The fresh PID and binder checks below still gate zygote.
+AUD_WAS=$(getprop init.svc.audioserver)
+AUD_OLD=""
+if [ "$AUD_WAS" = running ]; then
+    AUD_OLD=$(getprop init.svc_debug_pid.audioserver)
+    [ -n "$AUD_OLD" ] || AUD_OLD=$(pidof audioserver 2>/dev/null)
+    setprop ctl.restart audioserver
+    [ -n "$AUD_OLD" ] || sleep 1
+else
+    setprop ctl.start audioserver
+fi
 n=0
 while [ $n -lt 30 ]; do
     sf=$(pidof surfaceflinger 2>/dev/null)
@@ -1234,16 +1273,6 @@ say "display: composer $COMPOSER_SVC restarted (was ${C_OLD:-$C_STATE}), surface
 # ctl.restart (preserving HAL onrestart hooks) and verify a fresh running PID
 # before zygote; if media.audio_policy is not registered within 10 s while
 # audioserver is running, defer the binder registration check until Gate C.
-AUD_WAS=$(getprop init.svc.audioserver)
-AUD_OLD=""
-if [ "$AUD_WAS" = running ]; then
-    AUD_OLD=$(getprop init.svc_debug_pid.audioserver)
-    [ -n "$AUD_OLD" ] || AUD_OLD=$(pidof audioserver 2>/dev/null)
-    setprop ctl.restart audioserver
-    [ -n "$AUD_OLD" ] || sleep 1
-else
-    setprop ctl.start audioserver
-fi
 n=0; AUD_NOW=""
 while [ $n -lt 20 ]; do
     if [ "$(getprop init.svc.audioserver)" = running ]; then

@@ -15,6 +15,10 @@ pub fn receive_firmware_fd(path: impl AsRef<Path>) -> Result<File> {
     let bind_error =
         |err: io::Error| Error::msg(format!("listen unix {}: bind: {}", path.display(), crate::util::errno_text(&err)));
     let listener = UnixListener::bind(path).map_err(bind_error)?;
+    accept_firmware_fd(path, listener)
+}
+
+fn accept_firmware_fd(path: &Path, listener: UnixListener) -> Result<File> {
     struct Unlink<'a>(&'a Path);
     impl Drop for Unlink<'_> {
         fn drop(&mut self) {
@@ -79,13 +83,11 @@ pub fn receive_firmware_fd(path: impl AsRef<Path>) -> Result<File> {
     // SAFETY: message points to valid buffers of the stated lengths.
     let read = unsafe { libc::recvmsg(stream.as_raw_fd(), &mut message, flags) };
     if read < 0 {
+        // A failed raw recvmsg gives us no initialized control buffer.
         return Err(read_error(io::Error::last_os_error()));
     }
-    if read == 0 && message.msg_controllen == 0 {
-        return Err(Error::msg("EOF"));
-    }
-
-    let mut descriptors = Vec::new();
+    let mut descriptor = None;
+    let mut invalid = false;
     // SAFETY: the kernel supplied the control records. The CMSG helpers walk the returned range.
     unsafe {
         let mut header = libc::CMSG_FIRSTHDR(&message);
@@ -94,16 +96,24 @@ pub fn receive_firmware_fd(path: impl AsRef<Path>) -> Result<File> {
             if (*header).cmsg_level == libc::SOL_SOCKET && (*header).cmsg_type == libc::SCM_RIGHTS {
                 let fds = libc::CMSG_DATA(header).cast::<libc::c_int>();
                 for index in 0..contents / mem::size_of::<libc::c_int>() {
-                    descriptors.push(OwnedFd::from_raw_fd(fds.add(index).read_unaligned()));
+                    let fd = fds.add(index).read_unaligned();
+                    // Consume all delivered rights before rejecting a short or
+                    // invalid message. Replacement drops the previous owner.
+                    if fd < 0 || descriptor.replace(OwnedFd::from_raw_fd(fd)).is_some() {
+                        invalid = true;
+                    }
                 }
             }
             header = libc::CMSG_NXTHDR(&message, header);
         }
     }
-    if read != 1 || byte != 1 || message.msg_flags & libc::MSG_CTRUNC != 0 || descriptors.len() != 1 {
+    if read == 0 {
+        return Err(Error::msg("EOF"));
+    }
+    if invalid || read != 1 || byte != 1 || message.msg_flags & libc::MSG_CTRUNC != 0 {
         return Err(Error::msg("invalid firmware descriptor message"));
     }
-    let fd = descriptors.pop().unwrap();
+    let fd = descriptor.ok_or_else(|| Error::msg("invalid firmware descriptor message"))?;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     // SAFETY: fd is live. CLOEXEC is the only descriptor flag.
     if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
@@ -122,7 +132,7 @@ mod tests {
     fn send_fd(stream: &UnixStream, marker: u8, fds: &[libc::c_int]) -> io::Result<()> {
         let mut byte = marker;
         let mut iov = libc::iovec { iov_base: (&mut byte as *mut u8).cast(), iov_len: 1 };
-        let mut control = [mem::MaybeUninit::<libc::cmsghdr>::uninit(); 8];
+        let mut control = [mem::MaybeUninit::<libc::cmsghdr>::uninit(); 16];
         // SAFETY: zero-initialized msghdr with valid iovec and control buffer.
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_iov = &mut iov;
@@ -132,6 +142,7 @@ mod tests {
             msg.msg_control = control.as_mut_ptr().cast();
             // SAFETY: computing CMSG buffer size for `fds`.
             msg.msg_controllen = unsafe { libc::CMSG_SPACE(payload_len) } as _;
+            assert!(msg.msg_controllen as usize <= mem::size_of_val(&control));
             // SAFETY: control buffer is large enough and properly aligned.
             unsafe {
                 let hdr = libc::CMSG_FIRSTHDR(&msg);
@@ -162,22 +173,10 @@ mod tests {
         f.write_all(b"firmware").unwrap();
         let f = File::open(&input_path).unwrap();
 
-        let sock_rx = sock.clone();
-        let handle = std::thread::spawn(move || receive_firmware_fd(&sock_rx));
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let stream = loop {
-            match UnixStream::connect(&sock) {
-                Ok(s) => break s,
-                Err(e) if Instant::now() < deadline => {
-                    let _ = e;
-                    std::thread::yield_now();
-                }
-                Err(e) => panic!("connect to firmware fd socket: {e}"),
-            }
-        };
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stream = UnixStream::connect(&sock).unwrap();
         send_fd(&stream, 1, &[f.as_raw_fd()]).unwrap();
-        let mut received = handle.join().unwrap().unwrap();
+        let mut received = accept_firmware_fd(&sock, listener).unwrap();
         received.seek(SeekFrom::Start(0)).unwrap();
         let mut buf = [0u8; 8];
         received.read_exact(&mut buf).unwrap();
@@ -186,28 +185,32 @@ mod tests {
     }
 
     #[test]
-    fn receive_firmware_fd_rejects_bad_marker() {
+    fn rejected_firmware_messages_close_every_received_descriptor() {
+        for (marker, count) in [(2, 1), (1, 0), (1, 2), (1, 24)] {
+            let dir = TempDir::new();
+            let sock = dir.join("bad.sock");
+            let listener = UnixListener::bind(&sock).unwrap();
+            let stream = UnixStream::connect(&sock).unwrap();
+            let (mut peer, passed) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            send_fd(&stream, marker, &vec![passed.as_raw_fd(); count]).unwrap();
+            drop(passed);
+            drop(stream);
+            let err = accept_firmware_fd(&sock, listener).unwrap_err();
+            assert_eq!(err.to_string(), "invalid firmware descriptor message");
+            // EOF proves all received copies closed, including a truncated rights message.
+            assert_eq!(peer.read(&mut [0]).unwrap(), 0, "marker {marker}, count {count}");
+            assert!(!sock.exists());
+        }
+    }
+
+    #[test]
+    fn firmware_socket_eof_unlinks_listener() {
         let dir = TempDir::new();
-        let sock = dir.join("bad.sock");
-        let input_path = dir.join("input");
-        let f = File::create(&input_path).unwrap();
-
-        let sock_rx = sock.clone();
-        let handle = std::thread::spawn(move || receive_firmware_fd(&sock_rx));
-
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let stream = loop {
-            match UnixStream::connect(&sock) {
-                Ok(s) => break s,
-                Err(e) if Instant::now() < deadline => {
-                    let _ = e;
-                    std::thread::yield_now();
-                }
-                Err(e) => panic!("connect to firmware fd socket: {e}"),
-            }
-        };
-        send_fd(&stream, 2, &[f.as_raw_fd()]).unwrap();
-        let err = handle.join().unwrap().unwrap_err();
-        assert_eq!(err.to_string(), "invalid firmware descriptor message");
+        let sock = dir.join("empty.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        drop(UnixStream::connect(&sock).unwrap());
+        assert_eq!(accept_firmware_fd(&sock, listener).unwrap_err().to_string(), "EOF");
+        assert!(!sock.exists());
     }
 }

@@ -5,7 +5,7 @@
 //!   scans    nl80211 (generic netlink) on wlan0, as wificond does: TRIGGER_SCAN, then GET_SCAN on NEW_SCAN_RESULTS;
 //!            while joined, within 120 s of the last scan, the station answers from its networks (JOINED_SCAN_REUSE_S)
 //!   link     nl80211 GET_STATION and GET_INTERFACE while joined: signal, rate, channel
-//!   joins    the vendor's wpa_supplicant through its AIDL service (supplicant)
+//!   joins    the vendor's wpa_supplicant through AIDL or HIDL (supplicant)
 //!   host     wlan0's state as One UI left it, kept in a file and given back ([`restore`]): GRO, IPv6 off, and its
 //!            IPv4 addresses removed for the session (one IP stack on the link, iOS's)
 //! Threads: frames (wlan0 to the guest), events (nl80211's scan group), control (the guest's station messages, the
@@ -729,7 +729,7 @@ impl Wlan {
             if s.is_some() { crate::log::Level::Info } else { crate::log::Level::Error },
             "wifi: {}",
             if s.is_some() {
-                "the vendor's supplicant is the bridge's: joins by its AIDL service"
+                "the vendor's supplicant is ready for joins"
             } else {
                 "no supplicant: iOS can scan but not join"
             }

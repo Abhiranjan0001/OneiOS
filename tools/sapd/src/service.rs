@@ -9,6 +9,7 @@
 //! drops the signer so the next request rebuilds it — the reference `signer.go`
 //! `get`/`drop` behaviour.
 
+use crate::fairplay_rt::FairPlayRuntime;
 use crate::nac::NacSigner;
 use crate::signer::{Config, Signer};
 use anyhow::Context;
@@ -19,6 +20,8 @@ use std::time::Duration;
 
 pub const LISTEN_ADDR: &str = "127.0.0.1:8099";
 const MAX_BODY: usize = 1 << 20;
+/// The longest `POST /note` line kept.
+const MAX_NOTE: usize = 600;
 const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
 
 struct SignerState {
@@ -33,6 +36,16 @@ struct SignerState {
 #[derive(Default)]
 struct NacState {
     signer: Option<NacSigner>,
+    degraded: Option<String>,
+}
+
+/// The paired macOS 27.0.1 (`26A434`) FairPlayIOKit + fairplayd Unicorn runtime.
+/// Built lazily (and prebuilt in the background) when `fairplayd_26A434` and
+/// `FairPlayIOKit_26A434` are staged in `fp-engines`; missing assets health-degrade
+/// FairPlay without affecting SAP or NAC.
+#[derive(Default)]
+struct FairPlayState {
+    runtime: Option<FairPlayRuntime>,
     degraded: Option<String>,
 }
 
@@ -74,6 +87,7 @@ pub struct Service {
     state: Mutex<SignerState>,
     ready: Condvar,
     nac: Mutex<NacState>,
+    fairplay: Mutex<FairPlayState>,
 }
 
 impl Service {
@@ -84,6 +98,7 @@ impl Service {
             state: Mutex::new(SignerState { signer: None, warming: false }),
             ready: Condvar::new(),
             nac: Mutex::new(NacState::default()),
+            fairplay: Mutex::new(FairPlayState::default()),
         }
     }
 
@@ -178,6 +193,10 @@ impl Service {
     /// rebuilding. The iCloud handshake and its retry live inside the signer.
     fn nac_sign(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
         let mut guard = self.nac.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("NAC lock poisoned")))?;
+        if guard.signer.as_ref().is_some_and(NacSigner::is_outdated) {
+            log("sapd[nac]: the provider provisioned another machine, rebuilding the engine");
+            guard.signer = None;
+        }
         if guard.signer.is_none() {
             if let Some(reason) = &guard.degraded {
                 return Err(SignError::Unavailable(anyhow::anyhow!("{reason}")));
@@ -225,7 +244,100 @@ impl Service {
         self.nac.try_lock().ok().and_then(|g| g.degraded.clone())
     }
 
-    /// A one-line JSON health summary of both engines for `/health`.
+    fn ensure_fairplay_locked<'a>(&self, guard: &'a mut FairPlayState) -> Result<&'a FairPlayRuntime, SignError> {
+        if guard.runtime.is_none() {
+            if let Some(reason) = &guard.degraded {
+                return Err(SignError::Unavailable(anyhow::anyhow!("{reason}")));
+            }
+            match FairPlayRuntime::open(self.home_override.as_deref()) {
+                Ok(rt) => guard.runtime = Some(rt),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    log(&format!("warning: FairPlay runtime unavailable (health-degraded): {msg}"));
+                    guard.degraded = Some(msg.clone());
+                    return Err(SignError::Unavailable(anyhow::anyhow!(msg)));
+                }
+            }
+        }
+        Ok(guard.runtime.as_ref().unwrap())
+    }
+
+    fn fairplay_mach_rpc(&self, body: &[u8], recv_cap: usize) -> Result<Vec<u8>, SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        if body.len() >= 12 && &body[..4] == b"FPME" {
+            rt.mach_rpc_envelope(body, recv_cap).map_err(SignError::Sign)
+        } else {
+            rt.mach_rpc(body, recv_cap).map_err(SignError::Sign)
+        }
+    }
+
+    fn fairplay_xpc_rpc(&self, body: &[u8]) -> Result<(Vec<u8>, String), SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        let reply = rt.xpc_rpc(body).map_err(SignError::Sign)?;
+        let trace = rt.last_trace();
+        Ok((reply, trace))
+    }
+
+    /// Binary wire format for `POST /fairplay/iokit`:
+    ///   req:  [u32 selector][u32 in_len][u32 indirect_len][u32 out_cap][in_bytes][indirect_bytes]
+    ///   resp: [i32 code][u32 out_len][u32 indirect_out_len][out_bytes][indirect_out_bytes]
+    fn fairplay_iokit_rpc(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
+        if body.len() < 16 {
+            return Err(SignError::Sign(anyhow::anyhow!("FairPlay IOKit request shorter than 16-byte header")));
+        }
+        let selector = u32::from_le_bytes(body[0..4].try_into().unwrap());
+        let in_len = u32::from_le_bytes(body[4..8].try_into().unwrap()) as usize;
+        let ind_len = u32::from_le_bytes(body[8..12].try_into().unwrap()) as usize;
+        let out_cap = u32::from_le_bytes(body[12..16].try_into().unwrap()) as usize;
+        if 16usize.saturating_add(in_len).saturating_add(ind_len) > body.len() {
+            return Err(SignError::Sign(anyhow::anyhow!("FairPlay IOKit request payload truncated")));
+        }
+        let input = &body[16..16 + in_len];
+        let indirect = &body[16 + in_len..16 + in_len + ind_len];
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        let reply = rt.iokit_call(selector, input, indirect, out_cap).map_err(SignError::Sign)?;
+        let mut out = Vec::with_capacity(12 + reply.output.len() + reply.indirect.len());
+        out.extend_from_slice(&reply.code.to_le_bytes());
+        out.extend_from_slice(&(reply.output.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(reply.indirect.len() as u32).to_le_bytes());
+        out.extend_from_slice(&reply.output);
+        out.extend_from_slice(&reply.indirect);
+        Ok(out)
+    }
+
+    fn fairplay_prebuild(&self) {
+        let Ok(mut guard) = self.fairplay.lock() else { return };
+        if guard.runtime.is_some() || guard.degraded.is_some() {
+            return;
+        }
+        match FairPlayRuntime::open(self.home_override.as_deref()) {
+            Ok(rt) => {
+                guard.runtime = Some(rt);
+                log("sapd: FairPlay Unicorn runtime ready (FairPlayIOKit + fairplayd)");
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log(&format!("warning: FairPlay runtime unavailable (health-degraded): {msg}"));
+                guard.degraded = Some(msg);
+            }
+        }
+    }
+
+    fn fairplay_ready(&self) -> bool {
+        self.fairplay.try_lock().map(|g| g.runtime.is_some()).unwrap_or(false)
+    }
+
+    fn fairplay_degraded(&self) -> Option<String> {
+        self.fairplay.try_lock().ok().and_then(|g| g.degraded.clone())
+    }
+
+    /// A one-line JSON health summary of the engines for `/health`.
     fn health_json(&self) -> String {
         let sap_ready = self.is_ready();
         let sap_flavor =
@@ -243,7 +355,18 @@ impl Service {
         } else {
             "\"ready\":false,\"available\":true".to_string()
         };
-        format!("{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}}}}\n")
+        let fp_ready = self.fairplay_ready();
+        let fp_reason = self.fairplay_degraded();
+        let fp_status = if fp_ready {
+            "\"ready\":true,\"available\":true".to_string()
+        } else if let Some(reason) = fp_reason {
+            format!("\"ready\":false,\"available\":false,\"reason\":{}", json_quote(&reason))
+        } else {
+            "\"ready\":false,\"available\":true".to_string()
+        };
+        format!(
+            "{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}},\"fairplay\":{{{fp_status}}}}}\n"
+        )
     }
 
     /// On iOS, `getaddrinfo()` blocks for 60 s inside `dnssd_clientstub` if called
@@ -311,6 +434,8 @@ impl Service {
         // health-degrades NAC without affecting SAP or the way back to One UI.
         let nac_service = Arc::clone(&service);
         std::thread::spawn(move || nac_service.nac_prebuild());
+        let fp_service = Arc::clone(&service);
+        std::thread::spawn(move || fp_service.fairplay_prebuild());
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
@@ -348,10 +473,13 @@ impl Service {
         let mut lines = head.lines();
         let request_line = lines.next().unwrap_or("").to_string();
         let mut content_length = 0usize;
+        let mut fairplay_recv_cap = 0usize;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 if k.eq_ignore_ascii_case("content-length") {
                     content_length = v.trim().parse().unwrap_or(0);
+                } else if k.eq_ignore_ascii_case("x-fairplay-recv-size") {
+                    fairplay_recv_cap = v.trim().parse::<usize>().unwrap_or(0).min(MAX_BODY);
                 }
             }
         }
@@ -409,6 +537,110 @@ impl Service {
                     log(&format!("nac-sign({} bytes) failed: {e:#}", body.len()));
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
+            },
+            ("POST", "/fairplay/mach") => {
+                let recv_cap = fairplay_recv_cap.max(body.len()).max(8192);
+                let req_id = if body.len() >= 36 && &body[..4] == b"FPME" {
+                    u32::from_le_bytes(body[32..36].try_into().unwrap_or([0; 4]))
+                } else if body.len() >= 24 {
+                    u32::from_le_bytes(body[20..24].try_into().unwrap_or([0; 4]))
+                } else {
+                    0
+                };
+                match self.fairplay_mach_rpc(body, recv_cap) {
+                    Ok(reply) => {
+                        let (rep_id, rep_rc, rep_ools) = if reply.len() >= 48 && &reply[..4] == b"FPME" {
+                            let ools = u32::from_le_bytes(reply[8..12].try_into().unwrap_or([0; 4]));
+                            let id = u32::from_le_bytes(reply[32..36].try_into().unwrap_or([0; 4]));
+                            let rc = i32::from_le_bytes(reply[44..48].try_into().unwrap_or([0; 4]));
+                            (id, rc, ools)
+                        } else if reply.len() >= 36 {
+                            let id = u32::from_le_bytes(reply[20..24].try_into().unwrap_or([0; 4]));
+                            let rc = i32::from_le_bytes(reply[32..36].try_into().unwrap_or([0; 4]));
+                            (id, rc, 0)
+                        } else {
+                            (0, 0, 0)
+                        };
+                        if rep_rc != 0 && body.len() >= 36 && &body[..4] == b"FPME" {
+                            let msz = u32::from_le_bytes(body[4..8].try_into().unwrap_or([0; 4]));
+                            let in_ools = u32::from_le_bytes(body[8..12].try_into().unwrap_or([0; 4]));
+                            let lport = u32::from_le_bytes(body[24..28].try_into().unwrap_or([0; 4]));
+                            log(&format!(
+                                "fairplay-mach({}B id={req_id} lport={lport:#x} msz={msz} in_ools={in_ools}) -> rep={}B id={rep_id} rc={rep_rc} ools={rep_ools}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        } else {
+                            log(&format!(
+                                "fairplay-mach({}B id={req_id}) -> rep={}B id={rep_id} rc={rep_rc} ools={rep_ools}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        }
+                        self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                    }
+                    Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                    Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                    Err(SignError::Sign(e)) => {
+                        log(&format!("fairplay-mach({}B id={req_id}) failed: {e:#}", body.len()));
+                        self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                    }
+                }
+            }
+            ("POST", "/fairplay/xpc") => {
+                let req_summary = summarize_fpxe(body);
+                match self.fairplay_xpc_rpc(body) {
+                    Ok((reply, trace)) => {
+                        let rep_summary = summarize_fpxe(&reply);
+                        if trace.is_empty() {
+                            log(&format!(
+                                "fairplay-xpc({}B {req_summary}) -> rep={}B {rep_summary}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        } else {
+                            log(&format!(
+                                "fairplay-xpc({}B {req_summary}) -> rep={}B {rep_summary} [{trace}]",
+                                body.len(),
+                                reply.len()
+                            ));
+                        }
+                        self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                    }
+                    Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                    Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                    Err(SignError::Sign(e)) => {
+                        log(&format!("fairplay-xpc({}B {req_summary}) failed: {e:#}", body.len()));
+                        self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                    }
+                }
+            }
+            ("POST", "/fairplay/iokit") => match self.fairplay_iokit_rpc(body) {
+                Ok(reply) => {
+                    log(&format!("fairplay-iokit({} bytes) -> reply {} bytes", body.len(), reply.len()));
+                    self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                }
+                Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                Err(SignError::Sign(e)) => {
+                    log(&format!("fairplay-iokit({} bytes) failed: {e:#}", body.len()));
+                    self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                }
+            },
+            ("GET", "/fairplay/readyz") => {
+                if self.fairplay_ready() {
+                    self.respond(&mut stream, 200, b"ok\n")
+                } else {
+                    self.respond(&mut stream, 503, b"warming\n")
+                }
+            }
+            ("POST", "/note") => {
+                log(&format!("note: {}", note_line(body)));
+                self.respond(&mut stream, 200, b"ok\n")
+            }
+            ("GET", "/identity") => match crate::nac::machine_json(None) {
+                Some(json) => self.respond_bytes(&mut stream, 200, "application/json", json.as_bytes()),
+                None => self.respond(&mut stream, 404, b"not provisioned\n"),
             },
             ("GET", "/healthz") => self.respond(&mut stream, 200, b"ok\n"),
             ("GET", "/nac/healthz" | "/absinthe-healthz") => self.respond(&mut stream, 200, b"ok\n"),
@@ -482,6 +714,11 @@ fn status_reason(status: u16) -> &'static str {
     }
 }
 
+/// A note from another process as one log line: printable ASCII only, so it cannot forge a line of its own.
+fn note_line(body: &[u8]) -> String {
+    body.iter().take(MAX_NOTE).map(|&b| if (0x20..0x7f).contains(&b) { char::from(b) } else { '?' }).collect()
+}
+
 fn find_header_end(request: &[u8]) -> Option<usize> {
     request.windows(4).position(|w| w == b"\r\n\r\n")
 }
@@ -515,15 +752,87 @@ fn console_mirror(line: &str) {
     }
 }
 
+/// Concisely summarizes an `"FPXE"` FairPlay XPC dictionary envelope for logging
+/// without exposing opaque payload bytes (e.g. `keys=2 status=0 data=352B`).
+fn summarize_fpxe(env: &[u8]) -> String {
+    if env.len() < 8 || &env[..4] != b"FPXE" {
+        return "keys=0".to_owned();
+    }
+    let count = u32::from_le_bytes(env[4..8].try_into().unwrap_or([0; 4]));
+    let mut parts = vec![format!("keys={count}")];
+    let mut pos = 8usize;
+    for _ in 0..count.min(16) {
+        if pos + 7 > env.len() {
+            break;
+        }
+        let tag = env[pos];
+        let klen = u16::from_le_bytes([env[pos + 1], env[pos + 2]]) as usize;
+        let vlen = u32::from_le_bytes(env[pos + 3..pos + 7].try_into().unwrap_or([0; 4])) as usize;
+        pos += 7;
+        if klen == 0 || pos + klen + vlen > env.len() {
+            break;
+        }
+        let key = std::str::from_utf8(&env[pos..pos + klen]).unwrap_or("?");
+        pos += klen;
+        let val = &env[pos..pos + vlen];
+        pos += vlen;
+        match tag {
+            1 => parts.push(format!("{key}={vlen}B")),
+            2 if vlen == 8 => {
+                let n = i64::from_le_bytes(val.try_into().unwrap_or([0; 8]));
+                parts.push(format!("{key}={n}"));
+            }
+            3 if vlen == 8 => {
+                let n = u64::from_le_bytes(val.try_into().unwrap_or([0; 8]));
+                parts.push(format!("{key}={n}"));
+            }
+            4 if vlen == 1 => parts.push(format!("{key}={}", val[0] != 0)),
+            5 => parts.push(format!("{key}=str({vlen}B)")),
+            _ => parts.push(format!("{key}=tag{tag}({vlen}B)")),
+        }
+    }
+    parts.join(" ")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summarize_fpxe_reports_status_and_data_lengths() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"FPXE");
+        buf.extend_from_slice(&2u32.to_le_bytes());
+        // status = -42003 (i64)
+        buf.push(2);
+        buf.extend_from_slice(&6u16.to_le_bytes());
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        buf.extend_from_slice(b"status");
+        buf.extend_from_slice(&(-42003i64).to_le_bytes());
+        // data = 352 bytes
+        buf.push(1);
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&352u32.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&vec![0u8; 352]);
+        assert_eq!(summarize_fpxe(&buf), "keys=2 status=-42003 data=352B");
+        assert_eq!(summarize_fpxe(b"bad"), "keys=0");
+    }
 
     #[test]
     fn header_end_found() {
         let req = b"POST /sign HTTP/1.1\r\nContent-Length: 3\r\n\r\nabc";
         assert_eq!(find_header_end(req), Some(38));
         assert_eq!(find_header_end(b"no end here"), None);
+    }
+
+    #[test]
+    fn note_stays_one_short_line() {
+        assert_eq!(
+            note_line(b"store sign-in: HTTP 200\nsapd: signer ready"),
+            "store sign-in: HTTP 200?sapd: signer ready"
+        );
+        assert_eq!(note_line(&[b'a'; MAX_NOTE + 1]).len(), MAX_NOTE);
     }
 
     #[test]
@@ -545,6 +854,7 @@ mod tests {
         assert!(json.contains("\"mandatory\":true"), "{json}");
         assert!(json.contains("\"sap\":{\"ready\":false"), "{json}");
         assert!(json.contains("\"nac\":{"), "{json}");
+        assert!(json.contains("\"fairplay\":{\"ready\":false"), "{json}");
     }
 
     #[test]

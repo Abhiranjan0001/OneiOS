@@ -18,6 +18,8 @@ use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::size_of;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::collections::BTreeMap;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::sync::OnceLock;
 
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::lock::{Hold, Lock};
@@ -106,13 +108,15 @@ pub mod gpulink {
     pub const kDisplaySurface: Op = 31;
     /// The calling process's thread in[0] (a host thread id) carries iOS's frames: the
     /// compositor's render/swap thread, or the main thread of an app. in[1] is 1 for the
-    /// compositor, and 0 or absent for an app. The host puts it under the frame's performance
+    /// compositor, 2 for a cold foreground launch, and 0 or absent for an ordinary app.
+    /// The host puts it under the frame's performance
     /// hint with its own frame threads, the compositor's before the apps' where capped
     /// (`runtime/ikernel-gpuhost/src/frame_hint.rs`). kIOReturnBadArgument where the thread is
     /// not the caller's. Of no client.
     pub const kFrameThread: Op = 17;
     pub const kSurfacePoll: Op = 18;
     pub const kSurfaceClientGone: Op = 19;
+    pub const kSurfacePublish: Op = 20;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -564,6 +568,73 @@ static g_plain: Global<Vec<c_int>> = Global::new(Vec::new());
 static g_plain_all: Global<Vec<c_int>> = Global::new(Vec::new());
 const PLAIN_PRIVATE_FD: c_int = 2000; // above spawn's CLOEXEC_DEFAULT sweep, like fileports
 
+// The registry survives a cameracaptured restart. Track the process that answered
+// kHello, even if its socket name has since been rebound by another process.
+static GPU_HOST_PEER: OnceLock<GpuHostPeer> = OnceLock::new();
+
+struct GpuHostPeer {
+    pid: libc::pid_t,
+    pidfd: Option<OwnedFd>,
+}
+
+impl GpuHostPeer {
+    fn from_socket(fd: c_int) -> Option<Self> {
+        let mut peer = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = size_of::<libc::ucred>() as libc::socklen_t;
+        // SAFETY: the handshake socket is still open and the length describes peer.
+        let rc = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, core::ptr::from_mut(&mut peer).cast(), &mut len)
+        };
+        if rc != 0 || len as usize != size_of::<libc::ucred>() || peer.pid <= 0 {
+            return None;
+        }
+        Some(Self { pid: peer.pid, pidfd: Self::private_pidfd(peer.pid) })
+    }
+
+    fn private_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
+        // SAFETY: pidfd_open takes two scalars and returns a new CLOEXEC fd.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) } as c_int;
+        if raw < 0 {
+            return None;
+        }
+        // SAFETY: this is the sole owner of the successful pidfd_open result.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        if raw >= PLAIN_PRIVATE_FD {
+            return Some(fd);
+        }
+        // Guest spawn closes unnamed low descriptors. If the limit is too low
+        // for a private slot, drop the original and use the handshake PID.
+        // SAFETY: fd is live and F_DUPFD_CLOEXEC returns a distinct descriptor.
+        let high = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, PLAIN_PRIVATE_FD) };
+        (high >= 0).then(|| unsafe { OwnedFd::from_raw_fd(high) })
+    }
+
+    fn alive(&self) -> bool {
+        let Some(fd) = &self.pidfd else {
+            // SAFETY: signal zero only queries existence. EPERM still identifies a live peer.
+            return unsafe { libc::kill(self.pid, 0) } == 0 || errno() == libc::EPERM;
+        };
+        let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 };
+        loop {
+            // SAFETY: one live pidfd, no wait. Exit or an invalid fd makes the bridge unavailable.
+            let ready = unsafe { libc::poll(&mut p, 1, 0) };
+            if ready >= 0 || errno() != libc::EINTR {
+                return ready == 0;
+            }
+        }
+    }
+}
+
+/// Only the Reims socket backend depends on a separate process for Metal preview.
+pub(crate) fn camera_preview_available() -> bool {
+    host_empty() || GPU_HOST_PEER.get().is_some_and(GpuHostPeer::alive)
+}
+
+pub(crate) fn is_host_pidfd(fd: c_int) -> bool {
+    fd >= PLAIN_PRIVATE_FD
+        && GPU_HOST_PEER.get().and_then(|peer| peer.pidfd.as_ref()).is_some_and(|p| p.as_raw_fd() == fd)
+}
+
 // The surface RAM's file here: -1 before the first ask, -2 where the host explicitly answered
 // kIOReturnUnsupported, >= 0 once opened. Atomic fast path avoids locking g_ram_lock per surface.
 static g_ram_lock: Mutex = Mutex::new();
@@ -824,6 +895,52 @@ fn reply_recv_cap(op: gpulink::Op, struct_out_max: u64) -> usize {
     }
 }
 
+/// Take the one optional SCM_RIGHTS descriptor. Even a truncated message can
+/// have installed descriptors in the receiver, including a second FD in the
+/// alignment padding of CMSG_SPACE(sizeof(int)).
+///
+/// SAFETY: reply is the result of recvmsg and owns any descriptors it names.
+unsafe fn take_reply_fd(reply: &libc::msghdr) -> Result<c_int, ()> {
+    let mut got = -1;
+    let mut bad = reply.msg_flags & (libc::MSG_TRUNC | libc::MSG_CTRUNC) != 0;
+    // SAFETY: validate each header against the returned control length before walking its payload.
+    unsafe {
+        let mut cm = libc::CMSG_FIRSTHDR(reply);
+        while !cm.is_null() {
+            let off = cm as usize - reply.msg_control as usize;
+            let len = (*cm).cmsg_len as usize;
+            let header = libc::CMSG_LEN(0) as usize;
+            if len < header || len > (reply.msg_controllen as usize).saturating_sub(off) {
+                bad = true;
+                break;
+            }
+            if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = len - header;
+                bad |= bytes != size_of::<c_int>();
+                for i in 0..bytes / size_of::<c_int>() {
+                    let fd = libc::CMSG_DATA(cm).cast::<c_int>().add(i).read_unaligned();
+                    if fd < 0 {
+                        bad = true;
+                    } else if got == -1 {
+                        got = fd;
+                    } else {
+                        close_fd(fd);
+                        bad = true;
+                    }
+                }
+            }
+            cm = libc::CMSG_NXTHDR(reply, cm);
+        }
+    }
+    if bad {
+        if got >= 0 {
+            close_fd(got);
+        }
+        return Err(());
+    }
+    Ok(got)
+}
+
 /// One request and its reply. The reply's bytes past its header land in `bytes`, a file it
 /// carries in *passed.
 pub(crate) fn exchange(
@@ -907,25 +1024,9 @@ pub(crate) fn exchange_with_fd(
         if n < 0 {
             return false;
         }
-        let mut got: c_int = -1;
-        let mut valid_control = reply.msg_flags & libc::MSG_CTRUNC == 0;
-        let mut cm = libc::CMSG_FIRSTHDR(&reply);
-        while !cm.is_null() {
-            if (*cm).cmsg_level == libc::SOL_SOCKET && (*cm).cmsg_type == libc::SCM_RIGHTS {
-                let payload = ((*cm).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
-                for i in 0..payload / size_of::<c_int>() {
-                    let received = libc::CMSG_DATA(cm).cast::<c_int>().add(i).read_unaligned();
-                    if got < 0 {
-                        got = received;
-                    } else {
-                        libc::close(received);
-                        valid_control = false;
-                    }
-                }
-            }
-            cm = libc::CMSG_NXTHDR(&reply, cm);
-        }
-        let mut ok = valid_control && n >= rp_size as isize && (reply.msg_flags & libc::MSG_TRUNC) == 0;
+        let received = take_reply_fd(&reply);
+        let mut ok = n >= rp_size as isize && received.is_ok();
+        let got = received.unwrap_or(-1);
         if ok {
             *rp = recv_buf.cast::<gpulink::Reply>().read_unaligned();
             ok = rp_size + rp.struct_out_size as usize == n as usize && rp.scalars_out <= gpulink::kScalars;
@@ -1473,6 +1574,12 @@ pub fn use_host(socket_path: &CStr) -> bool {
     let mut bytes = Vec::new();
     let ok =
         exchange(fd, &rq, core::ptr::null(), &mut rp, &mut bytes, None) && rp.result == 0 && adopt(socket_path, &bytes);
+    if ok {
+        if let Some(peer) = GpuHostPeer::from_socket(fd) {
+            // use_host runs once at startup, before the first guest fork.
+            let _ = GPU_HOST_PEER.set(peer);
+        }
+    }
     close_fd(fd);
     if ok {
         copy_cstr(&mut g!(g_host)[..], path);
@@ -1759,8 +1866,22 @@ pub fn reset() {
     }
     // `reset()` runs on the main thread of every exec'd image after `PR_SET_NAME` has updated comm.
     // Register SpringBoard and app main threads once for the GPU host's guest frame hint session.
-    if app {
+    if app && !cold_launch(path) {
         frame_thread(false);
+    }
+}
+
+fn cold_launch(path: &[u8]) -> bool {
+    crate::identity::ios()
+        && is_frame_app_process(path)
+        && crate::loader::readahead::launch_app(path, crate::threads::current_process_is_app())
+}
+
+/// Called after any suspended start, immediately before dyld enters the guest.
+pub(crate) fn start_launch(path: &[u8]) {
+    if cold_launch(path) {
+        register_frame_thread(2);
+        crate::home_cores::begin_launch();
     }
 }
 
@@ -2183,14 +2304,18 @@ pub enum Present {
     NotRendered,
 }
 
-fn send_frame_thread_on(fd: c_int, tid: i32, compositor: bool) -> i32 {
-    plain_call(fd, gpulink::kFrameThread, &[tid as u64, u64::from(compositor)], None)
+fn send_frame_thread_on(fd: c_int, tid: i32, kind: u64) -> i32 {
+    plain_call(fd, gpulink::kFrameThread, &[tid as u64, kind], None)
 }
 
 /// Names the calling thread to the GPU host as a frame thread (`gpulink::kFrameThread`): `compositor`
 /// for the compositor's render/swap thread, `false` for an app's main thread. No-op without a host or
 /// when `ikernel-features=-frame-hint` disables frame hints.
 pub fn frame_thread(compositor: bool) {
+    register_frame_thread(u64::from(compositor));
+}
+
+fn register_frame_thread(kind: u64) {
     if host_empty() || !crate::features::on(crate::features::Feature::FrameHint) {
         return;
     }
@@ -2203,7 +2328,7 @@ pub fn frame_thread(compositor: bool) {
     if fd < 0 {
         return;
     }
-    let _ = send_frame_thread_on(fd, tid, compositor);
+    let _ = send_frame_thread_on(fd, tid, kind);
     close_fd(fd);
 }
 
@@ -2455,6 +2580,11 @@ pub fn surface_lock_batch(ids: impl IntoIterator<Item = u32>, read_only: bool) -
     }
 }
 
+/// Hand off CPU writes to a cached texture without unlocking the surface.
+pub fn surface_publish(id: u32) {
+    let _ = any_call(gpulink::kSurfacePublish, &[id as u64]);
+}
+
 pub fn surface_polling() -> bool {
     g_ram_polling.load(Ordering::Acquire)
 }
@@ -2504,6 +2634,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn camera_preview_tracks_the_handshake_peer_after_socket_close() {
+        use std::os::unix::net::UnixStream;
+
+        let (socket, server) = UnixStream::pair().unwrap();
+        let peer = GpuHostPeer::from_socket(socket.as_raw_fd()).unwrap();
+        assert_eq!(peer.pid, getpid());
+        drop((socket, server));
+        assert!(peer.alive());
+        assert!(GpuHostPeer::from_socket(-1).is_none());
+    }
+
+    #[test]
+    fn camera_preview_stops_matching_after_gpu_host_exit() {
+        use std::process::{Command, Stdio};
+
+        // The boot peer is immutable for the lifetime of the process.
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        assert!(camera_preview_available()); // Direct backends have no Reims socket.
+        crate::iokit::assert_camera_discovery(true);
+        copy_cstr(&mut g!(g_host)[..], b"@test-preview");
+        assert!(!camera_preview_available()); // No identifiable peer yet.
+        crate::iokit::assert_camera_discovery(false);
+        let mut child = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        let fallback = GpuHostPeer { pid, pidfd: None };
+        let peer = GpuHostPeer { pid, pidfd: GpuHostPeer::private_pidfd(pid) };
+        let private = peer.pidfd.as_ref().map(AsRawFd::as_raw_fd);
+        assert!(GPU_HOST_PEER.set(peer).is_ok());
+        if let Some(fd) = private {
+            assert!(fd >= PLAIN_PRIVATE_FD);
+            assert!(is_host_pidfd(fd));
+            use crate::gen::{B_close, B_dup, B_dup2, B_fcntl};
+            let mut ctx = crate::trap::Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            for (sys, args) in [
+                (B_close, [fd as u64, 0, 0]),
+                (B_dup, [fd as u64, 0, 0]),
+                (B_dup2, [0, fd as u64, 0]),
+                (B_fcntl, [fd as u64, 0, 0]),
+            ] {
+                assert_eq!(crate::bsd::bsd(&mut ctx, sys, &args), crate::trap::Sys::fail(crate::darwin::EBADF_));
+            }
+            // SAFETY: the cached pidfd is still owned by GPU_HOST_PEER.
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_GETFD) }, libc::FD_CLOEXEC);
+        }
+        assert!(!is_host_pidfd(-1));
+        assert!(camera_preview_available());
+        assert!(fallback.alive());
+        crate::iokit::assert_camera_discovery(true);
+        // wait closes the stdin pipe, releasing the child without a timing race.
+        assert!(child.wait().unwrap().success());
+        assert!(!camera_preview_available());
+        assert!(!fallback.alive());
+        crate::iokit::assert_camera_discovery(false);
+    }
+
+    #[test]
     fn frame_thread_classification_and_wire_packet() {
         // Compositor processes
         assert!(is_compositor_process(b"/usr/libexec/backboardd"));
@@ -2539,7 +2727,7 @@ mod tests {
         let server = std::thread::spawn(move || {
             let mut rq = gpulink::Request::default();
             let mut got = Vec::new();
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let n = unsafe {
                     libc::recv(
                         b.as_raw_fd(),
@@ -2558,14 +2746,16 @@ mod tests {
             }
             got
         });
-        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 1234, false), 0);
-        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 5678, true), 0);
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 1234, 0), 0);
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 5678, 1), 0);
+        assert_eq!(send_frame_thread_on(a.as_raw_fd(), 9012, 2), 0);
         let got = server.join().unwrap();
         assert_eq!(
             got,
             vec![
                 (gpulink::kMagic, gpulink::kFrameThread, 2, 1234, 0),
                 (gpulink::kMagic, gpulink::kFrameThread, 2, 5678, 1),
+                (gpulink::kMagic, gpulink::kFrameThread, 2, 9012, 2),
             ]
         );
         assert_eq!(gpulink::kFrameThread, 17);
@@ -2997,6 +3187,46 @@ mod tests {
             }
             assert_eq!(storage, buf.as_ptr());
             LARGE_REPLY.set(buf);
+        }
+    }
+
+    #[test]
+    fn gpu_reply_rejects_short_control_and_closes_truncated_or_surplus_rights() {
+        // SAFETY: aligned space for one header and two descriptors, each handed off exactly once.
+        unsafe {
+            let mut storage = [0u64; 4];
+            let mut msg: libc::msghdr = core::mem::zeroed();
+            assert_eq!(take_reply_fd(&msg), Ok(-1));
+            msg.msg_control = storage.as_mut_ptr().cast();
+            msg.msg_controllen = libc::CMSG_SPACE(8) as _;
+            let cm = libc::CMSG_FIRSTHDR(&msg);
+            (*cm).cmsg_level = libc::SOL_SOCKET;
+            (*cm).cmsg_type = libc::SCM_RIGHTS;
+            (*cm).cmsg_len = (libc::CMSG_LEN(0) - 1) as _;
+            assert!(take_reply_fd(&msg).is_err());
+            for (count, flags) in [(1, 0), (1, libc::MSG_TRUNC), (1, libc::MSG_CTRUNC), (2, 0)] {
+                let mut pipe = [-1; 2];
+                assert_eq!(libc::pipe2(pipe.as_mut_ptr(), libc::O_NONBLOCK), 0);
+                msg.msg_flags = flags;
+                (*cm).cmsg_len = libc::CMSG_LEN(4 * count) as _;
+                let fds = libc::CMSG_DATA(cm).cast::<c_int>();
+                fds.write_unaligned(pipe[1]);
+                if count == 2 {
+                    let second = libc::dup(pipe[1]);
+                    assert!(second >= 0);
+                    fds.add(1).write_unaligned(second);
+                }
+                let result = take_reply_fd(&msg);
+                if count == 1 && flags == 0 {
+                    assert_eq!(result, Ok(pipe[1]));
+                    close_fd(pipe[1]);
+                } else {
+                    assert_eq!(result, Err(()));
+                }
+                let mut byte = 0u8;
+                assert_eq!(libc::read(pipe[0], core::ptr::from_mut(&mut byte).cast(), 1), 0);
+                close_fd(pipe[0]);
+            }
         }
     }
 

@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 /// Where `adb push` puts the files before root's script takes them (stage.sh's TMP).
 const TMP: &str = "/data/local/tmp/oneios-stage-tmp";
-pub const APP_ID: &str = "com.fahadali.oneos";
+pub const APP_ID: &str = "com.akshaynexus.oneios";
+pub(crate) const LEGACY_APP_ID: &str = "com.fahadali.oneos";
 const ROOT_SH: &str = "/data/local/tmp/oneios/bin/oneios_root.sh";
 
 /// The phone's clock, in seconds.
@@ -25,15 +26,35 @@ pub fn phone_epoch(adb: &Adb) -> Result<u64> {
 pub fn installed_app(adb: &Adb, id: &str) -> Result<Option<(u64, String)>> {
     plain(id, "the application id")?;
     let r = adb.shell(&format!("dumpsys package {id}"))?;
-    let field = |key: &str| -> Option<String> {
-        r.out
-            .lines()
-            .find_map(|line| line.split_whitespace().find_map(|word| word.strip_prefix(key).map(str::to_string)))
-    };
-    Ok(match (field("versionCode=").and_then(|v| v.parse().ok()), field("versionName=")) {
-        (Some(code), name) => Some((code, name.unwrap_or_default())),
-        _ => None,
-    })
+    Ok(package_version(&r.out, id))
+}
+
+// A probe or guest package can share the full manager's prefix. Read both fields
+// from the exact package's block, even when dumpsys lists several packages.
+fn package_version(dump: &str, id: &str) -> Option<(u64, String)> {
+    let header = format!("Package [{id}]");
+    let mut lines = dump.lines().map(str::trim);
+    lines.find(|line| line.starts_with(&header))?;
+    let mut code = None;
+    let mut name = "";
+    for line in lines.take_while(|line| !line.starts_with("Package [")) {
+        if let Some(value) = line.strip_prefix("versionCode=") {
+            code = value.split_whitespace().next()?.parse().ok();
+        } else if let Some(value) = line.strip_prefix("versionName=") {
+            name = value;
+        }
+    }
+    Some((code?, name.to_owned()))
+}
+
+/// Prefer the manager on the new package even when the old installation is retained for migration.
+pub(crate) fn installed_manager(adb: &Adb) -> Result<Option<(&'static str, u64, String)>> {
+    for id in [APP_ID, LEGACY_APP_ID] {
+        if let Some((code, name)) = installed_app(adb, id)? {
+            return Ok(Some((id, code, name)));
+        }
+    }
+    Ok(None)
 }
 
 // ---------------------------------------------------------------- status
@@ -50,9 +71,9 @@ pub fn status(adb: &Adb) -> Result<()> {
     println!("root: yes");
     // the phone xnuhost will find at its start (runtime/bridges/hw/host_device.rs's table): getprop and two sysfs files
     println!("{}", crate::host::line(&crate::host::read(adb)?));
-    match installed_app(adb, APP_ID)? {
-        Some((code, name)) => println!("app: {APP_ID} {name} (versionCode {code})"),
-        None => println!("app: {APP_ID} is not installed"),
+    match installed_manager(adb)? {
+        Some((id, code, name)) => println!("app: {id} {name} (versionCode {code})"),
+        None => println!("app: {APP_ID} is not installed (also checked {LEGACY_APP_ID})"),
     }
     // The session pid file survives a successful return; do not fall back to it for a live-process report.
     let probe = adb.root(&format!(
@@ -202,18 +223,71 @@ mod bootui_tests {
 
 // ---------------------------------------------------------------- switch and return
 
+// A partial hosted stage still goes through image_check. Only a runtime
+// which advertises native startup can hand this check to its own preflight.
+const SWITCH_STAGE: &str = r#"
+for f in image image.conf image.ids image.sha256; do
+    if [ -e "$f" ] || [ -L "$f" ]; then echo image; exit 0; fi
+done
+if [ -f oneios_switch.sh ] && [ ! -L oneios_switch.sh ] && grep -Fxq 'ONEIOS_IKERNEL_WITHOUT_IMAGE=1' oneios_switch.sh; then
+    echo ikernel
+else
+    echo image
+fi
+"#;
+
+fn native_switch_build(status: &[String]) -> Result<&str> {
+    let field = |prefix: &str| {
+        let mut values = status.iter().filter_map(|line| line.strip_prefix(prefix));
+        values.next().filter(|_| values.next().is_none())
+    };
+    let (Some("ikernel 1 1"), Some("ios"), Some(build @ ("24B156" | "24C69"))) =
+        (field("@@RESULT engine "), field("@@RESULT guest-os "), field("@@RESULT native "))
+    else {
+        bail!("no hosted image: select iKernel with a verified 24B156 or 24C69 iOS installation, or restore the image");
+    };
+    if !status.iter().any(|s| s == "@@OK status") {
+        bail!("iKernel preflight did not complete");
+    }
+    match field("@@RESULT ready ") {
+        Some("1") => Ok(build),
+        Some(reason) => bail!("iKernel preflight refused: {}", reason.trim_start_matches("0 ")),
+        None => bail!("iKernel preflight did not confirm readiness"),
+    }
+}
+
+/// Show the installed script's full check, including diagnostics omitted from the manager's status.
+pub fn preflight(adb: &Adb) -> Result<()> {
+    adb.need_root()?;
+    adb.refuse_in_session()?;
+    let result = adb.root(&format!(
+        "ONEIOS_APP=1 ONEIOS_ACK_EXPERIMENTAL=1 ONEIOS_CHECK_QUICK=0 /system/bin/sh {STAGE}/oneios_switch.sh --check 2>&1\n"
+    ))?;
+    print!("{}", result.out);
+    eprint!("{}", result.err);
+    if !result.ok() || !result.out.lines().any(|line| line.trim() == "PREFLIGHT OK") {
+        bail!("full switch preflight did not confirm readiness");
+    }
+    Ok(())
+}
+
 /// Start a session as the app does: the root script's preflight, then the switch, detached.
 pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     adb.need_root()?;
     adb.refuse_in_session()?;
-    // before One UI is stopped: a set xnuhost would refuse ends the session seconds after the switch
-    let n = image_check(adb)?;
-    println!("image: manifest.json and the {n} files it lists agree");
+    let stage = adb.root_ok(&format!("cd {STAGE} || exit 1\n{SWITCH_STAGE}"), "checking the switch stage")?;
+    if stage.trim() == "ikernel" {
+        // Status is read-only. The switch repeats full preflight before takeover.
+        println!("iKernel: installed {} without a hosted image", native_switch_build(&root_status(adb)?)?);
+    } else {
+        let n = image_check(adb)?;
+        println!("image: manifest.json and the {n} files it lists agree");
+    }
     let code = match version_code {
         Some(code) => code,
-        None => installed_app(adb, APP_ID)?
-            .ok_or_else(|| anyhow!("{APP_ID} is not installed, so there is no versionCode to give the switch (install it: oneios-tool app install; or --version-code N)"))?
-            .0,
+        None => installed_manager(adb)?
+            .ok_or_else(|| anyhow!("manager is not installed ({APP_ID} or {LEGACY_APP_ID}). Run oneios-tool app install or supply --version-code N"))?
+            .1,
     };
     let before = phone_epoch(adb)?;
     let r = adb.shell(&adb.root_cmd(&format!("{BUSYBOX} setsid sh {ROOT_SH} switch {code} 1")))?;
@@ -242,6 +316,72 @@ pub fn switch(adb: &Adb, version_code: Option<u64>) -> Result<u64> {
     }
     println!("switch started (versionCode {code}); One UI stops in about 40 s. Watch: oneios-tool phone log --follow --markers");
     Ok(code)
+}
+
+#[cfg(test)]
+mod switch_tests {
+    use super::{native_switch_build, package_version, APP_ID, LEGACY_APP_ID, SWITCH_STAGE};
+    use std::{fs, os::unix::fs::symlink, process::Command};
+
+    #[test]
+    fn version_fields_belong_to_the_exact_manager_package() {
+        let other =
+            format!("Package [{APP_ID}.probe]\n  versionCode=1\nPackage [{LEGACY_APP_ID}.guest]\n  versionCode=2");
+        assert_eq!(package_version(&other, APP_ID), None);
+        assert_eq!(package_version(&other, LEGACY_APP_ID), None);
+        let dump = format!(
+            "{other}\n  Package [{APP_ID}] (abc):\n    versionCode=42 minSdk=31\n    versionName=0.5.99\n{other}"
+        );
+        assert_eq!(package_version(&dump, APP_ID), Some((42, "0.5.99".into())));
+        assert_eq!(package_version(&format!("Package [{APP_ID}]\n{other}"), APP_ID), None);
+    }
+
+    #[test]
+    fn native_preflight_requires_a_capable_switch_and_no_image_records() {
+        let dir = std::env::temp_dir().join(format!("oneios-switch-stage-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _guard = oneios_common::job::temp(&dir);
+        let check = || {
+            let out = Command::new("sh").current_dir(&dir).args(["-c", SWITCH_STAGE]).output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(check(), "image\n");
+        let script = dir.join("oneios_switch.sh");
+        fs::write(&script, "# ONEIOS_IKERNEL_WITHOUT_IMAGE=1\n").unwrap();
+        assert_eq!(check(), "image\n");
+        fs::write(&script, "ONEIOS_IKERNEL_WITHOUT_IMAGE=1\n").unwrap();
+        assert_eq!(check(), "ikernel\n");
+        for name in ["image", "image.conf", "image.ids", "image.sha256"] {
+            symlink("missing", dir.join(name)).unwrap();
+            assert_eq!(check(), "image\n");
+            fs::remove_file(dir.join(name)).unwrap();
+        }
+        fs::create_dir(dir.join("image")).unwrap();
+        assert_eq!(check(), "image\n");
+    }
+
+    #[test]
+    fn only_an_installed_and_ready_native_ios_stage_can_skip_the_manifest() {
+        let ready =
+            "@@RESULT engine ikernel 1 1\n@@RESULT guest-os ios\n@@RESULT native 24B156\n@@RESULT ready 1\n@@OK status";
+        let parse = |s: &str| native_switch_build(&s.lines().map(String::from).collect::<Vec<_>>()).map(str::to_owned);
+        assert_eq!(parse(ready).unwrap(), "24B156");
+        assert_eq!(parse(&ready.replace("24B156", "24C69")).unwrap(), "24C69");
+        for (from, to) in [
+            ("24B156", "unprepared"),
+            ("24B156", "24A446"),
+            ("ikernel 1 1", "xnu 1 1"),
+            ("ikernel 1 1", "gunyah 1 1"),
+            ("ikernel 1 1", "ikernel 1 0"),
+            ("guest-os ios", "guest-os macos"),
+            ("@@OK status", ""),
+            ("ready 1", "ready 0 missing cache"),
+            ("ready 1", "ready 1\n@@RESULT ready 0"),
+        ] {
+            assert!(parse(&ready.replace(from, to)).is_err(), "{to}");
+        }
+    }
 }
 
 /// How a return ended.
@@ -525,26 +665,39 @@ pub fn stage(adb: &Adb, kind: &str, dir: &str) -> Result<()> {
         "image" => image_script(dir)?,
         _ => bail!("stage runtime|runtime-asis|image DIR"),
     };
+    let stage_names: Vec<&str> = if kind == "image" {
+        vec!["Check phone & clear temp", "Push files via adb", "Stage on phone", "Verify staged image"]
+    } else {
+        vec!["Check phone & clear temp", "Push files via adb", "Stage on phone"]
+    };
+    let tracker = oneios_common::progress::stage_pipeline(format!("Stage {kind} on phone"), &stage_names);
+    tracker.enter_stage(0);
     adb.need_root()?;
     adb.refuse_in_session()?;
     let r = adb.shell(&format!("rm -rf {TMP}"))?;
     if !r.ok() {
+        tracker.fail(format!("cannot clear {TMP} on the phone"));
         bail!("cannot clear {TMP} on the phone: {}", last_lines(&r.err, 2));
     }
+    tracker.enter_stage(1);
     adb.push(dir, TMP)?;
+    tracker.enter_stage(2);
     let r = adb.root(&script)?;
     print!("{}", r.out);
     eprint!("{}", r.err);
     if !r.ok() {
+        tracker.fail(format!("staging stopped on the phone with status {}", r.status));
         bail!("staging stopped on the phone with status {} (the files pushed are still in {TMP})", r.status);
     }
     if kind == "image" {
+        tracker.enter_stage(3);
         // said now, not at the switch: the files staged may need a manifest of their own
         match image_check(adb) {
             Ok(n) => println!("image: manifest.json and the {n} files it lists agree"),
             Err(e) => eprintln!("warning: {e:#}"),
         }
     }
+    tracker.finish();
     Ok(())
 }
 

@@ -66,6 +66,8 @@ pub enum Kind {
     Size { min: u64, max: u64 },
     /// any text shorter than max_len bytes (0: any length)
     Text { max_len: usize },
+    /// A 3GPP access point name, validated before contacting the modem.
+    Apn,
 }
 
 /// One switch of docs/switches.md.
@@ -694,16 +696,14 @@ pub const SWITCHES: &[Switch] = &[
         phone: Phone::NotBooted,
         line: false,
         auto: Some(
-            "Unset is off in iKernel; in hosted XNU Takeover it auto-enables on a physically matched Galaxy S24 Ultra \
-             or S25 Ultra.",
+            "Automatic in Takeover on Galaxy S25 Ultra with iKernel, and on matched S24 Ultra or S25 Ultra with hosted XNU.",
         ),
         ..text(
             conf("native-cellular", BOOL, "0", None),
             "Cellular",
             "Native cellular baseband",
-            "1: enable the native Qualcomm QMUX/QRTR baseband bridge in Takeover (required to opt in under iKernel; \
-             re-run sync-v54 after changing). 0: disable native cellular (overrides s26-cellular=1). Unset: off in \
-             iKernel; automatic on matched S24/S25 Ultra hosted XNU.",
+            "1: request the native Qualcomm QMUX/QRTR baseband bridge in Takeover. 0: disable it, including on S25 Ultra \
+             and when s26-cellular=1. Re-run sync-v54 after changing iKernel settings.",
         )
     },
     Switch {
@@ -1236,6 +1236,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-carplay"),
     key("ikernel-carplay-display-uuid", Kind::Text { max_len: 37 }),
     key("ikernel-log", Kind::Text { max_len: 129 }),
+    key("ikernel-log-only", Kind::Text { max_len: 129 }),
     path("runtime"),
     path("image"),
     path("data"),
@@ -1327,6 +1328,7 @@ pub const KEYS: &[Key] = &[
     flag("cpu-pin-core-ctl"),
     flag("wifi-cell-if-no-wifi"),
     flag("cell-iradio"),
+    key("native-cellular-apn", Kind::Apn),
     flag("map-defer"),
     int("task-trim-idle", 1, 86400),
     flag("thermal-cap"),
@@ -1338,6 +1340,7 @@ pub const KEYS: &[Key] = &[
     flag("s24-motion-coalesce"),
     flag("motion-coalesce"),
     flag("gpu-frame-offload"),
+    flag("decoder-av1-seq"),
     flag("task-trim-pacing"),
     int("ram-tasks-awake", 0, 4096),
     sized("ram-task-idle-cost"),
@@ -1369,6 +1372,7 @@ pub fn key_named(name: &str) -> Option<&'static Key> {
 /// A rule's kind, as the JSON names it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RuleKind {
+    Apn,
     Bool,
     Choice,
     Int,
@@ -1432,6 +1436,10 @@ impl Rule {
                 (rule.min, rule.max) = (min.into(), max.into());
             }
             Kind::Text { max_len } => rule.max_len = max_len,
+            Kind::Apn => {
+                rule.kind = RuleKind::Apn;
+                rule.max_len = APN_LIMIT + 1;
+            }
         }
         rule
     }
@@ -1449,6 +1457,9 @@ impl Rule {
     /// The values it takes, in words (for a refusal).
     pub fn describe(&self) -> String {
         let mut text = match self.kind {
+            RuleKind::Apn => {
+                "an APN up to 100 bytes with 1 to 63 ASCII letters, digits or internal hyphens per label".to_owned()
+            }
             RuleKind::Bool if self.place == Place::BootArg => "0 or 1".to_string(),
             RuleKind::Bool => "1, yes, true, 0, no or false".to_string(),
             RuleKind::Choice => format!("one of {}", self.values.join(", ")),
@@ -1492,6 +1503,19 @@ pub fn is_word(value: &str) -> bool {
     !value.is_empty() && value.len() < 128 && !value.contains(|c: char| c.is_whitespace() || c == '=')
 }
 
+pub const APN_LIMIT: usize = 100;
+
+/// Matches the modem bridge's apn_bytes_valid in pdn.c.
+pub fn valid_apn(value: &str) -> bool {
+    value.len() <= APN_LIMIT
+        && value.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+
 /// Whether `value` follows `rule`; Err says what it takes.
 pub fn check(rule: &Rule, value: &str) -> Result<(), String> {
     let refused = || Err(rule.describe());
@@ -1523,6 +1547,7 @@ pub fn check(rule: &Rule, value: &str) -> Result<(), String> {
             })
         }
         RuleKind::Size => size(value).is_some_and(|n| (rule.min..=rule.max).contains(&i128::from(n))),
+        RuleKind::Apn => valid_apn(value),
         RuleKind::Text => rule.max_len == 0 || value.len() < rule.max_len,
     };
     if ok {

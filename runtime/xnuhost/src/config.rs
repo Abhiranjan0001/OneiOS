@@ -502,6 +502,12 @@ pub struct PanelMode {
 /// The host phone's table entry, compared by identity (the table is static).
 #[derive(Clone, Copy)]
 pub struct Host(pub &'static HostDevice);
+impl Host {
+    /// These profiles retain the iKernel and hardware Metal requirements of their automatic boots.
+    fn requires_metal(self) -> bool {
+        matches!(self.0.name, "galaxy-s22" | "redmagic-11-pro-plus")
+    }
+}
 impl PartialEq for Host {
     fn eq(&self, other: &Self) -> bool {
         std::ptr::eq(self.0, other.0)
@@ -733,6 +739,7 @@ const GIVEN_KEYS: &[&str] = &[
     "wifi-cell-if-no-wifi",
     "cell-iradio",
     "native-cellular",
+    "native-cellular-apn",
     "s26-cellular",
     "map-defer",
     "wifi-ring-wait",
@@ -757,6 +764,7 @@ const GIVEN_KEYS: &[&str] = &[
     "display-drm-gpu-blit",
     "decoder",
     "decoder-codecs",
+    "decoder-av1-seq",
     "astc",
     "gpu-blob-entries",
     "gpu-down",
@@ -1043,6 +1051,8 @@ pub struct Config {
     pub cell_iradio: Option<bool>,
     /// None selects native radio automatically on supported Takeover sessions; false keeps the legacy path.
     pub native_cellular: Option<bool>,
+    /// Optional carrier data APN for the S25 host PDN fallback when CommCenter supplies no attach APN.
+    pub native_cellular_apn: Option<String>,
     /// Explicit session opt-in for the SM-S948B native baseband experiment.
     pub s26_cellular: bool,
     /// task.rs: task_map orders ride on the next release of one of the task's threads (on)
@@ -1106,6 +1116,8 @@ pub struct Config {
     /// decoder (auto), decoder-codecs (h264,hevc,vp9,av1; bits of oneencoder::proto::DECODER_CODECS): the video decoder
     pub decoder: Decoder,
     pub decoder_codecs: u32,
+    /// Keep only the last leading AV1 sequence header when av1C and the sample both supply one.
+    pub decoder_av1_seq: bool,
     /// gpu-blob-entries=N (65532, 78c4b86; 16384 before): the most entries of a guest 3D blob the device takes
     pub gpu_blob_entries: u32,
     /// gpu-down (governor): when the GPU level leaves the top
@@ -1180,7 +1192,7 @@ pub struct Config {
     pub host_root: String,
     pub host: Option<Host>,
     pub host_line: String,
-    /// Automatic profiles require iKernel's hardware Metal path. Also latched
+    /// Automatic profiles and selected named hosts require iKernel's hardware Metal path. Also latched
     /// by the switch preflight across the transition to the session namespace.
     pub require_metal: bool,
     // The camera CPU-spin workaround is not safe to infer from an SM8650/board fallback.
@@ -1546,6 +1558,7 @@ impl Config {
             wifi_cell_if_no_wifi: None,
             cell_iradio: None,
             native_cellular: None,
+            native_cellular_apn: None,
             s26_cellular: false,
             map_defer: true,
             wifi_ring_wait: true,
@@ -1571,6 +1584,7 @@ impl Config {
             display_drm_gpu_blit: false,
             decoder: Decoder::Auto,
             decoder_codecs: oneencoder::switches::ALL_CODECS,
+            decoder_av1_seq: false,
             gpu_blob_entries: GPU_BLOB_ENTRIES,
             gpu_down: GpuDown::Governor,
             gpu_kgsl_ui_rb: false,
@@ -1859,6 +1873,12 @@ impl Config {
             "wifi-cell-if-no-wifi" => self.wifi_cell_if_no_wifi = Some(flag(value)?),
             "cell-iradio" => self.cell_iradio = Some(flag(value)?),
             "native-cellular" => self.native_cellular = Some(flag(value)?),
+            "native-cellular-apn" => {
+                if !oneios_switches::valid_apn(value) {
+                    return Err(BadSetting.into());
+                }
+                self.native_cellular_apn = Some(value.to_owned());
+            }
             "s26-cellular" => self.s26_cellular = flag(value)?,
             "map-defer" => self.map_defer = flag(value)?,
             "wifi-ring-wait" => self.wifi_ring_wait = flag(value)?,
@@ -1916,6 +1936,7 @@ impl Config {
             }
             "decoder" => self.decoder = named(Decoder::parse(value))?,
             "decoder-codecs" => self.decoder_codecs = named(oneencoder::switches::parse_codecs(value))?,
+            "decoder-av1-seq" => self.decoder_av1_seq = flag(value)?,
             "gpu-blob-entries" => self.gpu_blob_entries = number(value, 16384, i64::from(GPU_BLOB_ENTRIES))?,
             "gpu-down" => self.gpu_down = named(GpuDown::parse(value))?,
             "gpu-kgsl-ui-rb" => self.gpu_kgsl_ui_rb = flag(value)?,
@@ -2236,12 +2257,12 @@ impl Config {
             if self.mode != Mode::Takeover
                 || (self.given("engine") || image.given("engine")) && self.engine != Engine::Ikernel
             {
-                return Err(ConfigError::new("automatic profiles require engine=ikernel with hardware Metal"));
+                return Err(ConfigError::new("this profile requires engine=ikernel with hardware Metal"));
             }
             self.engine = Engine::Ikernel;
             if self.given("session-mode") || image.given("session-mode") {
                 if self.session_mode != SessionMode::Takeover {
-                    return Err(ConfigError::new("automatic profiles require session-mode=takeover"));
+                    return Err(ConfigError::new("this profile requires session-mode=takeover"));
                 }
             } else {
                 self.session_mode = SessionMode::Takeover;
@@ -2287,7 +2308,7 @@ impl Config {
             self.gpu = if image.given("gpu") { image.gpu } else { device.gpu };
         }
         if self.require_metal && self.gpu == Gpu::TwoD {
-            return Err(ConfigError::new("automatic profiles require hardware Metal, remove gpu=2d"));
+            return Err(ConfigError::new("this profile requires hardware Metal, remove gpu=2d"));
         }
         if self.host.is_some_and(|host| host.0.name == "galaxy-a35") {
             if self.gpu == Gpu::ThreeD {
@@ -2340,6 +2361,10 @@ impl Config {
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
+        take!(self, image, "decoder-av1-seq", decoder_av1_seq);
+        if !self.given("decoder-av1-seq") && !image.given("decoder-av1-seq") && device.given("decoder-av1-seq") {
+            self.decoder_av1_seq = device.decoder_av1_seq;
+        }
         take!(self, image, "astc", astc);
         take!(self, image, "gpu-blob-entries", gpu_blob_entries);
         take!(self, image, "gpu-down", gpu_down);
@@ -2439,9 +2464,19 @@ impl Config {
         }
         take!(self, image, "cell-iradio", cell_iradio);
         take!(self, image, "native-cellular", native_cellular);
+        take!(self, image, "native-cellular-apn", native_cellular_apn);
         take!(self, image, "s26-cellular", s26_cellular);
         if !self.given("cell-iradio") && !image.given("cell-iradio") && device.given("cell-iradio") {
             self.cell_iradio = device.cell_iradio;
+        }
+        if !self.given("native-cellular") && !image.given("native-cellular") && device.given("native-cellular") {
+            self.native_cellular = device.native_cellular;
+        }
+        if !self.given("native-cellular-apn")
+            && !image.given("native-cellular-apn")
+            && device.given("native-cellular-apn")
+        {
+            self.native_cellular_apn = device.native_cellular_apn.clone();
         }
         self.hw.merge(&image.hw); // each hw-backend setting: the command line's, else the image set's,
         self.hw.merge(&device.hw); // else the host phone's
@@ -2703,7 +2738,7 @@ impl Config {
             self.ram_session_reserve = device.ram_session_reserve;
         }
         if self.require_metal && self.ikernel.gpu_host != "auto" {
-            return Err(ConfigError::new("automatic profiles require ikernel-gpu-host=auto"));
+            return Err(ConfigError::new("this profile requires ikernel-gpu-host=auto"));
         }
         let (runtime, image_dir, data, host_root) =
             (self.runtime.clone(), self.image.clone(), self.data.clone(), self.host_root.clone());
@@ -2720,7 +2755,7 @@ impl Config {
         });
         if self.require_metal && self.ikernel.gpu_host().is_none() {
             return Err(ConfigError::new(
-                "automatic profiles need the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
+                "this profile needs the bundled bin/ikernel-gpuhost and ikernel-gpu-host=auto",
             ));
         }
         if !self.given("display") && !image.given("display") {
@@ -3076,6 +3111,7 @@ impl Config {
             return Ok((device, auto_backend));
         };
         self.host = Some(Host(entry));
+        self.require_metal |= Host(entry).requires_metal();
         if entry.name == "galaxy-s25-ultra"
             && facts.model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
         {
@@ -3180,8 +3216,9 @@ impl Config {
                 } else {
                     ""
                 };
+                let metal = if Host(e).requires_metal() { " engine=ikernel metal=required" } else { "" };
                 format!(
-                    "host-info: device={} takeover={}{}{takeover_display}{profile} ({why})",
+                    "host-info: device={} takeover={}{metal}{}{takeover_display}{profile} ({why})",
                     e.name,
                     if e.takeover { "yes" } else { "untested" },
                     if oneui { " clocks-top=oneui" } else { "" }
@@ -3334,6 +3371,7 @@ impl Config {
             | "pen"
             | "pen-rotate"
             | "encoder"
+            | "decoder-av1-seq"
             | "session-mode"
             | "wifi"
             | "gpu-level"
@@ -3353,6 +3391,8 @@ impl Config {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "native-cellular"
+            | "native-cellular-apn"
             | "s26-cellular" => self.given(key) || image.given(key),
             "boot-args-add" => false,
             _ => {
@@ -3501,6 +3541,7 @@ fn device_key(key: &str) -> bool {
             | "pen-rotate"
             | "touch-rotate"
             | "encoder"
+            | "decoder-av1-seq"
             | "session-mode"
             | "wifi"
             | "gpu-level"
@@ -3519,6 +3560,8 @@ fn device_key(key: &str) -> bool {
             | "cpu-pin"
             | "wifi-cell-if-no-wifi"
             | "cell-iradio"
+            | "native-cellular"
+            | "native-cellular-apn"
             | "s26-cellular"
             | "touch-rim-mm"
     ) || key.starts_with("hw-backend")

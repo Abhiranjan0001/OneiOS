@@ -1,0 +1,23 @@
+--- a/sshpty.c
++++ b/sshpty.c
+@@ -50,18 +50,14 @@
+ {
+ #if defined(HAVE_OPENPTY)
+ 	/* exists in recent (4.4) BSDs and OSF/1 */
+-	char *name;
++	char name[128] = {0};
+ 	int i;
+ 
+-	i = openpty(ptyfd, ttyfd, NULL, NULL, NULL);
++	i = openpty(ptyfd, ttyfd, name, NULL, NULL);
+ 	if (i < 0) {
+ 		dropbear_log(LOG_WARNING, 
+ 				"pty_allocate: openpty: %.100s", strerror(errno));
+ 		return 0;
+-	}
+-	name = ttyname(*ttyfd);
+-	if (!name) {
+-		dropbear_exit("ttyname fails for openpty device");
+ 	}
+ 
+ 	strlcpy(namebuf, name, namebuflen);	/* possible truncation */

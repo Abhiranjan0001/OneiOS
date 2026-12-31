@@ -166,12 +166,51 @@ pub fn get() -> &'static Identity {
     unsafe { &*IDENTITY.get() }
 }
 
+// Presentation only. All profile and hardware decisions use the installed root.
+static DISPLAY_MODEL: std::sync::OnceLock<std::ffi::CString> = std::sync::OnceLock::new();
+
+fn valid_model(model: &[u8]) -> bool {
+    let Some(mut numbers) = [b"iPhone".as_slice(), b"iPad", b"iPod"]
+        .into_iter()
+        .find_map(|p| model.strip_prefix(p))
+        .map(|s| s.split(|&b| b == b','))
+    else {
+        return false;
+    };
+    let component = |s: &[u8]| matches!(s, [b'1'..=b'9'] | [b'1'..=b'9', b'0'..=b'9']);
+    numbers.next().is_some_and(component) && numbers.next().is_some_and(component) && numbers.next().is_none()
+}
+
+pub fn configure_device_model(model: &CStr) -> bool {
+    ios() && valid_model(model.to_bytes()) && DISPLAY_MODEL.set(model.to_owned()).is_ok()
+}
+
+pub fn model_override() -> Option<&'static CStr> {
+    DISPLAY_MODEL.get().map(|s| s.as_c_str())
+}
+
+pub fn displayed_model() -> &'static CStr {
+    model_override().unwrap_or_else(|| get().machine())
+}
+
+#[test]
+fn model_override_requires_canonical_mobile_identifiers() {
+    for valid in [c"iPhone18,2", c"iPad1,1", c"iPod99,99"] {
+        assert!(valid_model(valid.to_bytes()));
+    }
+    for bad in
+        [c"Mac1,1", c"iPhone", c"iPhone0,1", c"iPad1,01", c"iPod100,2", c"iPad1,1,1", c"iPhone1,-2", c"iPhone18,2 "]
+    {
+        assert!(!valid_model(bad.to_bytes()));
+    }
+}
+
 pub fn display_scale() -> u32 {
     SCALE.load(Ordering::Relaxed)
 }
 
 // iDroid PhoneDisplay and kernel/identity.cpp: canonical even-point heights
-// from the stock iPhone aspect ratio to 21:9, including exact panel fits.
+// from the stock iPhone aspect ratio through the optional 22.5:9 immersive layout.
 fn phone_mode(spec: &CStr) -> Option<(u32, u32, u32)> {
     let text = spec.to_str().ok()?;
     let (size, scale) = text.split_once('@')?;
@@ -194,7 +233,7 @@ fn phone_mode(spec: &CStr) -> Option<(u32, u32, u32)> {
         return None;
     }
     let min = 2 * ((points * 422 + 195) / 390) * scale;
-    let max = 2 * ((points * 7 + 3) / 6) * scale;
+    let max = 2 * ((points * 5 + 2) / 4) * scale;
     ((min..=max).contains(&h) && h % (2 * scale) == 0).then_some((w, h, scale))
 }
 
@@ -205,8 +244,12 @@ fn idroid_phone_layouts_use_even_points_and_native_fit() {
     assert_eq!(phone_mode(c"812x1760@2"), Some((812, 1760, 2)));
     assert_eq!(phone_mode(c"1170x2532@3"), Some((1170, 2532, 3)));
     assert!(phone_mode(c"720x1680@2").is_some());
+    assert!(phone_mode(c"720x1684@2").is_some());
+    assert!(phone_mode(c"720x1800@2").is_some());
+    assert!(phone_mode(c"1080x2700@3").is_some());
+    assert!(phone_mode(c"1080x2706@3").is_none());
     for bad in
-        [c"720x1560@3", c"720x1562@2", c"720x1684@2", c"720x1552@2", c"0720x1560@2", c"720x1560@2x", c"720x1560@0"]
+        [c"720x1560@3", c"720x1562@2", c"720x1804@2", c"720x1552@2", c"0720x1560@2", c"720x1560@2x", c"720x1560@0"]
     {
         assert_eq!(phone_mode(bad), None);
     }
@@ -220,14 +263,15 @@ pub unsafe fn configure_display(spec: &CStr) -> bool {
     if !phone() {
         return false;
     }
-    // Match the hosted OneiOS S24 Ultra layout: 393x852 points at @3, independent of physical scanout pixels.
-    if spec == c"1179x2556@3" {
+    // Keep the S24 Ultra canvas independent of physical scanout, at either requested scale.
+    if spec == c"1179x2556@2" || spec == c"1179x2556@3" {
+        let scale = if spec == c"1179x2556@2" { 2 } else { 3 };
         // SAFETY: caller provides exclusive startup access.
         let id = unsafe { &mut *IDENTITY.get() };
         id.panel_width = 1179;
         id.panel_height = 2556;
         id.panel_ppi = (460 * 1179 + 585) / 1170;
-        SCALE.store(3, Ordering::Relaxed);
+        SCALE.store(scale, Ordering::Relaxed);
         return true;
     }
     let Some((w, h, scale)) = phone_mode(spec) else { return false };

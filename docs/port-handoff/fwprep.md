@@ -1,5 +1,17 @@
 # Firmware preparation port
 
+## Wi-Fi service removal
+
+Following [iDroid #4702](https://github.com/tiann/iDroid/commit/ccd79e434c43a9056b8d097ca1eae6444a806856),
+`fwprep wifi -root DIR -remove` clears the global `dev.idroid.en0` entry, its links
+and all its IPv4 service order entries, including duplicates in inactive network
+locations. This also repairs dangling links after a previous removal. Registration
+still targets only the current location. An invalid current location leaves the
+file untouched. The command does not edit the guest's known networks.
+
+Run `cargo test --locked -p oneios-fwprep --lib -- wifi::tests` in `tools/oneios-tool`
+to check removal, repeated runs, malformed locations and preservation of VPN and proxy settings.
+
 ## Image read boundaries
 
 [iDroid #3717](https://github.com/tiann/iDroid/commit/980edf9b) and
@@ -46,8 +58,10 @@ tests with one private fixture skipped. Host only, no guest boot.
 retains the complete 32-bit device-name hash in a 36-character identifier.
 The former first field was four characters too long. Registry refresh
 migrates the exact generated values in mac-2 and mac-3 APFS volume nodes,
-retaining local UUIDs and unrelated properties. The mac-4 stamp prevents
-repeated rewrites. [The Rust kernel](../../runtime/ikernel/PORTING.md#registry-backed-boot-uuid)
+retaining local UUIDs and unrelated properties. [Synthesized disks](https://github.com/tiann/iDroid/commit/943a307c)
+now give the System, Data and Preboot volumes `disk1s1` through `disk1s3` and the
+Hardware volume `disk2s3`. The `mac-5` upgrade preserves identifiers in mac-2 through
+mac-4 trees. Native mounts and IOKit agree on disk names and host capacity. [The Rust kernel](../../runtime/ikernel/PORTING.md#registry-backed-boot-uuid)
 returns that System identifier to Mac APFS clients. This does not change any phone identity.
 
 From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- macos:: registry::`
@@ -137,7 +151,14 @@ in a DeviceTree, including placeholder properties.
 After a successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db),
 `fwprep registry -root DIR` removes stale MobileGestalt files from the mobile account
 and SystemGroup containers. It skips linked directories, linked files and non-files.
-The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-4. On mobile
+The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-8.
+The [macOS installer update](https://github.com/tiann/iDroid/commit/ec4fc133) migrates
+mac-2 through mac-7 in place. System and Data share a volume group UUID derived from
+the installed System ID when absent. Refresh removes the generated, unmounted update
+snapshot. Existing volume IDs, custom UUIDs and unrelated properties survive.
+The [internal trackpad](https://github.com/tiann/iDroid/commit/de8ad7a6) gains relative axes,
+five buttons, vertical and horizontal scroll, and pointer and scroll acceleration types.
+Existing IDs and custom resolutions survive the upgrade. Mac refresh adds the FSKit LiveFS service and internal disk icon for DiskArbitration. On mobile
 platforms the previous generation keeps a valid customised registry byte for byte.
 Only its cache and stamp change. On Mac the refresh also migrates generated volume
 identifiers while retaining custom values.

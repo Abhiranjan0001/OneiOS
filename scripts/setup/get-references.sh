@@ -8,8 +8,9 @@
 # A directory that already exists is never changed (-l says "differs" when it is not at the pin).
 # REF_DIR=... puts the clones in another folder. Each fetch is a shallow fetch of the pinned commit; if the
 # server refuses it, a shallow fetch of the branch. Source only: no firmware, no Apple files, no release assets.
-# iDroid is a tracked submodule outside these tables. See docs/references.md for the checkout commands.
-# The gitlink and oneios-tool IDROID_COMMIT select b39c8ec7 for the reference, guest and native GPU lock.
+# The tracked submodules (app, external/ikernel-oneios, userland/OneInstaller, userland/fairplay/iOSStore,
+# userland/anisette/AppleAuthStore) are outside these tables. See docs/references.md for the checkout commands.
+# The gitlink and oneios-tool IDROID_COMMIT select 1a7bdada for the reference, guest and native GPU lock.
 set -eu
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/../.." && pwd))
 DEST=${REF_DIR:-$REPO/external}
@@ -31,7 +32,7 @@ DEST=${REF_DIR:-$REPO/external}
 # metal2vulkan, mesa-droidvm  the Metal plug-in's translator and Turnip's source, at the pins of the kernel base's
 #                   scripts/data/gpu-metal-vulkan-inputs.json and adreno-compiler-inputs.json. userland/metal/build.sh
 #                   patches copies of them (patches/metal2vulkan, patches/mesa of Droid-VM-UniXNU); these stay as fetched.
-#                   Native iKernel uses Reims e343e4c1 and Metal2Vulkan e57bd01c with iDroid b39c8ec7 manifests.
+#                   Native iKernel uses Reims 3b899cbd and Metal2Vulkan 2d78d33a with iDroid 1a7bdada manifests.
 #                   metal2vulkan stays at 624bab3 (2026-11-23): upstream development replaced the runtime the bridge and its
 #                   51 patches are written for (5d725aeec); docs/gpu.md section 7, "metal2vulkan's upstream".
 #                   metal2vulkan-rt (userland/metal/rt): its pin, development d8735b75, is fetched into this same clone by
@@ -60,10 +61,10 @@ DEST=${REF_DIR:-$REPO/external}
 # Apkeep            EFF's APK downloader (MIT): fetches Apple Music's APKs from APKPure (no account) for
 #                   oneios-tool image corefp-place --apk on the phone when Apple Music is not installed.
 #                   Built from source for the host and aarch64-linux-android (bin/apkeep in the runtime).
-# apple-auth        apple-auth v0.1.3 (98c862f, MIT): the ADI / GrandSlam Anisette / Store-AMD / MD / KBSYNC core.
-#                   A build input for `oneios-tool build guest anisette`, which cross-compiles it (with the vendored
-#                   userland/anisette/apple-auth-store-v1-md.patch) into libapple_auth_adi.a for oneios-anisetted.
-#                   Nothing is committed from the clone.
+# apple-auth        apple-auth v0.1.6 (e8d4002, MIT): the ADI / GrandSlam Anisette / Store-AMD / MD / KBSYNC core.
+#                   A build input for `oneios-tool build guest anisette`, which cross-compiles it (with
+#                   userland/anisette/AppleAuthStore/anisetted/apple-auth-store-v1-md.patch from the AppleAuthStore submodule)
+#                   into libapple_auth_adi.a for oneios-anisetted. Nothing is committed from the clone.
 TABLE='
 virglrenderer        https://github.com/Droid-VM/virglrenderer.git        7e17c8e814e963912fc1e4e737137a31b5efa027 wip/hackintosh
 crosvm               https://github.com/Droid-VM/crosvm.git               f82707d2cbd8d1666cd11428157ddb45c4d61282 wip/hackintosh
@@ -88,7 +89,7 @@ XnuPrelink-kb-fixtures https://github.com/UniXNU/XnuPrelink.git             e1b2
 Jesvi-iOS            https://github.com/jesvi-eulah/Jesvi-iOS.git         a13e4060dbc81b9db54f4688efbd51e695998420 main
 OneiOS-A56           https://github.com/Musicalista/OneiOS-A56.git        c83b9cae30207d8256cdbf1ad6bb4d81405df8cd main
 Apkeep               https://github.com/EFForg/apkeep.git                 3356f137e34b50c3ae198d23d09dd2aab8799310 v1.1.0
-apple-auth           https://github.com/apple-auth/apple-auth.git         98c862f7bebc8283a9b87f1578e703f0765dc81d main
+apple-auth           https://github.com/apple-auth/apple-auth.git         e8d4002c6eb51944d5aa05b0f45d035205939e0b main
 '
 # Extra table (-a or by name): read-only references, nothing to build on.
 # UniXNU-shennong   Xiaomi 14 Pro (SM8650): the only public iPhone iOS 27.0.1 (24A446, iPhone17,1) OS profile. No licence.
@@ -108,7 +109,11 @@ apple-auth           https://github.com/apple-auth/apple-auth.git         98c862
 # ios-guacamole     coreycusick, iOS 27.2 on the OnePlus 7 Pro, MIT: userland/camera/ (the capture plug-in and graph hooks that
 #                   give a live preview on iOS 27; docs/ports-2026-11-25-hw.md section 3).
 # mapple_gpu_mali   open-mapple, a Mali GPU driver for XNU: GPL-3.0, read only (ideas; no code into MIT or APSL files).
+# iOSStore          WindySha/iOSStore: the FairPlay engine submodule userland/fairplay/iOSStore (gitlink 9883225),
+#                   and the pin oneios-sapd's NAC export was ported from; docs/references.md.
 EXTRA='
+AppleAuthStore       https://github.com/UniXNU/AppleAuthStore.git          6721554e9f47249c95f2895f1f7b8e636168aee5 main
+iauth                https://github.com/tiann/iauth.git                   dc9228b5911317964c0e497ba459767aba7d352a main
 UniXNU-shennong      https://github.com/YX2748198202-lab/UniXNU-shennong.git 363cc770793ca998a70801b70798e17aadb64261 main
 UniXNU-houji         https://github.com/lonzzi/UniXNU-houji.git           99beb109d66d24d3a1780901cb8958ec3fb24b06 main
 hakios-sm8650        https://github.com/Fearless109/hakios-sm8650.git     ea803679f5a8a0a72c454b5e0bf32cfb3d983107 main

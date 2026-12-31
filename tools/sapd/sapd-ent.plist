@@ -4,4 +4,15 @@
   <key>get-task-allow</key><true/>
   <key>com.apple.private.security.no-container</key><true/>
   <key>dynamic-codesigning</key><true/>
+  <key>com.apple.adid</key><true/>
+  <key>com.apple.adid.xpc</key><true/>
+  <key>com.apple.mobileactivationd.spi</key><true/>
+  <key>com.apple.keystore.fairplay</key><true/>
+  <key>com.apple.private.FairPlayIOKitUserClient.access</key><true/>
+  <key>AvpFairPlayUserClient.access</key><true/>
+  <key>com.apple.security.iokit-user-client-class</key>
+  <array>
+    <string>com_apple_driver_FairPlayIOKitUserClient</string>
+    <string>AvpFairPlayUserClient</string>
+  </array>
 </dict></plist>

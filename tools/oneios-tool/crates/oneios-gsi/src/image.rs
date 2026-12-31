@@ -85,17 +85,22 @@ pub fn detect_image_format(path: &Path) -> Result<ImageFormat> {
 }
 
 fn run_tool(program: &str, args: &[&str], hint: &str) -> Result<()> {
-    let output =
-        Command::new(program).args(args).output().with_context(|| format!("failed to run {program} ({hint})"))?;
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    let stage = oneios_common::progress::active_stage();
+    let output = oneios_common::progress::run_command_capture_with_progress(&mut cmd, |line| {
+        if let Some(stage) = &stage {
+            let _ = stage.feed_line(line);
+        }
+    })
+    .with_context(|| format!("failed to run {program} ({hint})"))?;
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
         bail!(
             "{program} {} failed (status {:?}): {}{}",
             args.join(" "),
             output.status.code(),
-            stdout.trim(),
-            stderr.trim()
+            output.stdout.trim(),
+            output.stderr.trim()
         );
     }
     Ok(())
@@ -190,6 +195,18 @@ pub fn build_gsi_image(opts: &ImageBuildOptions) -> Result<ImageBuildReport> {
         }
     }
 
+    let stage = oneios_common::progress::stage_pipeline(
+        "Build Project Treble GSI",
+        &[
+            "Unpack base GSI",
+            "Extract rootfs",
+            "Transform rootfs & embed runtime",
+            "Repack ext4 & sparse image",
+            "Compute SHA-256 & metadata",
+        ],
+    );
+
+    stage.enter_stage(0);
     let base_format = detect_image_format(&opts.base_image)?;
     let work_dir = opts
         .out_image
@@ -211,6 +228,7 @@ pub fn build_gsi_image(opts: &ImageBuildOptions) -> Result<ImageBuildReport> {
         opts.base_image.clone()
     };
 
+    stage.enter_stage(1);
     let fs_format = detect_image_format(&raw_in)?;
     let rootfs = work_dir.join("rootfs");
     fs::create_dir_all(&rootfs)?;
@@ -236,6 +254,7 @@ pub fn build_gsi_image(opts: &ImageBuildOptions) -> Result<ImageBuildReport> {
         ),
     }
 
+    stage.enter_stage(2);
     let transform = transform_rootfs(&rootfs, &opts.transform)?;
 
     let mut embedded_runtime = false;
@@ -245,6 +264,7 @@ pub fn build_gsi_image(opts: &ImageBuildOptions) -> Result<ImageBuildReport> {
         embedded_runtime = true;
     }
 
+    stage.enter_stage(3);
     // Compute ext4 partition size with generous metadata/free-block headroom.
     let content_bytes = dir_size_bytes(&rootfs)?;
     let auto_mib = ((content_bytes / (1024 * 1024)) * 5 / 4).saturating_add(96).max(64);
@@ -342,8 +362,10 @@ pub fn build_gsi_image(opts: &ImageBuildOptions) -> Result<ImageBuildReport> {
         false
     };
 
+    stage.enter_stage(4);
     let size_bytes = fs::metadata(&opts.out_image)?.len();
     let sha256 = sha256_file(&opts.out_image)?;
+    stage.finish();
     let report = ImageBuildReport {
         out_image: opts.out_image.clone(),
         sha256: sha256.clone(),

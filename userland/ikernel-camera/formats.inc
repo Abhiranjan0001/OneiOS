@@ -107,7 +107,11 @@ static NSArray *oneios_supported_formats(NSDictionary *formats, NSDictionary *de
     }
     NSDictionary *videoOutput = @{
       @"NativeWidth" : @(previewWidth), @"NativeHeight" : @(previewHeight),
+#ifdef ONEIOS_CAMERA_BGRA
+      @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066, @(kCVPixelFormatType_32BGRA) ]
+#else
       @"SupportedPixelFormats" : @[ @0x34323076, @0x34323066 ]
+#endif
     };
     NSDictionary *rawOutput = @{
       @"NativeWidth" : @(width), @"NativeHeight" : @(height),

@@ -364,6 +364,8 @@ pub struct Settings {
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
     pub log: String,
+    /// ikernel-log-only=PROG,PROG: ikernel's --only list; the --log detail kinds apply to these programs alone
+    pub log_only: String,
     /// ikernel-vsync=1|0 (1): vsync pacing in `ikernel` (`0` sets `IKERNEL_VSYNC=0`)
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
@@ -430,6 +432,7 @@ const KEYS: &[&str] = &[
     "ikernel-ppi",
     "ikernel-realtime",
     "ikernel-log",
+    "ikernel-log-only",
     "ikernel-vsync",
     "ikernel-swap-release",
     "ikernel-ram-lock",
@@ -472,6 +475,7 @@ impl Default for Settings {
             ppi: DEFAULT_PPI,
             realtime: true,
             log: String::new(),
+            log_only: String::new(),
             vsync: true,
             swap_release: true,
             ram_lock: true,
@@ -580,6 +584,12 @@ impl Settings {
                 }
                 self.log = value.to_owned();
             }
+            "ikernel-log-only" => {
+                if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b',') || value.len() > 128 {
+                    return Err(KeyError::Bad);
+                }
+                self.log_only = value.to_owned();
+            }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
             "ikernel-ram-lock" => self.ram_lock = parse_bool(value)?,
@@ -675,6 +685,7 @@ impl Settings {
                 "ikernel-ppi" => self.ppi = lower.ppi,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
+                "ikernel-log-only" => self.log_only.clone_from(&lower.log_only),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
                 "ikernel-ram-lock" => self.ram_lock = lower.ram_lock,
@@ -709,6 +720,18 @@ impl Settings {
     /// (the GPU host's and GPU driver's `auto`).
     pub fn resolve(&mut self, runtime: &str, image: &str, data: &str, exists: &dyn Fn(&str) -> bool) {
         let rt = runtime.trim_end_matches('/');
+        // The app stores the paths used by One UI's preflight. The switch then binds
+        // the stage over /data, hiding those names (#648). Translate before guest
+        // detection and socket setup, only in the switch's session layout.
+        if rt == "/data/runtime" && image == "/data/image" && data == "/data/data" {
+            for path in [&mut self.root, &mut self.scratch] {
+                if let Some(relative) = path.strip_prefix("/data/local/tmp/oneios/") {
+                    if !relative.is_empty() && !relative.split('/').any(|part| part == "..") {
+                        *path = format!("/data/{relative}");
+                    }
+                }
+            }
+        }
         if self.bin.is_empty() {
             self.bin = format!("{rt}/bin/ikernel");
         }
@@ -949,9 +972,8 @@ pub fn argv_for_guest_display_with_engine(
     )
 }
 
-/// Like [`argv_for_guest_display_with_engine`], with explicit opt-in `balanced_display`
-/// (`display-resolution=balanced`, passing `--phone-display 1179x2556@3` for iOS). By default iOS renders at the
-/// host panel's native geometry (`--panel WxH@PPI`, e.g. `1440x3120@3` / 480x1040 points on Galaxy S24 Ultra).
+/// Like [`argv_for_guest_display_with_engine`], with the balanced layout requested by the S25 Ultra
+/// profile or an explicit display-resolution setting. The physical panel geometry stays independent.
 #[allow(clippy::too_many_arguments)]
 pub fn argv_for_guest_display_with_engine_and_balanced(
     s: &Settings,
@@ -1061,9 +1083,13 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
         a.push("--guest-env".into());
         a.push(kv.into());
     }
+    if !s.log_only.is_empty() {
+        a.push("--only".into());
+        a.push(s.log_only.clone());
+    }
     // --panel sets physical pixels and PPI only. Pass --phone-display only when a scaled layout is required:
     // - Xiaomi Mi A3's native 2x iDroid layout (720x1560@2), or
-    // - an explicit display-resolution=balanced override (1179x2556@3).
+    // - S25 Ultra auto or an explicit display-resolution=balanced override.
     // Native panels such as Galaxy S24 Ultra (1440x3120@3, 480x1040 pt) must NOT be overridden to 1179x2556@3.
     if guest_os == GuestOs::Ios {
         if profile == "xiaomi-mi-a3" && (panel.width, panel.height, scale) == (720, 1560, 2) {
@@ -1071,7 +1097,7 @@ pub fn argv_for_guest_display_with_engine_and_balanced(
             a.push(format!("{}x{}@{scale}", panel.width, panel.height));
         } else if balanced_display {
             a.push("--phone-display".into());
-            a.push("1179x2556@3".into());
+            a.push(if scale == 2 { "1179x2556@2" } else { "1179x2556@3" }.into());
         }
     }
     a.push(s.program.clone());
@@ -1370,6 +1396,30 @@ mod tests {
     }
 
     #[test]
+    fn macos_switch_uses_the_preflight_root_and_scratch_inside_the_bind_mount() {
+        let mut app = Settings::default();
+        app.set("ikernel-root", "/data/local/tmp/oneios/ikernel-macos-root").unwrap();
+        app.set("ikernel-scratch", "/data/local/tmp/oneios/ikernel-macos-scratch").unwrap();
+        let mut session = app.clone();
+        session.resolve("/data/runtime", "/data/image", "/data/data", &|_| false);
+        let args = argv_for_guest(&session, Panel { width: 2560, height: 1182, hz: 60 }, 416, GuestOs::MacOs, 270);
+        assert!(args.windows(2).any(|w| w == ["--root", "/data/ikernel-macos-root"]));
+        assert!(args.windows(2).any(|w| w == ["--scratch", "/data/ikernel-macos-scratch"]));
+        assert!(args.iter().any(|arg| arg == "/data/ikernel-macos-scratch/battery.sock"));
+        assert!(!args.iter().any(|arg| arg.contains("/data/local/tmp/oneios/")));
+
+        app.resolve("/data/local/tmp/oneios/runtime", "/data/local/tmp/oneios/image", "/data/data", &|_| false);
+        assert_eq!(app.root, "/data/local/tmp/oneios/ikernel-macos-root");
+        assert_eq!(app.scratch, "/data/local/tmp/oneios/ikernel-macos-scratch");
+        for root in ["/data/ikernel-macos-root", "/data/local/tmp/oneios-other/root", "/data/local/tmp/oneios/../root"]
+        {
+            session.set("ikernel-root", root).unwrap();
+            session.resolve("/data/runtime", "/data/image", "/data/data", &|_| false);
+            assert_eq!(session.root, root);
+        }
+    }
+
+    #[test]
     fn resolve_and_command_line() {
         let mut s = Settings::default();
         s.resolve("/rt", "/data/image", "/data", &|p| p == "/rt/bin/ikernel-gpuhost");
@@ -1406,6 +1456,20 @@ mod tests {
             true,
         );
         assert!(balanced.windows(2).any(|w| w == ["--phone-display", "1179x2556@3"]));
+        assert_eq!(balanced.iter().filter(|arg| arg.as_str() == "--phone-display").count(), 1);
+        let scaled = argv_for_guest_display_with_engine_and_balanced(
+            &s,
+            Panel { width: 1440, height: 3120, hz: 60 },
+            505,
+            GuestOs::Ios,
+            0,
+            "galaxy-s25-ultra",
+            2,
+            GpuEngine::Reims,
+            true,
+            true,
+        );
+        assert!(scaled.windows(2).any(|w| w == ["--phone-display", "1179x2556@2"]));
         // Mi A3 emits --phone-display exactly once (720x1560@2), never duplicated.
         let mi_a3 = argv_for_display(&s, Panel { width: 720, height: 1560, hz: 60 }, "xiaomi-mi-a3", 2);
         assert_eq!(mi_a3.iter().filter(|arg| arg.as_str() == "--phone-display").count(), 1);

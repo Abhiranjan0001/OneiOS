@@ -18,13 +18,13 @@ Wireless CarPlay splits cleanly across the existing `ikernel` / `xnuhost` bounda
 | Layer | File | Responsibility |
 | --- | --- | --- |
 | Guest (`ikernel`, GPL-3.0-or-later) | [`runtime/ikernel/src/carplay.rs`](../runtime/ikernel/src/carplay.rs) | Opt-in gate (`ONEIOS_IKERNEL_CARPLAY=1`), negotiated external display surface descriptor, parallel BGRA -> `420f` (NV12) row-strip scaler, USB HID 1.11 Touchscreen/Finger descriptor parser + coalescing report queue + external contact tracker, iAP2 SDP channel parser, `IDR1`/`IDR2` accessory route matching, Darwin `TCP_INFO` (`0x200`) translation, `<scratch>/carplay.sock` (`OCPL`) client, and `<scratch>/avc.sock` (`OAVC`) + Annex-B -> AVCC VideoToolbox converter (`VtBridgeFrame`). |
-| Host (`xnuhost`, MIT) | [`runtime/xnuhost/src/ikernel_host/carplay_link.rs`](../runtime/xnuhost/src/ikernel_host/carplay_link.rs) | Event-driven `poll(2)` + `eventfd` server (zero `sleep`/polling loops, zero realtime threads, same-UID `SO_PEERCRED` verified) serving `<scratch>/carplay.sock` (iAP2 session state + `wlan0`-scoped LAN TCP/UDP relay) and `<scratch>/avc.sock` (`SOCK_SEQPACKET` + `SCM_RIGHTS` memfd bridged directly to OneiOS's existing `oneencoder` / `oneios-encoder` NDK MediaCodec H.264 encoder). |
+| Host (`xnuhost`, MIT) | [`runtime/xnuhost/src/ikernel_host/carplay_link.rs`](../runtime/xnuhost/src/ikernel_host/carplay_link.rs), [`lan.rs`](../runtime/xnuhost/src/ikernel_host/carplay_link/lan.rs) | Event-driven `poll(2)` + `eventfd` server (zero `sleep`/polling loops, zero realtime threads, same-UID `SO_PEERCRED` verified) serving `<scratch>/carplay.sock` (iAP2 session state + `SO_BINDTODEVICE`-scoped LAN TCP/UDP relay with route-replacement retirement, per-client stream ownership, and generational poll tokens) and `<scratch>/avc.sock` (`SOCK_SEQPACKET` + `SCM_RIGHTS` memfd bridged directly to OneiOS's existing `oneencoder` / `oneios-encoder` NDK MediaCodec H.264 encoder). |
 
 ### Reuse of Existing OneiOS Native Hardware Bridges
 
-- **Wi-Fi LAN (`wlan0`)**: Reuses `runtime/xnuhost/src/ikernel_host/net_uplink.rs` (`en0` <-> `wlan0` infrastructure Wi-Fi with Bonjour/mDNS multicast routing in table `208`). CarPlay TCP/UDP sockets are scoped to `wlan0` (`IP_UNICAST_IF` / `IPV6_UNICAST_IF`) only for the explicitly confirmed receiver endpoint.
+- **Wi-Fi LAN (`wlan0`)**: Reuses `runtime/xnuhost/src/ikernel_host/net_uplink.rs` (`en0` <-> `wlan0` infrastructure Wi-Fi with Bonjour/mDNS multicast routing in table `208`). OCPL LAN TCP/UDP relays bind `SO_BINDTODEVICE` to the configured Wi-Fi interface before `connect(2)`/`bind(2)`/`send_to(2)` with zero fallback on error, retire active sockets on route replacement, revocation, teardown, or owner disconnect, drop UDP datagrams from non-target peers, and isolate per-client streams with generational poll tokens.
 - **Bluetooth HCI**: Reuses `runtime/xnuhost/src/ikernel_host/bt_link.rs` + `runtime/ikernel/src/bt.rs` (native Android HIDL/AIDL Bluetooth HAL over `<scratch>/bt.sock`) for pairing and Wireless iAP2 (`00000000-deca-fade-deca-deafdecacafe`) discovery.
-- **Hardware H.264 Encoding**: Reuses OneiOS's existing `oneencoder` crate (`oneios-encoder` dynamic helper linking Android `libmediandk`) configured in CBR streaming mode (`i-frame-interval = 2s`, `prepend-sps-pps-to-idr-frames = 1`, `clamp(w * h * fps / 8, 2 Mbps, 40 Mbps)`).
+- **Hardware H.264 Encoding**: Reuses OneiOS's existing `oneencoder` crate (`oneios-encoder` dynamic helper linking Android `libmediandk`). Over the native `OCDC` v1 VideoToolbox link (`runtime/ikernel/src/codec.rs`, `codec/display.rs`, `runtime/xnuhost/src/ikernel_host/codec_link.rs`, `runtime/bridges/encoder/backend*.rs`), iPhone `/usr/libexec/airplayd` receives a `ftvc` hardware H.264 encoder registration whenever the host advertises AVC encode (without requiring `ikernel-carplay`), with parallel `420f`/`420v` NV12 packing, outbound VUI timing injection ([iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c)), and a dedicated low-latency H.264 profile (`AIRPLAY_DISPLAY_AVC_GOP = u32::MAX - 2`: BT.709 limited-range SDR, 2.5–5.5 Mbps CBR with VBR fallback, 30 fps `operating-rate`, 5 s fallback IDR, zero B-frames, real-time `[1 ms, 250 ms]` MediaCodec PTS preserving guest `CMTime`; [iDroid #4735](https://github.com/tiann/iDroid/commit/0406b499)). The opt-in `OAVC` CarPlay path keeps CBR streaming (`i-frame-interval = 2s`, `prepend-sps-pps-to-idr-frames = 1`, `clamp(w * h * fps / 8, 2 Mbps, 40 Mbps)`).
 
 ## Receiver touch
 
@@ -32,9 +32,26 @@ The [native IOKit path](../runtime/ikernel/src/iokit/car_touch.rs) ports
 [iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663). With CarPlay
 enabled on an iPhone guest, `airplayd` can publish an AirPlay touchscreen through
 `IOHIDResource`. The device must carry a nonzero display UUID and the supported
-two-contact absolute descriptor. An explicit `ikernel-carplay-display-uuid`
+absolute descriptor. An explicit `ikernel-carplay-display-uuid`
 restricts the accepted UUID. Approval is propagated only when the receiver
 supplies it. The built-in panel keeps its own contacts, sender ID and edge gestures.
+
+The [OEM receiver port](https://github.com/tiann/iDroid/commit/c1d26048) keeps the
+strict 109-byte two-finger layout. The native IOKit path also accepts packed
+absolute coordinates, Contact IDs, Tip Switch, In Range and split Contact Count
+reports with up to five contacts. Touch fields must share one Report ID while
+unrelated vendor reports on other IDs stay allowed, and 32-bit HID logical
+ranges use widened 64-bit bounds and coordinate math
+([iDroid #5132](https://github.com/tiann/iDroid/commit/1a612fa1)). A replacement
+ID lifts its predecessor first. The separate LAN compatibility decoder still
+takes two contacts.
+
+A second external service, `CarPlayControls`, handles relative dials and wheels,
+consumer buttons, key arrays, hats and joystick axes. Multiple connections can
+hold the same key. Its release follows the last holder. A control without a UUID
+requires a validated binding owned by the same `airplayd` process. The service
+keeps its own sender, registration, queue and termination notifications. A
+disconnect releases held keys on the old mapping.
 
 Each connection owns its generation. Reports arriving before the HID queue
 opens are kept in a bounded queue. A stalled queue reserves room for lifts
@@ -92,7 +109,7 @@ oneios-tool phone conf unset ikernel-carplay
 
 - **Experimental — host-tested only, not booted with a CarPlay receiver yet.** Phone-side end-to-end validation against WinPlay or a physical automotive head unit has not been run yet.
 - **Audio and microphone**: CarPlay audio output, voice/microphone capture, and navigation prompt ducking are not wired into the CarPlay session bridge yet (phone-local audio uses the existing `oneios-audio` bridge).
-- **Multi-touch and sustained 60 fps**: The HID digitizer parser and report queue support up to 2 contacts, but sustained 60 fps throughput, end-to-end latency, multi-finger gestures, and reconnection stability remain unverified on hardware.
+- **Multi-touch and sustained 60 fps**: The native HID service handles up to five contacts. Sustained 60 fps throughput, end-to-end latency, multi-finger gestures, and reconnection stability remain unverified on hardware.
 - **24B156 shared-cache screen encoder hook**: Enabling the guest `0x7f10` hardware AVC path in `backboardd`/`airplayd` requires the matching `vt_bridge` entry hook (otherwise `ikernel` returns nonzero and iOS falls back to software VideoToolbox).
 - **Upgraded guest data volumes**: As documented in `tiann/iDroid#1370`, stale root-owned SQLite `-shm` files under Keychain or Bluetooth databases can cause `EACCES` and iAP2 timeouts until cleaned offline while the guest is stopped.
 - **Physical head-unit AP handover**: Dual-STA local-only CarPlay hotspot handover (when the head unit hosts its own no-Internet AP while cellular stays default) is not implemented in `net_uplink.rs` yet; initial bring-up targets an existing shared LAN.

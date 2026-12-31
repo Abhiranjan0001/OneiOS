@@ -9,23 +9,15 @@ Galaxy Z Fold5's inner panel scans 2176x1812 while the phone is upright at
 device. The present pass then uses turned texture coordinates: no extra pass,
 copy or CPU work. The window's layout and the mode offered the guest exchange
 their sides. Without a turn every path is as before.
----
- crates/reims-vgpu-c/src/window.rs             |  8 +++
- crates/reims-vgpu-window/src/lib.rs           |  2 +-
- crates/reims-vgpu-window/src/native.rs        |  4 +-
- .../reims-vgpu-window/src/native/android.rs   | 32 ++++++++++-
- crates/reims-vgpu/src/graphics/sink.rs        | 55 ++++++++++++++++++-
- crates/reims-vgpu/src/lib.rs                  |  2 +
- 6 files changed, 97 insertions(+), 6 deletions(-)
 
 diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
-index 54f3c27988e73783d954731d039671e7e7d464d6..223c3be4fd38fdc4d3ed139e53958b3206616e40 100644
+index 1fdaa55eeb7fc1600b024ddd726ccb6efcfb586a..eec72e17007a97e22e0da3dad0cb8c5c2dfb36bd 100644
 --- a/crates/reims-vgpu-c/src/window.rs
 +++ b/crates/reims-vgpu-c/src/window.rs
 @@ -411,6 +411,14 @@ pub extern "C" fn rvg_android_set_kms_refresh_mhz(refresh_mhz: u32) {
      reims_vgpu::set_android_kms_refresh_mhz(refresh_mhz);
  }
- 
+
 +/// Turns the display `degrees` clockwise (0, 90 or 270) in the native window, for a panel whose
 +/// scanout is not upright. Call it before creating the graphics device. False for another turn.
 +#[cfg(target_os = "android")]
@@ -38,10 +30,10 @@ index 54f3c27988e73783d954731d039671e7e7d464d6..223c3be4fd38fdc4d3ed139e53958b32
  /// result means the old swapchain and Vulkan surface are gone. The host keeps the
  /// new reader alive while in use. On other hosts or without an active display,
 diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
-index eeaee2a4a5080f5350db5d9e193131d70882cbc0..167b1e492871c35735cfaa28428d5e14b71a449d 100644
+index 9dfa462b9d66b6ff24a5e1e08b716f33edc28d44..fba3815909b81e2c18993fd55114d63fb324057e 100644
 --- a/crates/reims-vgpu-window/src/lib.rs
 +++ b/crates/reims-vgpu-window/src/lib.rs
-@@ -106,7 +106,7 @@ pub use native::replace_native_window;
+@@ -118,7 +118,7 @@ pub use native::replace_native_window;
  #[cfg(target_os = "android")]
  pub use native::set_native_window;
  #[cfg(target_os = "android")]
@@ -49,12 +41,12 @@ index eeaee2a4a5080f5350db5d9e193131d70882cbc0..167b1e492871c35735cfaa28428d5e14
 +pub use native::{panel_turn, set_kms_refresh_mhz, set_panel_turn, turned};
  pub use present::{Drawn, Look, Presenter, VulkanTarget, WindowSystem};
  pub use screens::HostScreen;
- 
+
 diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
-index 83ac02d4b5b0dd824967da566246f8770a277e6c..986768ce73c7ceede710ce60bb115ead851a79c9 100644
+index fd5d87e9a2f34377c594f4b5a0c3997f3150c9c1..2a6a292e4b69f4067d5559732cc8684e8321bf8b 100644
 --- a/crates/reims-vgpu-window/src/native.rs
 +++ b/crates/reims-vgpu-window/src/native.rs
-@@ -42,7 +42,9 @@ pub(crate) use android::{
+@@ -43,7 +43,9 @@ pub(crate) use android::{
      Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
  };
  #[cfg(target_os = "android")]
@@ -66,13 +58,13 @@ index 83ac02d4b5b0dd824967da566246f8770a277e6c..986768ce73c7ceede710ce60bb115ead
  pub(crate) use macos::sdl as sdl_os;
  #[cfg(target_os = "macos")]
 diff --git a/crates/reims-vgpu-window/src/native/android.rs b/crates/reims-vgpu-window/src/native/android.rs
-index 81405341ac9d20b8f858d7709dcb3e04c619591b..8c330746f6c088de5064b201752e93047969a4f5 100644
+index 88005715a92fd6cbc47eae3c9b30aa1f2b1d0ca4..11cba57d2092044abd77f48cfd1bb1c0c5bfab39 100644
 --- a/crates/reims-vgpu-window/src/native/android.rs
 +++ b/crates/reims-vgpu-window/src/native/android.rs
-@@ -67,6 +67,34 @@ pub fn set_kms_refresh_mhz(refresh_mhz: u32) {
+@@ -69,6 +69,34 @@ pub fn set_kms_refresh_mhz(refresh_mhz: u32) {
      KMS_REFRESH_MHZ.store(refresh_mhz, Ordering::Relaxed);
  }
- 
+
 +/// The clockwise turn of the image in the host's window, in degrees: 0, 90 or 270.
 +static PANEL_TURN: AtomicU32 = AtomicU32::new(0);
 +
@@ -104,7 +96,7 @@ index 81405341ac9d20b8f858d7709dcb3e04c619591b..8c330746f6c088de5064b201752e9304
  fn screen_refresh_hz() -> f64 {
      let kms = KMS_REFRESH_MHZ.load(Ordering::Relaxed);
      let (mhz, source) = if std::env::var_os("IKERNEL_REFRESH_LEGACY").as_deref() == Some("1".as_ref()) {
-@@ -387,7 +415,7 @@ fn run(window: &Window, mut native: NativeWindow) {
+@@ -393,7 +421,7 @@ fn run(window: &Window, mut native: NativeWindow) {
              (f64::from(width), f64::from(height)),
              1.0,
              Insets::default(),
@@ -113,7 +105,7 @@ index 81405341ac9d20b8f858d7709dcb3e04c619591b..8c330746f6c088de5064b201752e9304
          );
          retry = presenting.draw(
              layout.drawable,
-@@ -430,7 +458,7 @@ pub(crate) fn host_screens() -> Vec<HostScreen> {
+@@ -436,7 +464,7 @@ pub(crate) fn host_screens() -> Vec<HostScreen> {
      pixels
          .map(|pixels| {
              let refresh_hz = screen_refresh_hz();
@@ -123,10 +115,10 @@ index 81405341ac9d20b8f858d7709dcb3e04c619591b..8c330746f6c088de5064b201752e9304
          .into_iter()
          .collect()
 diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
-index caead4a203f2e15350f142c3937098e5076dd189..43e4ca5e23ec6566ac62776c3720eef9de85d247 100644
+index 7435ccd6fb7f09347386cb0f09ce085afb560818..6d8330b32d573c506bd45db2e0a7d80d93fd514c 100644
 --- a/crates/reims-vgpu/src/graphics/sink.rs
 +++ b/crates/reims-vgpu/src/graphics/sink.rs
-@@ -594,6 +594,24 @@ const STRIP_POSITIONS: [f32; 16] = [
+@@ -702,6 +702,24 @@ const STRIP_POSITIONS: [f32; 16] = [
      -1.0, -1.0, 0.0, 1.0, -1.0, 1.0, 0.0, 1.0, 1.0, -1.0, 0.0, 1.0, 1.0, 1.0, 0.0, 1.0,
  ];
  const STRIP_COORDINATES: [f32; 8] = [0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0];
@@ -150,8 +142,8 @@ index caead4a203f2e15350f142c3937098e5076dd189..43e4ca5e23ec6566ac62776c3720eef9
 +}
  /// `MTLPrimitiveTypeTriangleStrip`.
  const TRIANGLE_STRIP: u64 = 4;
- 
-@@ -916,6 +934,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+
+@@ -1128,6 +1146,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
      /// point: the window's size, which the display offers the guest, and its screen's scale,
      /// which it tells the guest.
      pub(crate) fn drawn(&self, size: (u64, u64), scale: f64) {
@@ -160,17 +152,16 @@ index caead4a203f2e15350f142c3937098e5076dd189..43e4ca5e23ec6566ac62776c3720eef9
          self.shown.drawn(Drawable {
              pixels: size,
              scale,
-@@ -1300,7 +1320,8 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+@@ -1612,7 +1632,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
          }
          let scanout = (*self.shown.scanout.lock())?;
          let frame = (u64::from(scanout.width), u64::from(scanout.height));
--        let unscaled = frame == (region.width, region.height);
-+        // The unscaled colour pass reads by the drawable's pixel, which a turned image cannot.
-+        let unscaled = panel_turn() == 0 && frame == (region.width, region.height);
+-        let unscaled = frame == (image.width, image.height);
++        let unscaled = panel_turn() == 0 && frame == (image.width, image.height);
          let command_buffer = match &color {
              // Its place's size, through its colour: the colour's twin reads its pages in place,
              // a drawable pixel for each (the module doc, "The display's colour").
-@@ -1573,6 +1594,11 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+@@ -1891,6 +1911,11 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
          if self.tables_off.load(Ordering::Relaxed) {
              return None;
          }
@@ -182,19 +173,19 @@ index caead4a203f2e15350f142c3937098e5076dd189..43e4ca5e23ec6566ac62776c3720eef9
          let matrix = usize::try_from(RGFX_COLOR_MATRIX).ok()?;
          let format = drawable.pixel_format();
          if color.stages.get(matrix)?.is_some() || !TABLE_DRAWABLES.contains(&format) {
-@@ -1925,7 +1951,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
-                 {
-                     buffer(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])?
-                 } else {
--                    buffer(&STRIP_COORDINATES)?
-+                    buffer(&strip_coordinates(panel_turn()))?
-                 },
-                 pipelines,
-             })
-@@ -2195,6 +2221,31 @@ mod tests {
+@@ -2240,7 +2265,7 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                 };
+                 Some(Converter {
+                     positions: buffer(&STRIP_POSITIONS)?,
+-                    coordinates: buffer(&STRIP_COORDINATES)?,
++                    coordinates: buffer(&strip_coordinates(panel_turn()))?,
+                     pipelines,
+                 })
+             },
+@@ -2526,6 +2551,31 @@ mod tests {
      use super::super::{DisplayHold, ShownTexture, ShownView};
      use super::*;
- 
+
 +    /// Where a turned display's corners land in the drawable: the strip's vertices are its bottom
 +    /// left, top left, bottom right and top right, and (0, 0) is the display's top left.
 +    #[test]
@@ -224,10 +215,10 @@ index caead4a203f2e15350f142c3937098e5076dd189..43e4ca5e23ec6566ac62776c3720eef9
      const DRAW: &str = "drawPrimitives:vertexStart:vertexCount:";
      /// A blit encoder: a draw makes none with the shown frame's row off, as only render passes
 diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
-index 200258fe6c1c5360e80baf211fc1ecec7c8cff98..23038163ab8c44b050fa2dbb0bff5ccab5393530 100644
+index 375ab2d16c730ca48bcd4a3ee2a13eecd3a9ad33..e9ff84cf7ca7c8c25475f65ce94d3adb20064c04 100644
 --- a/crates/reims-vgpu/src/lib.rs
 +++ b/crates/reims-vgpu/src/lib.rs
-@@ -70,6 +70,8 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
+@@ -75,6 +75,8 @@ pub use reims_vgpu_window::replace_native_window as replace_android_native_windo
  pub use reims_vgpu_window::set_native_window as set_android_native_window;
  #[cfg(target_os = "android")]
  pub use reims_vgpu_window::set_kms_refresh_mhz as set_android_kms_refresh_mhz;
@@ -236,6 +227,3 @@ index 200258fe6c1c5360e80baf211fc1ecec7c8cff98..23038163ab8c44b050fa2dbb0bff5cca
  pub use reims_vgpu_window::{
      BUTTON_EXTRA, BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_SIDE, CloseFn, KeyFn,
      MomentumPhase, PointerFn, ScrollEvent, ScrollFn, ScrollPhase, WheelFn, WindowCallbacks,
--- 
-2.56.1
-

@@ -77,9 +77,15 @@ pub fn run(args: FetchArgs, root: Option<&Path>) -> Result<(), String> {
             }
         }
     }
+    let stage = oneios_common::progress::stage_pipeline(
+        format!("Fetch IPSW inputs ({})", profile.text("os", "build")),
+        &["Fetch IPSW members", "Decrypt AEA volumes", "Write SHA256SUMS"],
+    );
+    stage.enter_stage(0);
     crate::fetch(&args.profile, indir_text, connections, args.only.as_deref(), args.source.as_deref(), true)
         .map_err(|e| e.to_string())?;
 
+    stage.enter_stage(1);
     // Each AEA decode uses the full CPU budget. Serialize the two decodes so the
     // shared key cache and inputs.json have a single writer, and avoid doubling
     // the temporary space and worker count.
@@ -114,7 +120,9 @@ pub fn run(args: FetchArgs, root: Option<&Path>) -> Result<(), String> {
             fs::remove_file(&encrypted).map_err(|e| format!("{}: {e}", encrypted.display()))?;
         }
     }
+    stage.enter_stage(2);
     write_sums(&indir)?;
+    stage.finish();
     println!("inputs of {} are in {}", profile.text("os", "name"), indir.display());
     Ok(())
 }

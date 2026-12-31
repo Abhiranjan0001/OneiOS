@@ -19,6 +19,8 @@ inputs/
 out/
 logs/
 dumps/
+# Local phone hardware captures (device trees, kernel configuration, and logs).
+/phone-hw/
 external/
 .DS_Store
 __pycache__/

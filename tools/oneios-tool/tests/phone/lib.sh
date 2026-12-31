@@ -66,7 +66,16 @@ SH
   ln -s "$HERE/../phone/fake-root.sh" "$S/bin/oneios_root.sh"
   printf '#!/bin/sh\nexec "$@"\n' > "$P/data/adb/ksu/bin/busybox"
   printf '#!/bin/sh\nexit 0\n' > "$P/.fake/bin/chown"
-  printf '#!/bin/sh\n[ "$1" = package ] && cat "$FAKE_PHONE/.fake/package.txt" 2>/dev/null\nexit 0\n' > "$P/.fake/bin/dumpsys"
+  # Staging on the stand-in must not flush unrelated writes on the build host.
+  printf '#!/bin/sh\nexit 0\n' > "$P/.fake/bin/sync"
+  cat > "$P/.fake/bin/dumpsys" <<'SH'
+#!/bin/sh
+case "$1:$2" in
+  package:com.akshaynexus.oneios) cat "$FAKE_PHONE/.fake/package.txt" 2>/dev/null ;;
+  package:com.fahadali.oneos) cat "$FAKE_PHONE/.fake/legacy-package.txt" 2>/dev/null ;;
+esac
+exit 0
+SH
   # getprop: the S24 Ultra's model, or with .fake/props (a getprop dump, "[key]: [value]" lines) that phone's properties;
   # with no argument the whole dump, as on the phone (phone procs reads init's services from it)
   cat > "$P/.fake/bin/getprop" <<'SH'
@@ -98,7 +107,7 @@ SU
   chmod +x "$P/.fake/bin/"* "$P/data/adb/ksu/bin/busybox"
   cat > "$P/.fake/package.txt" <<'PKG'
 Packages:
-  Package [com.fahadali.oneos] (1a2b3c4):
+  Package [com.akshaynexus.oneios] (1a2b3c4):
     versionCode=115 minSdk=31 targetSdk=37
     versionName=0.4.86
     signatures=PackageSignatures{9d4c8e1 version:3, signatures:[5ac1f00d], past signatures:[]}

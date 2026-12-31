@@ -334,7 +334,7 @@ fn within(name: &[u8], base: &[u8]) -> bool {
     base == b"/" || name.strip_prefix(base).is_some_and(|tail| tail.is_empty() || tail.starts_with(b"/"))
 }
 
-fn normalized(path: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn normalized(path: &[u8]) -> Option<Vec<u8>> {
     if !path.starts_with(b"/") || path.contains(&0) {
         return None;
     }
@@ -386,6 +386,17 @@ fn normalize_resolve_dotdot(path: &[u8]) -> Option<Vec<u8>> {
         out.push(b'/');
     }
     Some(out)
+}
+
+pub(crate) fn data_container_path(path: &[u8]) -> bool {
+    let Some(path) = normalized(path) else { return false };
+    if path.starts_with(b"/Users/") {
+        return container_root(&path).is_some_and(|root| path.len() == root.len() || &path[root.len()..] == b"/Data");
+    }
+    let suffix = path
+        .strip_prefix(b"/private/var/mobile/Containers/Data/")
+        .or_else(|| path.strip_prefix(b"/private/var/containers/Data/"));
+    suffix.is_some_and(|s| s.split(|&b| b == b'/').count() == 2)
 }
 
 fn container_root(name: &[u8]) -> Option<&[u8]> {
@@ -551,7 +562,20 @@ fn target_requires_extension(self_container: &[u8], guest_path: &[u8]) -> Option
     protected_store(&target_norm).then_some(target_norm)
 }
 
+// XProtect and Apple-managed packages live on writable Data. Their
+// protections precede both the root and the container exceptions.
+fn mac_data_protected(guest: &[u8]) -> bool {
+    let Some(clean) = normalize_resolve_dotdot(guest) else { return false };
+    let path = clean.strip_prefix(b"/System/Volumes/Data").filter(|s| s.starts_with(b"/")).unwrap_or(&clean);
+    within(path, b"/Library/Apple")
+        || within(path, b"/private/var/protected/xprotect")
+        || within(path, b"/var/protected/xprotect")
+}
+
 fn evaluate_guest_path_denied(guest_path: &[u8], need_write: bool) -> bool {
+    if need_write && d::g_macos_ssv.load(Ordering::Relaxed) && mac_data_protected(guest_path) {
+        return true;
+    }
     let euid = proc::cred_copy().euid;
     if euid == 0 || !is_potentially_protected_path(guest_path) {
         return false;
@@ -727,6 +751,12 @@ fn check_path(pid: i32, guest: &CStr, write: bool) -> Result<bool, c_int> {
         return Err(d::ESRCH_);
     };
     let mut owner = [0; bsd_fs::K_DARWIN_PATH_MAX];
+    if write
+        && d::g_macos_ssv.load(Ordering::Relaxed)
+        && (mac_data_protected(guest.to_bytes()) || d::is_macos_sealed_guest_path(guest))
+    {
+        return Ok(true);
+    }
     if uid == 0 || !proc::container_of_pid(pid, &mut owner) {
         return Ok(false);
     }
@@ -758,7 +788,7 @@ fn denied(args: [u64; 3], addr: u64) -> Result<bool, c_int> {
     }
     let op = cbuf(&operation).to_bytes();
     let write = op.starts_with(b"file-write");
-    if !write && !op.starts_with(b"file-read") {
+    if !write && !op.starts_with(b"file-read") && op != b"file-test-existence" {
         return Ok(false);
     }
     let mut filter = [0u64; 2];
@@ -793,6 +823,29 @@ mod tests {
     use super::*;
     use crate::{bsd, gen, trap::Ctx};
     use std::ptr::null_mut;
+
+    #[test]
+    fn mac_data_protection_covers_aliases_and_component_boundaries() {
+        for path in [
+            c"/Library/Apple",
+            c"/Library/Other/../Apple/System",
+            c"/var/protected/xprotect/db",
+            c"/System/Volumes/Data/private/var/protected/xprotect",
+            c"/System/Volumes/Data/var/protected/xprotect",
+            c"/System/Volumes/Data/Library/Apple/",
+        ] {
+            assert!(mac_data_protected(path.to_bytes()), "{path:?}");
+        }
+        for path in [
+            c"/Library/Appleton",
+            c"/Library/Apple/../Fonts",
+            c"/var/protected/xprotect2",
+            c"/System/Volumes/DataTest/Library/Apple",
+            c"/usr/local/bin",
+        ] {
+            assert!(!mac_data_protected(path.to_bytes()), "{path:?}");
+        }
+    }
 
     #[test]
     fn temporary_exceptions_do_not_reach_credentials_or_siblings() {
@@ -855,10 +908,12 @@ mod tests {
         proc::init_first(27);
         crate::path::set_root(c"/tmp");
         let page = crate::vm::test_guest_page();
+        let policy = page + 12288;
+        assert!(bsd_sysctl::copy_out(policy, c"Sandbox".as_ptr().cast(), 8));
         let syscall = |call: u64, fields: &[u64]| {
             assert!(bsd_sysctl::copy_out(page, fields.as_ptr().cast(), std::mem::size_of_val(fields)));
             let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
-            bsd::bsd(&mut ctx, gen::B___mac_syscall, &[c"Sandbox".as_ptr() as u64, call, page])
+            bsd::bsd(&mut ctx, gen::B___mac_syscall, &[policy, call, page])
         };
         let put = |off: u64, bytes: &CStr| {
             assert!(bsd_sysctl::copy_out(page + off, bytes.as_ptr().cast(), bytes.to_bytes_with_nul().len()));
@@ -888,12 +943,30 @@ mod tests {
         let out = page + 8192;
         // SAFETY: out is aligned in our page and the preceding consume wrote this handle.
         let handle = || unsafe { (out as *const u64).read() };
+        assert_eq!(syscall(0x43, &[out, out + 8]), Sys::ok(0));
+        assert_eq!(handle(), 0);
         let n = issue_as_root(c"com.apple.sandbox.container", own);
         assert_eq!(syscall(6, &[page + 4096, n, out]), Sys::ok(0));
         assert_eq!(syscall(7, &[handle()]), Sys::ok(0));
+        assert_eq!(syscall(0x43, &[out, out + 8]), Sys::ok(0));
+        assert_eq!(handle(), 1);
+        // SAFETY: both slots are aligned in the reserved guest page.
+        unsafe {
+            assert_eq!(((out + 8) as *const u64).read(), 0);
+            (out as *mut u64).write(42);
+        }
+        assert_eq!(syscall(0x43, &[out, 1]), Sys::fail(d::EFAULT_));
+        assert_eq!(handle(), 42);
+        assert_eq!(syscall(0x43, &[0, 0]), Sys::ok(0));
         assert!(!check(own, true));
         assert!(check(other, false));
         assert!(host_path_denied(c"/tmp/Users/darwin/Library/Containers/two/Data", false));
+        for (target, denied) in [(own, 0u64), (other, 1)] {
+            let op = put(128, c"file-test-existence");
+            let path = put(1536, target);
+            assert_eq!(syscall(2, &[out, 27, op, 1, path]), Sys::ok(0));
+            assert_eq!(handle(), denied);
+        }
 
         // Containerized non-root process cannot issue container tokens or set container paths (call 0x42).
         let cls = put(128, c"com.apple.sandbox.container");

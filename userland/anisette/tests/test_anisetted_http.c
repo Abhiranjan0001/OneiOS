@@ -192,6 +192,16 @@ int main(void) {
     assert(!fuxi_ani_is_fake_ip_v4(0xc6140000u)); // 198.20.0.0
     assert(!fuxi_ani_is_fake_ip_v4(0x11fd900au)); // 17.253.144.10
 
+    // Unreachable A records must not consume the client's entire 12 s.
+    int64_t remaining = 4000;
+    for (unsigned i = 0; i < 3; ++i) {
+        int ms = fuxi_ani_connect_budget_ms(i, remaining);
+        assert(ms == (i == 2 ? 400 : 1800));
+        remaining -= ms;
+    }
+    assert(!fuxi_ani_connect_budget_ms(3, remaining));
+    assert(!fuxi_ani_connect_budget_ms(0, -1));
+    assert(!fuxi_ani_connect_budget_ms(4, 4000));
     assert(!fuxi_ani_dns_should_stop(0u, true, false));
     assert(fuxi_ani_dns_should_stop(1u, true, true));
     assert(fuxi_ani_dns_should_stop(1u, true, false));
@@ -203,6 +213,28 @@ int main(void) {
     assert(!fuxi_ani_dns_should_try_public_fallback(1u, false, false));
     assert(fuxi_ani_dns_should_try_public_fallback(0u, false, false));
     assert(fuxi_ani_dns_should_try_public_fallback(1u, false, true));
+
+    // ADI platform flag parsing (Mac = 1, iPhone = 3 default) and self-2FA code derivation.
+    assert(fuxi_ani_parse_platform_flag(NULL, 0) == FUXI_ANI_PLAT_IPHONE);
+    assert(fuxi_ani_parse_platform_flag("mac\n", 4) == FUXI_ANI_PLAT_MAC);
+    assert(fuxi_ani_parse_platform_flag("  iPhone ", 9) == FUXI_ANI_PLAT_IPHONE);
+    assert(fuxi_ani_parse_platform_flag("# mac", 5) == FUXI_ANI_PLAT_IPHONE);
+    assert(fuxi_ani_parse_platform_flag("bogus", 5) == FUXI_ANI_PLAT_IPHONE);
+    assert(strcmp(fuxi_ani_platform_name(FUXI_ANI_PLAT_IPHONE), "iphone") == 0);
+    assert(strcmp(fuxi_ani_platform_name(FUXI_ANI_PLAT_MAC), "mac") == 0);
+    assert(fuxi_ani_serial_is_valid("AB12CD34EF", 10));
+    assert(!fuxi_ani_serial_is_valid("short", 5));
+    // SHA-1(otp16 || mid60) low 64 bits % 1000000 (ADIGenerateOTPCode): a fixed input gives a
+    // stable code in [0, 999999]; the exact digest is cross-checked against the oracle vector.
+    uint8_t otp[16], mid[60];
+    for (int i = 0; i < 16; i++) otp[i] = (uint8_t)(i + 1);
+    for (int i = 0; i < 60; i++) mid[i] = (uint8_t)(0xA0 + i);
+    uint32_t want_code = 0;
+    assert(fuxi_ani_derive_login_code(otp, mid, &want_code));
+    assert(want_code == 25576u); // SHA-1(01..10 || a0..db)[0..7] % 1000000
+    assert(fuxi_ani_login_code_ttl_sec(30) == 30);
+    assert(fuxi_ani_login_code_ttl_sec(31) == 29);
+    assert(fuxi_ani_login_code_ttl_sec(0) == 30);
 
     puts("PASS: test_anisetted_http");
     return 0;

@@ -3,6 +3,7 @@
 //! Guest exec replaces the image in this process. Linux never gets an execve
 //! to close the guest's anonymous pipes, and a sweep of host CLOEXEC fds
 //! would also take helper pipes, logging and the fileport channel with it.
+//! Include marked FSEvents endpoints and recheck their identity before close.
 
 use crate::sys::{self, errno, set_errno};
 use core::ffi::c_int;
@@ -22,14 +23,14 @@ fn pipe_inode(fd: c_int) -> Option<libc::ino_t> {
         let mut st: libc::stat = core::mem::zeroed();
         (fd >= 0
             && libc::fstat(fd, &mut st) == 0
-            && st.st_mode & libc::S_IFMT == libc::S_IFIFO
-            && super::is_anonymous_pipe(fd))
+            && ((st.st_mode & libc::S_IFMT == libc::S_IFIFO && super::is_anonymous_pipe(fd))
+                || crate::fsevents::watched(fd)))
         .then_some(st.st_ino)
     }
 }
 
 impl Table {
-    fn note(&mut self, fd: c_int) {
+    pub(super) fn note(&mut self, fd: c_int) {
         if let Some(ino) = pipe_inode(fd) {
             self.marked.insert(fd, ino);
         }

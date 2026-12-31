@@ -78,6 +78,33 @@ pub fn h4_payload_len(hdr: &[u8]) -> Option<usize> {
     Some(len)
 }
 
+/// True for HCI LE Advertising / Direct Advertising / Extended Advertising Report events
+/// (`0x3e` subevents `0x02`, `0x0b`, `0x0d`) in H4-prefixed form.
+fn is_le_adv_report_h4(frame: &[u8]) -> bool {
+    frame.len() >= 4 && frame[0] == H4_EVENT && frame[1] == 0x3e && matches!(frame[3], 0x02 | 0x0b | 0x0d)
+}
+
+/// Enqueues a controller->guest H4 frame while keeping `rx_queue` bounded at [`RX_QUEUE_MAX`].
+/// Under BLE advertising bursts (e.g. with hardware duplicate filtering disabled for AirDrop /
+/// Find My), drops LE advertising reports before ever evicting HCI command completions,
+/// connection events, or ACL/SCO/ISO frames.
+fn push_rx_bounded(rx_queue: &mut VecDeque<Vec<u8>>, rx_dropped: &mut u64, kind: u8, packet: &[u8]) {
+    let incoming_adv =
+        kind == H4_EVENT && packet.len() >= 3 && packet[0] == 0x3e && matches!(packet[2], 0x02 | 0x0b | 0x0d);
+    if rx_queue.len() >= RX_QUEUE_MAX {
+        *rx_dropped += 1;
+        if incoming_adv {
+            return;
+        }
+        if let Some(pos) = rx_queue.iter().position(|f| is_le_adv_report_h4(f)) {
+            rx_queue.remove(pos);
+        } else {
+            rx_queue.pop_front();
+        }
+    }
+    rx_queue.push_back(encode_h4(kind, packet));
+}
+
 /// Encodes one `(kind, payload)` pair into a wire H4 frame.
 pub fn encode_h4(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + payload.len());
@@ -519,38 +546,60 @@ fn serve_loop(listener: OwnedFd, stop: OwnedFd, stopped: Arc<AtomicBool>, factor
     logi!("ikernel: bt: stopped ({})", cfg.socket_path);
 }
 
-fn wait_for_peer_event(wake_fd: RawFd, stop_fd: RawFd, deadline: Instant) -> bool {
+enum WaitError {
+    Cancelled,
+    Failed,
+}
+
+fn wait_for_peer_event(wake_fd: RawFd, stop_fd: RawFd, peer_fd: RawFd, deadline: Instant) -> Result<(), WaitError> {
     let mut fds = [
         libc::pollfd { fd: wake_fd, events: libc::POLLIN, revents: 0 },
         libc::pollfd { fd: stop_fd, events: libc::POLLIN, revents: 0 },
+        // A power-off can close the UART before initializationComplete or the
+        // opening Reset. Wait only for hangup/error, never for queued commands:
+        // bluetoothd sends its own Reset before the controller is ready.
+        libc::pollfd { fd: peer_fd, events: 0, revents: 0 },
     ];
     loop {
         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
-            return false;
+            return Err(WaitError::Failed);
         };
         let timeout = rem.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
-        // SAFETY: waits on the HAL eventfd and optional stop eventfd until the deadline.
-        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 2, timeout) };
+        // SAFETY: the three descriptors remain open for this call. poll ignores negative fds.
+        let ready = unsafe { libc::poll(fds.as_mut_ptr(), 3, timeout) };
         if ready < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
             continue;
         }
-        if ready > 0 && fds[1].revents == 0 && fds[0].revents & libc::POLLIN != 0 {
-            drain_eventfd(wake_fd);
-            return true;
+        if ready > 0 && (fds[1].revents != 0 || fds[2].revents != 0) {
+            return Err(WaitError::Cancelled);
         }
-        return false;
+        if ready > 0 && fds[0].revents & libc::POLLIN != 0 {
+            drain_eventfd(wake_fd);
+            return Ok(());
+        }
+        return Err(WaitError::Failed);
     }
 }
 
-fn send_internal_reset(hci: &Hci, shared: &Mutex<PeerShared>, wake_fd: RawFd, stop_fd: RawFd, wait_ms: u64) -> bool {
-    {
+fn send_internal_reset(
+    hci: &Hci,
+    shared: &Mutex<PeerShared>,
+    wake_fd: RawFd,
+    stop_fd: RawFd,
+    peer_fd: RawFd,
+    wait_ms: u64,
+) -> Result<(), WaitError> {
+    // Power-off during the opening Reset leaves that command in flight.
+    // Let bounded close wait for its completion without sending a second
+    // Reset before the controller has returned command credit.
+    let pending = {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-        st.swallow_reset = true;
         st.reset_done = false;
-    }
-    if hci.send(H4_COMMAND, &HCI_RESET_CMD).is_err() {
+        std::mem::replace(&mut st.swallow_reset, true)
+    };
+    if !pending && hci.send(H4_COMMAND, &HCI_RESET_CMD).is_err() {
         shared.lock().unwrap_or_else(|e| e.into_inner()).swallow_reset = false;
-        return false;
+        return Err(WaitError::Failed);
     }
     let deadline = Instant::now() + Duration::from_millis(wait_ms);
     loop {
@@ -558,14 +607,10 @@ fn send_internal_reset(hci: &Hci, shared: &Mutex<PeerShared>, wake_fd: RawFd, st
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
             if !st.swallow_reset || st.state != HciState::On {
                 st.swallow_reset = false;
-                return st.reset_done;
+                return st.reset_done.then_some(()).ok_or(WaitError::Failed);
             }
         }
-        if !wait_for_peer_event(wake_fd, stop_fd, deadline) {
-            let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
-            st.swallow_reset = false;
-            return st.reset_done;
-        };
+        wait_for_peer_event(wake_fd, stop_fd, peer_fd, deadline)?;
     }
 }
 
@@ -573,18 +618,22 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
     let Ok(rx_wake) = make_eventfd() else {
         return;
     };
+    // A HAL callback already in flight can outlive a cancelled open. Keep its
+    // eventfd alive so the callback cannot write to a reused descriptor.
+    let rx_wake = Arc::new(rx_wake);
     let rx_wake_fd = rx_wake.as_raw_fd();
     let stop_fd = stop.as_raw_fd();
     let shared = Arc::new(Mutex::new(PeerShared::default()));
 
     let shared_rx = shared.clone();
+    let wake = rx_wake.clone();
     let rx_fn = Box::new(move |kind: u8, packet: &[u8]| {
         let mut st = shared_rx.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(status) = hci::reset_status(packet).filter(|_| kind == H4_EVENT && st.swallow_reset) {
             st.swallow_reset = false;
             st.reset_done = status == 0;
             drop(st);
-            wake_eventfd(rx_wake_fd);
+            wake_eventfd(wake.as_raw_fd());
             return;
         }
         if !st.accepting_rx {
@@ -609,19 +658,17 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         if st.ev_trace.len() < INIT_TRACE_MAX {
             st.ev_trace.push(format_ev_tag(kind, packet));
         }
-        if st.rx_queue.len() >= RX_QUEUE_MAX {
-            st.rx_queue.pop_front();
-            st.rx_dropped += 1;
-        }
-        st.rx_queue.push_back(encode_h4(kind, packet));
+        let peer_shared = &mut *st;
+        push_rx_bounded(&mut peer_shared.rx_queue, &mut peer_shared.rx_dropped, kind, packet);
         drop(st);
-        wake_eventfd(rx_wake_fd);
+        wake_eventfd(wake.as_raw_fd());
     });
 
     let shared_st = shared.clone();
+    let wake = rx_wake.clone();
     let state_fn = Box::new(move |state: HciState| {
         shared_st.lock().unwrap_or_else(|e| e.into_inner()).state = state;
-        wake_eventfd(rx_wake_fd);
+        wake_eventfd(wake.as_raw_fd());
     });
 
     let Some(hci) = factory(rx_fn, state_fn) else {
@@ -637,8 +684,16 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
     let deadline = Instant::now() + Duration::from_millis(cfg.open_timeout_ms);
     let state = loop {
         let state = shared.lock().unwrap_or_else(|e| e.into_inner()).state;
-        if state != HciState::Off || !wait_for_peer_event(rx_wake_fd, stop_fd, deadline) {
+        if state != HciState::Off {
             break state;
+        }
+        match wait_for_peer_event(rx_wake_fd, stop_fd, peer.as_raw_fd(), deadline) {
+            Ok(()) => continue,
+            Err(WaitError::Failed) => break state,
+            Err(WaitError::Cancelled) => {
+                hci.close();
+                return;
+            }
         }
     };
     if state != HciState::On {
@@ -646,10 +701,14 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         hci.close();
         return;
     }
-    if cfg.reset_on_open && !send_internal_reset(&hci, &shared, rx_wake_fd, stop_fd, RESET_WAIT_MS) {
-        loge!("ikernel: bt: initial HCI Reset failed or was interrupted");
-        reset_and_close(&hci, &shared, rx_wake_fd);
-        return;
+    if cfg.reset_on_open {
+        if let Err(reason) = send_internal_reset(&hci, &shared, rx_wake_fd, stop_fd, peer.as_raw_fd(), RESET_WAIT_MS) {
+            if matches!(reason, WaitError::Failed) {
+                loge!("ikernel: bt: initial HCI Reset failed");
+            }
+            reset_and_close(&hci, &shared, rx_wake_fd);
+            return;
+        }
     }
     logi!("ikernel: bt: guest client connected; controller ready");
     {
@@ -666,7 +725,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
     let mut cmd_trace: Vec<String> = Vec::with_capacity(INIT_TRACE_MAX);
     let mut init_logged = false;
 
-    while !stopped.load(Ordering::Acquire) {
+    'session: while !stopped.load(Ordering::Acquire) {
         // Flush any controller->guest frames already queued before sleeping in poll.
         if !flush_rx_queue(peer.as_raw_fd(), stop_fd, stopped, &shared) {
             break;
@@ -730,10 +789,13 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
                     cmd_trace.push(format_cmd_tag(kind, &payload));
                 }
                 if let Err(rc) = hci.send(kind, &payload) {
-                    if rc == -libc::ENOTCONN {
-                        break;
-                    }
                     loge!("ikernel: bt: hci.send(kind={}, len={}) failed ({})", kind, payload.len(), rc);
+                    // A command the HAL did not accept can never return its
+                    // command credit. End the stream so bluetoothd can reopen
+                    // instead of waiting forever on a still-connected UART.
+                    if kind == H4_COMMAND || rc == -libc::ENOTCONN {
+                        break 'session;
+                    }
                 }
                 if !init_logged && guest_cmds == INIT_TRACE_MAX as u64 {
                     init_logged = true;
@@ -760,11 +822,11 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         let st = shared.lock().unwrap_or_else(|e| e.into_inner());
         (st.rx_dropped, st.diag_acl_dropped, st.first_diag_acl, st.pre_reset_dropped, st.ev_trace.join(","))
     };
+    let diag_note = match first_diag {
+        Some((h, len)) => format!("{diag_dropped} (first 0x{h:04x}/{len}B)"),
+        None => format!("{diag_dropped}"),
+    };
     if !init_logged {
-        let diag_note = match first_diag {
-            Some((h, len)) => format!("{diag_dropped} (first 0x{h:04x}/{len}B)"),
-            None => format!("{diag_dropped}"),
-        };
         logi!(
             "ikernel: bt: guest client disconnected (sent {}, guest-cmds {}, recv {}, dropped {}, rxq-dropped {}, diag-acl-dropped {}, pre-reset-dropped {}; cmds=[{}], evs=[{}]); HAL closed",
             sent,
@@ -785,14 +847,15 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
             recv,
             dropped,
             rx_q_dropped,
-            diag_dropped
+            diag_note
         );
     }
 }
 
 fn reset_and_close(hci: &Hci, shared: &Mutex<PeerShared>, wake_fd: RawFd) {
     shared.lock().unwrap_or_else(|e| e.into_inner()).accepting_rx = false;
-    if hci.state() == HciState::On && !send_internal_reset(hci, shared, wake_fd, -1, CLOSE_RESET_WAIT_MS) {
+    // This bounded cleanup is still required after the peer or supervisor has gone away.
+    if hci.state() == HciState::On && send_internal_reset(hci, shared, wake_fd, -1, -1, CLOSE_RESET_WAIT_MS).is_err() {
         loge!("ikernel: bt: HCI Reset not confirmed before HAL close");
     }
     hci.close();
@@ -925,6 +988,72 @@ mod tests {
     }
 
     #[test]
+    fn bt_server_releases_a_disconnected_client_during_hal_startup() {
+        use std::sync::mpsc;
+
+        static STARTING: Mutex<Option<(bool, mpsc::Sender<()>)>> = Mutex::new(None);
+        struct Starting {
+            hci: Weak<Hci>,
+            initialized: bool,
+            waiting: mpsc::Sender<()>,
+        }
+        impl HciBackend for Starting {
+            fn open(&self) -> Result<(), i32> {
+                if self.initialized {
+                    self.hci.upgrade().unwrap().set_state(HciState::On);
+                } else {
+                    self.waiting.send(()).unwrap();
+                }
+                Ok(())
+            }
+            fn send(&self, kind: u8, packet: &[u8]) -> Result<(), i32> {
+                assert!(self.initialized);
+                assert_eq!(kind, H4_COMMAND);
+                assert_eq!(packet, HCI_RESET_CMD);
+                self.waiting.send(()).unwrap();
+                Ok(())
+            }
+            fn close(&self) {}
+        }
+        fn open(rx: RxFn, state: StateFn) -> Option<Arc<Hci>> {
+            if let Some((initialized, waiting)) = STARTING.lock().unwrap().take() {
+                Some(Hci::new(|hci| Starting { hci, initialized, waiting }, Some(rx), Some(state)))
+            } else {
+                hci_sim::open_sim(rx, state)
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("oneios-ik-bt-starting-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bt.sock");
+        let cfg = BtConfig::new(path.display().to_string());
+        let mut server = BtServer::start_with(cfg, open, FALLBACK_BT_MAC, "starting").unwrap();
+        // Power off before initializationComplete, with a guest Reset queued.
+        // The next connection must not wait out the 15 s HAL deadline.
+        let (started, ready) = mpsc::channel();
+        *STARTING.lock().unwrap() = Some((false, started));
+        let mut old = UnixStream::connect(&path).unwrap();
+        ready.recv_timeout(Duration::from_secs(3)).unwrap();
+        old.write_all(&[H4_COMMAND, 3, 12, 0]).unwrap();
+        drop(old);
+        // Power off again after the host Reset was sent but before its reply.
+        let (reset, commands) = mpsc::channel();
+        *STARTING.lock().unwrap() = Some((true, reset));
+        let resetting = UnixStream::connect(&path).unwrap();
+        commands.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(resetting);
+
+        let mut next = UnixStream::connect(&path).unwrap();
+        next.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        next.write_all(&[H4_COMMAND, 1, 16, 0]).unwrap();
+        let (_, reply) = read_one_h4_event(&mut next);
+        assert_eq!(&reply[3..6], &[1, 16, 0]);
+        assert_eq!(commands.try_recv(), Err(mpsc::TryRecvError::Disconnected), "no overlapping HCI Resets");
+        server.stop();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    #[test]
     fn bt_server_resets_on_open_and_close_and_closes_hal() {
         static OPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
         OPS.lock().unwrap().clear();
@@ -948,6 +1077,11 @@ mod tests {
                     0
                 };
                 OPS.lock().unwrap().push(format!("send:{kind}:{op:#06x}"));
+                if op == 0x1001 {
+                    // A full HAL queue refuses the command without a state
+                    // transition or a later Command Complete.
+                    return Err(-libc::EAGAIN);
+                }
                 if let Some(h) = self.hci.upgrade() {
                     if kind == H4_COMMAND && packet.len() >= 2 {
                         h.deliver(H4_EVENT, &[0x0e, 0x04, 0x01, packet[0], packet[1], 0x00]);
@@ -972,6 +1106,15 @@ mod tests {
         let mut srv =
             BtServer::start_with(BtConfig::new(sock_path.display().to_string()), open_trace, FALLBACK_BT_MAC, "trace")
                 .unwrap();
+
+        let mut rejected = UnixStream::connect(&sock_path).unwrap();
+        rejected.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        rejected.write_all(&[H4_COMMAND, 0x01, 0x10, 0x00]).unwrap();
+        assert_eq!(rejected.read(&mut [0; 1]).unwrap(), 0, "no completion can arrive for a rejected command");
+        assert_eq!(
+            std::mem::take(&mut *OPS.lock().unwrap()),
+            ["open", "send:1:0x0c03", "send:1:0x1001", "send:1:0x0c03", "close"]
+        );
 
         let mut client = UnixStream::connect(&sock_path).unwrap();
         client.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -1226,5 +1369,39 @@ mod tests {
         coex.shape(&mut extended);
         assert_eq!(&extended[7..11], &[160, 0, 16, 0]);
         assert_eq!(&extended[12..16], &[80, 0, 16, 0]);
+    }
+
+    #[test]
+    fn rx_queue_drops_le_adv_reports_before_control_and_acl_frames() {
+        let mut q = VecDeque::new();
+        let mut dropped = 0u64;
+        let cc = [0x0e, 4, 1, 0x01, 0x10, 0];
+        let acl = [0x40, 0x20, 2, 0, 0xca, 0xfe];
+        let ext_adv = |tag: u8| [0x3e, 3, 0x0d, 1, tag];
+
+        push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &cc);
+        push_rx_bounded(&mut q, &mut dropped, H4_ACL, &acl);
+        for i in 0..(RX_QUEUE_MAX - 2) {
+            push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &ext_adv((i & 0xff) as u8));
+        }
+        assert_eq!(q.len(), RX_QUEUE_MAX);
+        assert_eq!(dropped, 0);
+
+        // Incoming LE advertising report drops at the door without evicting CC or ACL.
+        push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &[0x3e, 3, 0x02, 1, 0xbb]);
+        assert_eq!(q.len(), RX_QUEUE_MAX);
+        assert_eq!(dropped, 1);
+        assert_eq!(q[0], encode_h4(H4_EVENT, &cc));
+        assert_eq!(q[1], encode_h4(H4_ACL, &acl));
+
+        // Incoming control event evicts the oldest LE adv report, preserving CC and ACL.
+        let disconn = [0x05, 4, 0, 0x40, 0x00, 0x13];
+        push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &disconn);
+        assert_eq!(q.len(), RX_QUEUE_MAX);
+        assert_eq!(dropped, 2);
+        assert_eq!(q[0], encode_h4(H4_EVENT, &cc));
+        assert_eq!(q[1], encode_h4(H4_ACL, &acl));
+        assert_eq!(q[2], encode_h4(H4_EVENT, &ext_adv(1)));
+        assert_eq!(q.back().unwrap(), &encode_h4(H4_EVENT, &disconn));
     }
 }

@@ -828,9 +828,8 @@ fn run_check_metal() -> Result<(), String> {
     // SAFETY: config and cb live for the duration of graphics_device_create.
     let status = unsafe { (rvg.graphics_device_create)(&config, &mut device) };
     if status != gpuhost::wire::RVG_OK || device.is_null() {
-        return Err(format!(
-            "hardware Metal unavailable (status {status}): GPU does not meet Vulkan 1.3 / metal2vulkan requirements"
-        ));
+        // Reims also fails here on loader or driver errors. Only its detailed diagnostic can establish a GPU limit.
+        return Err(format!("hardware Metal unavailable: Reims device creation failed (status {status})"));
     }
     require_hardware_metal(rvg.android_hardware_gpu_opened)
         .map_err(|why| format!("hardware Metal unavailable: {why}"))?;
@@ -1064,6 +1063,10 @@ fn main() {
         }
     }
     STARTED.store(true, Ordering::Release);
+    #[cfg(target_os = "android")]
+    if scanout {
+        gpuhost::snapshot::start(Arc::clone(&host), say);
+    }
     #[cfg(target_os = "android")]
     pressure::start();
 

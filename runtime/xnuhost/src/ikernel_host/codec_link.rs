@@ -16,7 +16,8 @@
 //!   `O_RDONLY` file descriptor (via `/proc/self/fd/<fd>`, with private-memfd fallback) to its OWN sparse memfd
 //!   (`oneios-codec-client-<id>`). Decoded pictures are transferred from the private host pool to the client's
 //!   isolated pool across parallel row strips (`super::strips::Strips`, never single-threaded per-frame copies),
-//!   immediately returning the host CAPTURE buffer to `MediaCodec`.
+//!   returning a host CAPTURE buffer on each guest release. A burst can fill the pool without losing the
+//!   subsequent pictures or blocking the server thread.
 //! - **Causal reset-safe format reconfiguration:** on `DecEvent::Format`, previous-generation host pool slices are
 //!   quarantined until the helper's causal fence (first new-generation frame, `DecEvent::Eos`, or session close)
 //!   proves `DEC_MSG_RESET` has been processed, eliminating stale-write races on reallocated pool offsets while
@@ -248,6 +249,7 @@ pub struct EncOpenMsg {
     pub height: u32,
     pub bitrate_bps: u32,
     /// `u32::MAX` = backend default, `u32::MAX - 1` = sender-timed HEVC screen,
+    /// `u32::MAX - 2` = low-latency H.264 display profile (`ftvc`, iDroid mode 11),
     /// `0 | 1` = all-intra, positive signed values above 1 = GOP frames.
     pub gop_frames: u32,
     pub fps: u32,
@@ -625,7 +627,8 @@ struct HostBuf {
 struct ClientBuf {
     offset: u64,
     size: u64,
-    held: bool,
+    /// While the guest holds this picture, reserve one CAPTURE buffer in the same format generation.
+    capture: Option<usize>,
     retired: bool,
     gone: bool,
 }
@@ -654,8 +657,11 @@ struct EncSess {
     codec: usize,
     width: u32,
     height: u32,
+    started: Instant,
     fed: u32,
     coded: u32,
+    coded_bytes: u64,
+    idrs: u32,
     sync_requests: u32,
     bitrate_changes: u32,
     draining: bool,
@@ -1383,8 +1389,11 @@ impl Loop {
                 codec,
                 width: req.width,
                 height: req.height,
+                started: Instant::now(),
                 fed: 0,
                 coded: 0,
+                coded_bytes: 0,
+                idrs: 0,
                 sync_requests: 0,
                 bitrate_changes: 0,
                 draining: false,
@@ -1415,6 +1424,8 @@ impl Loop {
                             payload.extend_from_slice(&self.coded_buf[..p.bytes]);
                             out_msgs.push((s.conn, message(MSG_ENC_CODED, session, &payload)));
                             s.coded += 1;
+                            s.coded_bytes = s.coded_bytes.saturating_add(p.bytes as u64);
+                            s.idrs += u32::from(p.key);
                             saw_coded += 1;
                         }
                         if p.eos {
@@ -1445,12 +1456,14 @@ impl Loop {
     fn release(&mut self, conn_id: u64, session: u32, index: usize) {
         let release_range = {
             let Some(s) = self.sessions.get_mut(&session).filter(|s| s.conn == conn_id) else { return };
-            let Some(b) = s.client_bufs.get_mut(index).filter(|b| b.held && !b.gone) else { return };
-            b.held = false;
+            let Some(b) = s.client_bufs.get_mut(index) else { return };
+            let Some(capture) = b.capture.take() else { return };
             if b.retired {
                 b.gone = true;
                 Some((b.offset, b.size))
             } else {
+                let host = &s.host_bufs[capture];
+                s.decoder.capture(capture as u32, host.offset, host.size);
                 None
             }
         };
@@ -1514,14 +1527,22 @@ impl Loop {
         }
         let Some(s) = self.enc_sessions.remove(&session) else { return };
         drop(s.encoder);
+        let elapsed_ms = s.started.elapsed().as_millis().max(1) as u64;
+        let avg_fps_tenths = u64::from(s.coded).saturating_mul(10_000) / elapsed_ms;
+        let avg_kbps = s.coded_bytes.saturating_mul(8) / elapsed_ms;
         logi!(
-            "codec: session {} closed: encode {} {}x{}, fed {}, coded {}, sync requests {}, bitrate changes {}",
+            "codec: session {} closed: encode {} {}x{}, fed {}, coded {} ({}s avgFps={}.{} avgKbps={} idr={}), sync requests {}, bitrate changes {}",
             session,
             codec_name(ENCODER_CODECS[s.codec]),
             s.width,
             s.height,
             s.fed,
             s.coded,
+            elapsed_ms / 1000,
+            avg_fps_tenths / 10,
+            avg_fps_tenths % 10,
+            avg_kbps,
+            s.idrs,
             s.sync_requests,
             s.bitrate_changes
         );
@@ -1617,18 +1638,15 @@ impl Loop {
         // Choose a free client slot (preserving `host_index` when available for wire-index stability).
         let client_slot = {
             let s = self.sessions.get_mut(&session).unwrap();
-            let chosen = if s
-                .client_bufs
-                .get(host_index)
-                .is_some_and(|b| !b.held && !b.retired && !b.gone && b.size >= u64::from(bytes))
-            {
+            let available = |b: &ClientBuf| b.capture.is_none() && !b.retired && !b.gone && b.size >= u64::from(bytes);
+            let chosen = if s.client_bufs.get(host_index).is_some_and(available) {
                 Some(host_index)
             } else {
-                s.client_bufs.iter().position(|b| !b.held && !b.retired && !b.gone && b.size >= u64::from(bytes))
+                s.client_bufs.iter().position(available)
             };
             chosen.map(|idx| {
                 let b = &mut s.client_bufs[idx];
-                b.held = true;
+                b.capture = Some(host_index);
                 (idx, b.offset)
             })
         };
@@ -1653,11 +1671,11 @@ impl Loop {
             return;
         };
 
-        // Transfer decoded pixels from private host pool -> client's isolated pool using parallel row strips,
-        // then immediately return the host pool buffer to MediaCodec so a slow guest never starves the decoder.
+        // Copy in parallel. Requeuing the host buffer before MSG_RELEASE would let the helper produce
+        // more pictures than the guest has free slots, turning a full pool into decode errors (#666).
         let copy_ok = if let Some(c) = self.conns.get(&conn_id) {
             if let Some(client_pool) = c.pool.as_ref() {
-                // SAFETY: `host_offset` is exclusively held by us until `s.decoder.capture` below;
+                // SAFETY: `host_offset` is exclusively held by us until we requeue its CAPTURE buffer;
                 // `client_offset` is exclusively held by us until `MSG_FRAME` is sent below.
                 unsafe {
                     match (
@@ -1679,13 +1697,10 @@ impl Loop {
         };
 
         let s = self.sessions.get_mut(&session).unwrap();
-        // Always return the host CAPTURE buffer to the decoder immediately after the parallel strip copy.
-        s.decoder.capture(host_index as u32, host_offset, host_size);
-
         if !copy_ok {
-            if let Some(b) = s.client_bufs.get_mut(client_idx) {
-                b.held = false;
-            }
+            // The guest only releases successful frames.
+            s.client_bufs[client_idx].capture = None;
+            s.decoder.capture(host_index as u32, host_offset, host_size);
             s.dropped += 1;
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             let m = FrameMsg {
@@ -1743,25 +1758,13 @@ impl Loop {
             s.conn
         };
 
-        // Allocate fresh private host pool slices for the new generation.
-        let mut host_given = 0usize;
-        {
-            let s = self.sessions.get_mut(&session).unwrap();
-            for i in 0..CAPTURE_BUFFERS {
-                let Some(at) = self.alloc.alloc(size) else { break };
-                s.host_bufs.push(HostBuf { offset: at, size });
-                s.decoder.capture(i as u32, at, size);
-                host_given += 1;
-            }
-        }
-
         // Reconfigure the client's isolated pool slots while keeping held buffers' indices alive.
-        let mut client_given = 0usize;
+        let mut given = 0usize;
         let mut client_free_ranges = Vec::new();
         {
             let s = self.sessions.get_mut(&session).unwrap();
             for b in s.client_bufs.iter_mut().filter(|b| !b.gone) {
-                if b.held {
+                if b.capture.is_some() {
                     b.retired = true;
                 } else {
                     b.gone = true;
@@ -1780,20 +1783,26 @@ impl Loop {
                 c.pool_alloc.release(offset, old_size);
             }
             let s = self.sessions.get_mut(&session).unwrap();
+            // Each host CAPTURE buffer needs a destination, even when either pool is nearly full.
             for _ in 0..CAPTURE_BUFFERS {
-                let Some(at) = c.pool_alloc.alloc(size) else { break };
+                let Some(host) = self.alloc.alloc(size) else { break };
+                let Some(at) = c.pool_alloc.alloc(size) else {
+                    self.alloc.release(host, size);
+                    break;
+                };
                 let idx = s.client_bufs.iter().position(|b| b.gone).unwrap_or(s.client_bufs.len());
-                let b = ClientBuf { offset: at, size, held: false, retired: false, gone: false };
+                let b = ClientBuf { offset: at, size, capture: None, retired: false, gone: false };
                 if idx == s.client_bufs.len() {
                     s.client_bufs.push(b);
                 } else {
                     s.client_bufs[idx] = b;
                 }
-                client_given += 1;
+                s.host_bufs.push(HostBuf { offset: host, size });
+                s.decoder.capture(given as u32, host, size);
+                given += 1;
             }
         }
 
-        let given = host_given.min(client_given);
         if given < 2 {
             loge!(
                 "codec: session {}: only {} buffers of {} KiB in pool ({} of {} MiB host used)",
@@ -2023,6 +2032,39 @@ mod tests {
         let config = EncOpenMsg::decode(&screen.encode()).unwrap().encoder_config();
         assert_eq!(config.gop_frames, Some(oneencoder::backend::AIRPLAY_SCREEN_GOP));
 
+        let display_avc = EncOpenMsg {
+            codec: 0,
+            input_fourcc: MEDIA_PIXFMT_NV12,
+            width: 1280,
+            height: 720,
+            bitrate_bps: 3_686_400,
+            gop_frames: oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP,
+            fps: 30,
+            bitrate_mode: BitrateMode::Cbr as u32,
+            prepend_headers: 2,
+        };
+        let display_cfg = EncOpenMsg::decode(&display_avc.encode()).unwrap().encoder_config();
+        assert_eq!(display_cfg.gop_frames, Some(oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP));
+        assert!(display_cfg.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        let helper_wire = oneencoder::link::EncOpenPayload::new(MEDIA_PIXFMT_NV12, &display_cfg);
+        assert_eq!(
+            oneencoder::link::EncOpenPayload::decode(oneencoder::pod::Pod::as_bytes(&helper_wire)),
+            (MEDIA_PIXFMT_NV12, display_cfg)
+        );
+        let params = oneencoder::backend_ndk::resolve_codec_params(MEDIA_PIXFMT_H264, 1280, 720, &display_cfg, true);
+        assert_eq!(
+            (
+                params.fps,
+                params.i_frame_interval_sec,
+                params.bitrate_mode,
+                params.bitrate_bps,
+                params.bt709_sdr,
+                params.operating_rate,
+                params.max_bframes,
+            ),
+            (30, 5, oneencoder::backend_ndk::BITRATE_MODE_CBR, 3_686_400, true, Some(30), Some(0))
+        );
+
         let ch = EncCodedHead { pts_us: 123_456, flags: 3 };
         assert_eq!(EncCodedHead::decode(&ch.encode()), Some(ch));
     }
@@ -2094,6 +2136,49 @@ mod tests {
         assert_ne!(s2, session);
         assert_eq!(srv.counters.sessions.load(Ordering::Relaxed), 2);
         assert_eq!(srv.counters.pictures.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_decode_burst_waits_for_guest_buffers_before_signalling_eos() {
+        let srv = server("burst", 1);
+        let mut p = Peer::connect(&srv.path);
+        p.hello();
+        let (session, 0) = p.open(0, 720, 1280) else { panic!("open failed") };
+        // Fill every client slot. The stand-in holds one more picture until the drain.
+        for pts in 0..=CAPTURE_BUFFERS {
+            p.feed(session, pts as i64, &[pts as u8 + 1]);
+        }
+        let mut held = Vec::new();
+        for pts in 0..CAPTURE_BUFFERS {
+            let (h, data) = p.recv();
+            assert_eq!((h.kind, h.session), (MSG_FRAME, session));
+            let frame = FrameMsg::decode(&data).unwrap();
+            assert_eq!((frame.pts, frame.error), (pts as i64, 0));
+            held.push(frame);
+        }
+        p.send(MSG_DRAIN, session, &[]);
+        // The decoder can wait for a release without blocking the socket or another session.
+        let (other, 0) = p.open(0, 64, 48) else { panic!("second open failed") };
+        p.feed(other, 42, &[1]);
+        p.send(MSG_DRAIN, other, &[]);
+        let (h, data) = p.recv();
+        assert_eq!((h.kind, h.session), (MSG_FRAME, other));
+        let frame = FrameMsg::decode(&data).unwrap();
+        assert_eq!((frame.pts, frame.error), (42, 0));
+        let (h, _) = p.recv();
+        assert_eq!((h.kind, h.session), (MSG_EOS, other));
+        p.send(MSG_RELEASE, other, &frame.index.to_le_bytes());
+        p.send(MSG_CLOSE, other, &[]);
+        let released = held.swap_remove(3);
+        p.send(MSG_RELEASE, session, &released.index.to_le_bytes());
+        let (h, data) = p.recv();
+        assert_eq!((h.kind, h.session), (MSG_FRAME, session));
+        let last = FrameMsg::decode(&data).unwrap();
+        assert_eq!((last.pts, last.error), (CAPTURE_BUFFERS as i64, 0));
+        assert_eq!((last.index, last.offset), (released.index, released.offset));
+        assert_eq!(p.recv().0.kind, MSG_EOS);
+        assert_eq!(srv.counters.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(srv.counters.pictures.load(Ordering::Relaxed), CAPTURE_BUFFERS as u32 + 2);
     }
 
     #[test]
@@ -2197,6 +2282,7 @@ mod tests {
         }
 
         fn capture(&mut self, index: u32, _: u64, _: u64) {
+            assert!(!self.captures.contains(&index), "CAPTURE {index} was queued twice");
             self.captures.push(index);
         }
 
@@ -2380,6 +2466,117 @@ mod tests {
         assert_eq!(srv.counters.encode_sessions.load(Ordering::Relaxed), 2);
         assert_eq!(srv.counters.encode_fed.load(Ordering::Relaxed), 2);
         assert_eq!(srv.counters.encode_coded.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn airplay_display_avc_round_trips_through_codec_server() {
+        struct DisplayAvcBackend;
+        impl Backend for DisplayAvcBackend {
+            fn name(&self) -> &'static str {
+                "display-avc-test"
+            }
+            fn open(&self, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Session>> {
+                None
+            }
+            fn open_with_config(
+                &self,
+                codec: u32,
+                input: u32,
+                w: u32,
+                h: u32,
+                config: &EncoderConfig,
+            ) -> Option<Box<dyn Session>> {
+                assert_eq!((codec, input, w, h), (MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, 1280, 720));
+                assert_eq!(
+                    *config,
+                    EncoderConfig {
+                        bitrate_bps: 3_686_400,
+                        gop_frames: Some(oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP),
+                        fps: 30,
+                        bitrate_mode: BitrateMode::Cbr,
+                        prepend_headers: Some(true),
+                    }
+                );
+                let params = oneencoder::backend_ndk::resolve_codec_params(codec, w, h, config, true);
+                assert_eq!(
+                    (
+                        params.i_frame_interval_sec,
+                        params.bitrate_mode,
+                        params.bitrate_bps,
+                        params.bt709_sdr,
+                        params.operating_rate,
+                    ),
+                    (5, oneencoder::backend_ndk::BITRATE_MODE_CBR, 3_686_400, true, Some(30))
+                );
+                Some(Box::new(DisplayAvcSession { out: VecDeque::new() }))
+            }
+        }
+        struct DisplayAvcSession {
+            out: VecDeque<(i64, bool, Vec<u8>)>,
+        }
+        impl Session for DisplayAvcSession {
+            fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32> {
+                assert_eq!(frame.len(), 1280 * 720 * 3 / 2);
+                let nal = if force_key { vec![0, 0, 0, 1, 0x65, 0x88, 0x84] } else { vec![0, 0, 0, 1, 0x41, 0x9a] };
+                self.out.push_back((pts_us, force_key, nal));
+                Ok(())
+            }
+            fn drain(&mut self) -> Result<(), i32> {
+                Ok(())
+            }
+            fn poll(&mut self, buf: &mut [u8]) -> Result<oneencoder::backend::Polled, i32> {
+                if let Some((pts_us, key, nal)) = self.out.pop_front() {
+                    buf[..nal.len()].copy_from_slice(&nal);
+                    Ok(oneencoder::backend::Polled { bytes: nal.len(), key, pts_us, eos: false })
+                } else {
+                    Ok(Default::default())
+                }
+            }
+        }
+        let log = xh_core::log::Capture::start();
+        let pool = Arc::new(Pool::create("oneios-codec-test-display-avc", 1 << 20).unwrap());
+        let mut server = CodecServer::start_with_backends(
+            CodecConfig { socket: path("display-avc"), codecs: 1, encode_codecs: 1, ..CodecConfig::default() },
+            pool,
+            Arc::new(ChangingFormat),
+            Some(Arc::new(DisplayAvcBackend)),
+            None,
+        )
+        .unwrap();
+        let mut p = Peer::connect(&server.path);
+        p.hello_with_backend("changing-format-test");
+        let req = EncOpenMsg {
+            codec: 0,
+            input_fourcc: MEDIA_PIXFMT_NV12,
+            width: 1280,
+            height: 720,
+            bitrate_bps: 3_686_400,
+            gop_frames: oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP,
+            fps: 30,
+            bitrate_mode: BitrateMode::Cbr as u32,
+            prepend_headers: 2,
+        };
+        let (sid, err, coding) = p.open_encode(req);
+        assert_eq!((err, coding), (0, 0));
+        assert_ne!(sid, 0);
+        let nv12 = vec![0x80u8; 1280 * 720 * 3 / 2];
+        for (pts, key) in [(33_333, true), (34_333, false), (284_333, true)] {
+            p.feed_encode(sid, pts, key, &nv12);
+            let (h, payload) = p.recv();
+            assert_eq!((h.kind, h.session), (MSG_ENC_CODED, sid));
+            let head = EncCodedHead::decode(&payload).unwrap();
+            assert_eq!((head.pts_us, head.flags & 1 != 0), (pts, key));
+        }
+        p.send(MSG_ENC_CLOSE, sid, &[]);
+        server.stop();
+        let closed = log.texts().into_iter().find(|l| l.contains("closed: encode H.264 1280x720")).unwrap();
+        assert!(
+            closed.contains("fed 3, coded 3")
+                && closed.contains("avgFps=")
+                && closed.contains("avgKbps=")
+                && closed.contains("idr=2"),
+            "{closed}"
+        );
     }
 
     #[test]

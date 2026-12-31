@@ -100,6 +100,10 @@ When booting macOS, `xnuhost` spawns an event-driven `inotify` + `poll` HID forw
 
 ## 4. Preparing, Staging, and Switching
 
+On a Linux build host, the macOS Reims bundle carries a resource envelope for its wire-version
+marker. Both the arm64 and arm64e slices sign the same `Info.plist` and `_CodeSignature/CodeResources`
+before `lipo` joins them. Keep those files alongside the executable when staging the bundle.
+
 1. Prepare and stage a macOS root on the phone:
    ```sh
    oneios-tool phone ikernel prepare-macos
@@ -141,6 +145,17 @@ The OneOS app's OneMacOS page sets macOS up on the phone with no computer. Its r
 downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, and builds
 `$STAGE/ikernel-macos-root`. The iOS `ikernel-root` and `image/` stay as they are.
 
+On the [S26 Ultra in #648](https://github.com/akshaynexus/OneiOS/issues/648), runtime 0.1.124
+passed the macOS root check, then launchd exited with status 134 after a missing cache directory.
+The app had saved One UI's paths. After the stage was mounted over `/data`, those paths pointed
+into a different directory. The updated runtime translates both saved paths for takeover without
+editing the config or copying the cache. Preflight rejects a macOS root visible only under One UI's
+original `/data`. Host-tested with `sh runtime/scripts/test-cpu-cap.sh` and, from `runtime/`,
+`cargo test -p xnuhost --lib ikernel_host::options::tests`. Not booted on the S26 Ultra.
+On a retest, check for `iKernel macOS root ready` in the switch log and
+`--root /data/ikernel-macos-root --scratch /data/ikernel-macos-scratch` in the iKernel
+command line, followed by WindowServer and the first KMS flip.
+
 - A release runtime has no `bin/fwprep`. When neither `$STAGE/runtime/bin/fwprep` nor
   `/data/local/tmp/oneios/ikernel/bin/fwprep` exists, the script runs the Rust fwprep inside the runtime's tool
   (`oneios-tool fwprep install|job|registry ...`, a hidden subcommand). A runtime tool without that subcommand is
@@ -151,10 +166,11 @@ downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, a
   `idroid-dns` (name lookup). `idroid-mac-input` is optional. They build natively on macOS and cross-compile on Linux
   using `clang`/`ld64`/`lipo` + `oneios_ios::sign` whenever a full `MacOSX*.sdk` is available (`MACOS_SDK` env var,
   `MACOS_SDK_DIR`, `out/macos-sdk/`, or `darwin.artifactbundle`); `build ikernel gpu` and `build ikernel guest` include
-  them automatically when the SDK is present. A Linux build without a `MacOSX*.sdk` omits `lib/guest-mac/`, and
-  `prepare-macos` refuses such a runtime before its download and names the missing parts. `--guest-mac DIR` from a
-  computer needs the same three. The release job runs `.github/scripts/check-mac-guest.sh` on the package: a missing
-  part is a warning and a line in the job summary, and with `ONEIOS_REQUIRE_MAC_GUEST=1` it fails the job.
+  them automatically when the SDK is present, as do source builds of the runtime with `--with-ikernel`.
+  [Runtime 0.1.123](https://github.com/akshaynexus/OneiOS/issues/644) omitted these files.
+  `prepare-macos` stops before downloading macOS and names the missing parts. Changing phone profiles or
+  deleting an existing iOS root cannot supply them. From a computer, `--guest-mac DIR` accepts the same
+  three components. Runtime releases now require them. Local development builds can still omit them.
 
 Firmware preparation hard-links the patched OS cryptex's `dyld_shared_cache_arm64e*` files into its
 `System/Library/Caches/com.apple.dyld` path. iKernel probes this path before the native macOS

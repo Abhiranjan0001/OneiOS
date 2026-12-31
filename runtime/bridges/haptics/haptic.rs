@@ -63,8 +63,31 @@ pub fn map(intensity: u32, frequency_hz: u32) -> (u32, u32) {
     let period = (1000 + frequency_hz / 2).checked_div(frequency_hz).unwrap_or(RESONANCE_MS);
     let period = period.clamp(PERIOD_MIN_MS, PERIOD_MAX_MS);
     // Any intensity above zero is felt: the floor up to full scale, linear.
-    let magnitude = if intensity != 0 { LEVEL_FLOOR + (LEVEL_MAX - LEVEL_FLOOR) * intensity / 1000 } else { 0 };
+    let top = level_cap();
+    let magnitude = if intensity != 0 { LEVEL_FLOOR + (top - LEVEL_FLOOR) * intensity / 1000 } else { 0 };
     (period, magnitude)
+}
+
+/// ONEIOS_HAPTIC_LEVEL_MAX's value: the strongest effect level `map` may produce (the floor + 1 ..= LEVEL_MAX).
+/// Unset, empty or not a number is LEVEL_MAX (no cap, the default on every phone). A cap softens the hardest taps
+/// (S22 Ultra, 2026-12-18: 18 ms taps at intensity 1000 = level 255 were a harsh knock).
+pub(crate) fn parse_level_cap(value: Option<&str>) -> u32 {
+    match value.map(str::trim).filter(|v| !v.is_empty()).and_then(|v| v.parse::<u32>().ok()) {
+        Some(v) => v.clamp(LEVEL_FLOOR + 1, LEVEL_MAX),
+        None => LEVEL_MAX,
+    }
+}
+
+/// The level cap, read once from ONEIOS_HAPTIC_LEVEL_MAX.
+fn level_cap() -> u32 {
+    static CAP: OnceLock<u32> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        let cap = parse_level_cap(std::env::var("ONEIOS_HAPTIC_LEVEL_MAX").ok().as_deref());
+        if cap != LEVEL_MAX {
+            crate::br_info!("haptics: effect level capped at {cap} of {LEVEL_MAX} (ONEIOS_HAPTIC_LEVEL_MAX)");
+        }
+        cap
+    })
 }
 
 /// An explicit semantic impact (one single tap, not a 20/50 ms fragment of a long vibration). Only offered after

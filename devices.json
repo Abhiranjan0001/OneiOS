@@ -313,6 +313,55 @@
     },
     {
       "devices": [
+        "SCG13"
+      ],
+      "exact_models": [
+        "SCG13"
+      ],
+      "images": [
+        "24C69",
+        "24B156"
+      ],
+      "label": "Galaxy S22 (au SCG13, SM8450)",
+      "models": [],
+      "name": "galaxy-s22",
+      "note": "Galaxy S22 (au SCG13 / SCG13 / SM8450) requires iKernel and hardware Metal. Home Screen, display, touch and return were reported on iOS 27.3 with the automatic profile.",
+      "platforms": [
+        "taro"
+      ],
+      "requires_metal": true,
+      "socs": [
+        "SM8450"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "b0q"
+      ],
+      "images": [
+        "24C69",
+        "24B156",
+        "24A446"
+      ],
+      "label": "Galaxy S22 Ultra (SM-S908, SM8450)",
+      "models": [
+        "SM-S908"
+      ],
+      "name": "galaxy-s22-ultra",
+      "note": "The Snapdragon Galaxy S22 Ultra (SM-S908 / b0q / SM8450) has an experimental profile. Measured on SM-S908U1: 1440x3088@120 panel, 5.10 kernel, ~12 GB RAM. Takeover boots on SM-S908U1.",
+      "platforms": [
+        "taro"
+      ],
+      "socs": [
+        "SM8450"
+      ],
+      "takeover": true,
+      "tested": false
+    },
+    {
+      "devices": [
         "a35x"
       ],
       "images": [
@@ -587,6 +636,32 @@
       ],
       "socs": [
         "Tensor"
+      ],
+      "takeover": false,
+      "tested": false
+    },
+    {
+      "devices": [
+        "NX809J"
+      ],
+      "exact_models": [
+        "NX809J"
+      ],
+      "images": [
+        "24C69",
+        "24B156"
+      ],
+      "label": "REDMAGIC 11 Pro+ (NX809J, SM8850)",
+      "models": [],
+      "name": "redmagic-11-pro-plus",
+      "note": "REDMAGIC 11 Pro+ (NX809J) requires iKernel and hardware Metal. Home Screen, display, touch, GPU acceleration and Android return were reported on iOS 27.3 with the automatic profile. Native data, calls and microphone remain experimental.",
+      "platforms": [
+        "canoe"
+      ],
+      "requires_metal": true,
+      "soc_manufacturer": "QTI",
+      "socs": [
+        "SM8850"
       ],
       "takeover": false,
       "tested": false

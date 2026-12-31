@@ -233,11 +233,12 @@ pub fn write_file_atomic_mode(path: impl AsRef<Path>, data: &[u8], mode: u32) ->
 }
 
 /// writeFileAtomicWithXattrs (registry.go): write a temporary file beside path with mode and xattrs,
-/// sync it, and atomically rename it into place.
+/// sync it, and atomically rename it into place. With no explicit mode, create
+/// the file like a new plist (0644 subject to the caller's umask).
 pub fn write_file_atomic_with_xattrs(
     path: impl AsRef<Path>,
     data: &[u8],
-    mode: u32,
+    mode: impl Into<Option<u32>>,
     xattrs: &[(String, Vec<u8>)],
 ) -> Result<()> {
     use std::os::fd::AsRawFd;
@@ -245,11 +246,12 @@ pub fn write_file_atomic_with_xattrs(
     let path = path.as_ref();
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    // os.CreateTemp: PATTERN with its * replaced by a random number, created exclusively, mode 0600.
+    let mode = mode.into();
+    let create_mode = if mode.is_some() { 0o600 } else { 0o644 };
     let mut tries = 0;
     let (tmp_path, mut tmp) = loop {
         let candidate = dir.join(format!("{base}.tmp-{}", random_u32()));
-        match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&candidate) {
+        match std::fs::OpenOptions::new().write(true).create_new(true).mode(create_mode).open(&candidate) {
             Ok(f) => break (candidate, f),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < 10000 => tries += 1,
             Err(e) => return Err(path_err("open", dir.join(format!("{base}.tmp-*")))(e)),
@@ -262,7 +264,9 @@ pub fn write_file_atomic_with_xattrs(
         }
     }
     let _cleanup = Cleanup(&tmp_path);
-    tmp.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(path_err("chmod", &tmp_path))?;
+    if let Some(mode) = mode {
+        tmp.set_permissions(std::fs::Permissions::from_mode(mode)).map_err(path_err("chmod", &tmp_path))?;
+    }
     for (name, val) in xattrs {
         let Ok(cname) = std::ffi::CString::new(name.as_str()) else {
             continue;

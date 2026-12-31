@@ -1,12 +1,8 @@
-//! `oneios-tool app`: the OneOS fork's app (docs/building.md section 7): where its source is, its version, the
-//! build, the prerequisites, the install, and the fork's three scripts into the stage.
-//!
-//! **Not built and not installed for real yet.** The owner's decision for the box this was written on: no app
-//! build there, and no JDK 21 or Android SDK for it. It is tested with a stand-in gradlew, gh and adb
-//! (`tests/app/run.sh`); `app version` was run on the real clone.
+//! `oneios-tool app` manages the OneiOS Android app from the OneOS fork (docs/building.md section 7).
+//! `install --release` takes a OneiOS v-tag or a legacy OneOS app version. The two packages can coexist.
 
 use crate::adb::{last_lines, plain, Adb, STAGE};
-use crate::phone::{installed_app, APP_ID};
+use crate::phone::{installed_app, installed_manager, APP_ID, LEGACY_APP_ID};
 use anyhow::{anyhow, bail, Context, Result};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -355,15 +351,16 @@ pub fn version(fork: &Fork, serial: Option<&str>, no_phone: bool) -> Result<()> 
     }
     match Adb::connect(serial) {
         Err(e) => println!("installed: not asked ({e:#})"),
-        Ok(adb) => match installed_app(&adb, &v.id)? {
-            None => println!("installed: {} is not installed on {}", v.id, adb.serial),
-            Some((code, name)) => {
+        Ok(adb) => match installed_manager(&adb)? {
+            None => println!("installed: no OneiOS or legacy OneOS manager on {}", adb.serial),
+            Some((id, code, name)) => {
+                println!("installed applicationId: {id}");
                 println!(
                     "installed: {name} (versionCode {code}) on {}{}",
                     adb.serial,
                     if code == v.code { "" } else { ": not the source's versionCode" }
                 );
-                match installed_certs(&adb, &v.id) {
+                match installed_certs(&adb, id) {
                     Ok(certs) => println!("installed certificate sha256: {}", certs.join(", ")),
                     Err(e) => println!("installed certificate: not read ({e:#})"),
                 }
@@ -553,15 +550,25 @@ pub fn doctor(fork: &Fork) -> Result<()> {
 
 // ---------------------------------------------------------------- install
 
-/// Download the CI prerelease `oneios-<version>`'s APK with gh; returns its path.
-fn download_release(version: &str, repo: &str, into: &Path) -> Result<PathBuf> {
+/// A OneiOS tag and the Android app's versionName are independent. Only the old
+/// OneOS prereleases named both the tag and the APK after the app version.
+fn download_release(version: &str, repo: Option<&str>, into: &Path) -> Result<(PathBuf, &'static str)> {
     plain(version, "the version")?;
+    let (tag, default_repo, pattern, id) = if version.starts_with('v') {
+        (version.to_owned(), "akshaynexus/OneiOS", "OneiOS-*-debug.apk".to_owned(), APP_ID)
+    } else {
+        (format!("oneios-{version}"), "akshaynexus/OneOS", format!("OneOS-oneios-{version}-debug.apk"), LEGACY_APP_ID)
+    };
+    let repo = repo.unwrap_or(default_repo);
     plain(repo, "the repository")?;
     fs::create_dir_all(into).with_context(|| into.display().to_string())?;
+    // gh can succeed if only one pattern matched. A previous download must never
+    // supply a missing APK or a missing checksum, even for a repeated tag.
+    let scratch = into.join(format!(".oneios-download-{}", std::process::id()));
+    fs::create_dir(&scratch).with_context(|| scratch.display().to_string())?;
+    let _cleanup = oneios_common::job::temp(&scratch);
     let gh = std::env::var("GH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| "gh".into());
-    let name = format!("OneOS-oneios-{version}-debug.apk");
-    let tag = format!("oneios-{version}");
-    println!("gh release download {tag} --repo {repo} ({name})");
+    println!("gh release download {tag} --repo {repo} ({pattern})");
     let status = Command::new(&gh)
         .args([
             "release",
@@ -570,32 +577,53 @@ fn download_release(version: &str, repo: &str, into: &Path) -> Result<PathBuf> {
             "--repo",
             repo,
             "--pattern",
-            &name,
+            &pattern,
             "--pattern",
-            &format!("{name}.sha256"),
-            "--clobber",
+            &format!("{pattern}.sha256"),
             "--dir",
         ])
-        .arg(into)
+        .arg(&scratch)
         .status()
         .with_context(|| format!("cannot start {gh} (GitHub's CLI; or GH=)"))?;
     if !status.success() {
         bail!("gh release download {tag} ended with {status}");
     }
-    let apk = into.join(&name);
-    let (_, sha) = file_facts(&apk)?;
-    match fs::read_to_string(into.join(format!("{name}.sha256"))) {
-        Ok(line) if line.split_whitespace().next() == Some(sha.as_str()) => {
-            println!("sha256 as the release's .sha256: {sha}")
+    let mut apks = Vec::new();
+    for entry in fs::read_dir(&scratch)? {
+        let entry = entry?;
+        let name = entry.file_name().into_string().map_err(|_| anyhow!("invalid release asset name"))?;
+        if entry.file_type()?.is_file() && name.ends_with(".apk") {
+            apks.push(name);
         }
-        Ok(line) => bail!(
-            "{}: sha256 {sha}, the release's .sha256 says {}",
-            apk.display(),
-            line.split_whitespace().next().unwrap_or("nothing")
-        ),
-        Err(_) => println!("sha256: {sha} (the release has no .sha256 to check it against)"),
     }
-    Ok(apk)
+    let [name] = apks.as_slice() else {
+        bail!("{tag}: expected exactly one {pattern}, found {}", apks.len());
+    };
+    if id == APP_ID {
+        let app_version = name.strip_prefix("OneiOS-").and_then(|s| s.strip_suffix("-debug.apk"));
+        if !app_version
+            .is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b)))
+        {
+            bail!("{tag}: unexpected manager APK {name}");
+        }
+    } else if name != &pattern {
+        bail!("{tag}: expected {pattern}, got {name}");
+    }
+    let sum = format!("{name}.sha256");
+    let checksum = fs::read_to_string(scratch.join(&sum)).with_context(|| format!("{tag}: cannot read {sum}"))?;
+    let (_, sha) = file_facts(&scratch.join(name))?;
+    let mut fields = checksum.split_whitespace();
+    let expected = fields.next().unwrap_or("nothing");
+    if !expected.eq_ignore_ascii_case(&sha) {
+        bail!("{name}: sha256 {sha}, the release's .sha256 says {expected}");
+    }
+    if fields.next().is_some_and(|file| file.strip_prefix('*').unwrap_or(file) != name) || fields.next().is_some() {
+        bail!("{sum}: expected a single checksum for {name}");
+    }
+    println!("sha256 as the release's .sha256: {sha}");
+    fs::rename(scratch.join(name), into.join(name))?;
+    fs::rename(scratch.join(&sum), into.join(&sum))?;
+    Ok((into.join(name), id))
 }
 
 pub fn install(
@@ -603,30 +631,38 @@ pub fn install(
     serial: Option<&str>,
     apk: Option<&str>,
     release: Option<&str>,
-    repo: &str,
+    repo: Option<&str>,
     downloads: &Path,
 ) -> Result<()> {
-    let apk = match (apk, release) {
+    let (apk, id) = match (apk, release) {
         (Some(_), Some(_)) => bail!("an APK path or --release VERSION, not both"),
-        (Some(path), None) => PathBuf::from(path),
+        (Some(path), None) => (PathBuf::from(path), APP_ID),
         (None, Some(version)) => download_release(version, repo, downloads)?,
         (None, None) => {
             let fork = fork.ok_or_else(|| anyhow!("no APK named and no OneOS checkout whose build to take"))?;
             say_fork(fork);
-            fork.dir.join(APK)
+            let id = match source_version(fork)?.id.as_str() {
+                APP_ID => APP_ID,
+                LEGACY_APP_ID => LEGACY_APP_ID,
+                other => bail!("unexpected manager applicationId {other}"),
+            };
+            (fork.dir.join(APK), id)
         }
     };
     let (size, sha) = file_facts(&apk)?;
     let certs = apk_certs(&apk)?;
     println!("APK: {} ({size} bytes, sha256 {sha})", apk.display());
+    println!("target applicationId: {id}");
     println!("certificate sha256: {}", certs.join(", "));
     let adb = Adb::connect(serial)?;
     adb.need_root()?;
     adb.refuse_in_session()?;
-    match installed_app(&adb, APP_ID)? {
+    // Compare only the target package. A different legacy signer must never
+    // block a first install of OneiOS alongside it.
+    match installed_app(&adb, id)? {
         None => println!("installed: nothing yet"),
         Some((code, name)) => {
-            let have = installed_certs(&adb, APP_ID)?;
+            let have = installed_certs(&adb, id)?;
             println!("installed: {name} (versionCode {code}), certificate sha256 {}", have.join(", "));
             if have != certs {
                 bail!(
@@ -642,9 +678,9 @@ pub fn install(
     if !r.ok() || !r.out.lines().any(|l| l.trim() == "Success") {
         bail!("adb install -r failed: {}", last_lines(&format!("{}{}", r.out, r.err), 3));
     }
-    match installed_app(&adb, APP_ID)? {
+    match installed_app(&adb, id)? {
         Some((code, name)) => println!("installed now: {name} (versionCode {code})"),
-        None => bail!("adb install said Success, but {APP_ID} is not listed"),
+        None => bail!("adb install said Success, but {id} is not listed"),
     }
     Ok(())
 }
@@ -755,7 +791,7 @@ mod tests {
         fs::write(
             path,
             format!(
-                "android {{\n    defaultConfig {{\n        applicationId = \"com.fahadali.oneos\"\n{body}    }}\n}}\n"
+                "android {{\n    defaultConfig {{\n        applicationId = \"com.akshaynexus.oneios\"\n{body}    }}\n}}\n"
             ),
         )
         .unwrap();
@@ -767,7 +803,7 @@ mod tests {
         let dir = s.dir("fork");
         gradle(&dir, "        versionCode = 115\n        versionName = \"0.4.86\"\n");
         let v = source_version(&Fork { dir, how: "test" }).unwrap();
-        assert_eq!((v.id.as_str(), v.name.as_str(), v.code), ("com.fahadali.oneos", "0.4.86", 115));
+        assert_eq!((v.id.as_str(), v.name.as_str(), v.code), ("com.akshaynexus.oneios", "0.4.86", 115));
     }
 
     #[test]

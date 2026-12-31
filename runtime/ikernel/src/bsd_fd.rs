@@ -12,8 +12,65 @@ use core::ffi::c_int;
 use crate::darwin as d;
 use crate::sys::errno;
 
+/// Reserve whole blocks following the last partial block, leaving the file length alone.
+pub(crate) fn reserve(fd: c_int, size: i64, length: i64) -> Result<i64, c_int> {
+    if length < 0 {
+        return Err(d::EINVAL_);
+    }
+    if length == 0 {
+        return Ok(0);
+    }
+    // SAFETY: fstatfs fills a local record. fallocate takes a checked nonnegative range.
+    unsafe {
+        let mut fs = core::mem::zeroed::<libc::statfs>();
+        if libc::fstatfs(fd, &mut fs) != 0 {
+            return Err(d::err(errno()));
+        }
+        let block = if fs.f_bsize > 0 { fs.f_bsize as i64 } else { 4096 };
+        let round = |n: i64| n.checked_add(block - 1).map(|v| v / block * block).ok_or(d::ENOSPC_);
+        let room = round(length)?;
+        let end = round(size)?.checked_add(room).ok_or(d::ENOSPC_)?;
+        if (room / block) as u64 > fs.f_bavail as u64 {
+            return Err(d::ENOSPC_);
+        }
+        loop {
+            if libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, size, end - size) == 0 {
+                return Ok(room);
+            }
+            if errno() != libc::EINTR {
+                return Err(d::err(errno()));
+            }
+        }
+    }
+}
+
 /// struct linux_dirent64's fixed head: d_ino, d_off, d_reclen, d_type, then d_name.
 const kDirentNameOff: usize = 19;
+
+/// The terminator must belong to this record, even when the next one is valid.
+pub(crate) fn linux_dirent(record: &[u8]) -> Option<(usize, &[u8])> {
+    let len = u16::from_ne_bytes(record.get(16..18)?.try_into().ok()?) as usize;
+    let name = record.get(kDirentNameOff..len)?;
+    let end = name.iter().position(|&c| c == 0)?;
+    Some((len, &name[..end]))
+}
+
+#[test]
+fn linux_dirent_checks_every_record_boundary() {
+    let mut bytes = [b'x'; 32];
+    bytes[16..18].copy_from_slice(&24u16.to_ne_bytes());
+    bytes[24] = 0;
+    assert!(linux_dirent(&bytes).is_none());
+    bytes[23] = 0;
+    for n in 0..24 {
+        assert!(linux_dirent(&bytes[..n]).is_none());
+    }
+    assert_eq!(linux_dirent(&bytes), Some((24, &b"xxxx"[..])));
+    for len in [0u16, 18, 19, 33, u16::MAX] {
+        bytes[16..18].copy_from_slice(&len.to_ne_bytes());
+        assert!(linux_dirent(&bytes).is_none());
+    }
+}
 
 /// getdirentries64(2): reads fd's directory entries into out (out.len() is the C++ cap), each packed as
 /// Darwin's struct dirent (64-bit inode). base, when given, is set to the directory
@@ -48,15 +105,17 @@ pub fn getdirentries64(fd: c_int, out: &mut [u8], base: Option<&mut i64>, err: &
             let mut full = false;
             while i < n {
                 let e = &buf[i..n];
+                let Some((d_reclen, name)) = linux_dirent(e) else {
+                    *err = d::EIO_;
+                    return -1;
+                };
                 let ino = u64::from_ne_bytes(e[0..8].try_into().unwrap());
                 let off = i64::from_ne_bytes(e[8..16].try_into().unwrap());
-                let d_reclen = u16::from_ne_bytes(e[16..18].try_into().unwrap()) as usize;
                 let d_type = e[18];
-                let name = &e[kDirentNameOff..d_reclen.min(e.len())];
-                let namlen = name.iter().position(|&b| b == 0).unwrap_or(name.len());
+                let namlen = name.len();
                 // Darwin's record: d_ino, d_seekoff, d_reclen, d_namlen, d_type, d_name, 8-aligned.
                 let rec = (8 + 8 + 2 + 2 + 1 + namlen + 1 + 7) & !7usize;
-                if used + rec > cap {
+                if rec > cap - used {
                     libc::lseek(fd, pos, libc::SEEK_SET); // resume at this entry next time
                     full = true;
                     break;

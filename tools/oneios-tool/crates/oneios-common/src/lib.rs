@@ -5,6 +5,7 @@ pub mod bytes;
 pub mod job;
 pub mod json;
 pub mod logs;
+pub mod progress;
 pub mod pyrepr;
 
 use anyhow::{Context, Result};

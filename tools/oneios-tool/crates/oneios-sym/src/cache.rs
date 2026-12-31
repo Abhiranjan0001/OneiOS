@@ -370,21 +370,21 @@ impl Cache {
                 }
             }
         }
-        // A cache copied from a device has no .symbols file (local symbols ship only in the restore image):
-        // the images' own symbol tables are then all there is.
-        let Some(sym) = self.symbols_file.as_ref() else { return Ok(out) };
-        let sym: &[u8] = sym;
-        let cut = || anyhow!("{}.symbols: the local symbols are cut", self.main_name);
-        let local = self.local_symbols.as_ref().ok_or_else(cut)?;
-        let wanted = addr.wrapping_sub(self.base);
-        if let Some(&(start, count)) = local.entries.get(&wanted) {
-            out.reserve(count);
-            for k in start..start + count {
-                let entry = local.local_off + local.nlist_off + 16 * k;
-                let strx = u32_at(sym, entry).ok_or_else(cut)? as usize;
-                let value = u64_at(sym, entry + 8).ok_or_else(cut)?;
-                if value != 0 {
-                    out.push((value, cstr_at(sym, local.local_off + local.str_off + strx)));
+        // A cache copied without its `.symbols` file still has each image's own export table above; only
+        // the local symbols are absent. A `.symbols` file that is present but truncated is still an error.
+        if let Some(sym) = self.symbols_file.as_deref() {
+            let cut = || anyhow!("{}.symbols: the local symbols are cut", self.main_name);
+            let local = self.local_symbols.as_ref().ok_or_else(cut)?;
+            let wanted = addr.wrapping_sub(self.base);
+            if let Some(&(start, count)) = local.entries.get(&wanted) {
+                out.reserve(count);
+                for k in start..start + count {
+                    let entry = local.local_off + local.nlist_off + 16 * k;
+                    let strx = u32_at(sym, entry).ok_or_else(cut)? as usize;
+                    let value = u64_at(sym, entry + 8).ok_or_else(cut)?;
+                    if value != 0 {
+                        out.push((value, cstr_at(sym, local.local_off + local.str_off + strx)));
+                    }
                 }
             }
         }

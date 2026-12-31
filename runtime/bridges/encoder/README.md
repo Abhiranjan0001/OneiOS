@@ -1,6 +1,9 @@
 # runtime/bridges/encoder: the host video encoder and decoder
 
-**Port status.** The device results below come from [PR #291](https://github.com/akshaynexus/OneiOS/pull/291). This port has only been host-tested. The new decoder switches described below are library setters. Until xnuhost wires them into configuration, async open and optional AV1 rewrites remain off.
+**Port status.** The device results below come from [PR #291](https://github.com/akshaynexus/OneiOS/pull/291).
+The [S25 Ultra AV1 fix](../../../docs/hardware.md#galaxy-s25-ultra-av1-playback) is host-tested only.
+xnuhost configures sequence header filtering. Async open, adding temporal delimiters and rewriting
+OBU sizes remain off by default.
 
 Owner: the encoder agent. The iOS/guest side: `kernel/patches/oneios-hosted/codec`. The whole path and the route:
 `docs/hardware.md` section 7g ("Video encoder"). This is the host end of iOS's paravirtualized VideoToolbox
@@ -26,6 +29,21 @@ sender's bitrate, BT.709 limited-range SDR, zero B frames and no extra
 periodic keyframes. If CBR fails, VBR gets the same settings before
 retrying the old streaming parameters. The default GOP word remains
 `u32::MAX`. Host tests passed, phone not booted.
+
+For iPhone `/usr/libexec/airplayd` H.264 display streams ([iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c),
+[iDroid #4735](https://github.com/tiann/iDroid/commit/0406b499)),
+the native iKernel VideoToolbox link registers `ftvc` over `OCDC` v1 whenever
+the host advertises AVC encode (without requiring `ikernel-carplay`), packs
+`420f`/`420v` NV12 frames across parallel strips, injects missing VUI timing
+into outbound SPS, and emits `avc1` format descriptions. The OCDC and helper
+OPEN messages reserve `AIRPLAY_DISPLAY_AVC_GOP` (`u32::MAX - 2`) alongside
+`AIRPLAY_SCREEN_GOP` (`u32::MAX - 1`) for a dedicated low-latency H.264 profile:
+BT.709 limited-range SDR, CBR bounded to 2.5–5.5 Mbps (falling back to VBR
+while keeping 5 s fallback IDR, 30 fps `operating-rate`, BT.709, and zero
+B-frames), real-time `[1 ms, 250 ms]` microsecond MediaCodec PTS while
+preserving guest `CMTime`, and session close metrics (`avgFps`, `avgKbps`,
+`idr`). HEVC stills, camera recordings, AirPlay HEVC screen mirroring, and
+ordinary H.264 sessions are unchanged. Host tests passed, phone not booted.
 
 On Android 16 and later, the helper checks NV12 video streams against
 the hardware encoder's advertised input, coded size, frame rate and bitrate
@@ -292,12 +310,14 @@ onecamera's. The commands are at the top of this file.
 The decoder's (2026-11-24): `decoder=auto|off` and `decoder-codecs=h264,hevc,vp9,av1`, set once by xnuhost
 (`switches::set_decoder`); the device reads them (its card, ENUM_FMT, S_FMT), the helper never sees them.
 `decoder-open-async=0|1` (2026-12-13, default 0): `switches::set_decoder_open_async`, read at each decoder open.
-`decoder-place-threads=0..8` (rt-spam3, 2026-12-13, default 0: one thread): `switches::set_decoder_place_threads`, passed
-to the helper as the word `place-threads=N` (`helper_args`, `from_helper_args`); each picture's copy into the CAPTURE
-buffer (`OutLayout::place_split`) runs in N strips of rows, the first on the caller's thread, the rest on scoped
-threads. The helper's DEC_MSG_FRAME payload carries 12 bytes since: the decode time, the wait for a CAPTURE buffer
-and the copy (us; a device reads an older helper's 4). Tests: `decoder::tests::a_picture_placed_in_strips_is_the_same_picture`
-(the one-copy, cropped and 10-bit layouts at 2-64 threads), `switches::tests::words`, the 60 s line's test.
+The MediaCodec output copy uses the caller and one persistent worker per decoder by default.
+`switches::set_decoder_place_threads` selects the count before opening a session.
+The helper argument `place-threads=N` accepts 2–8 threads. Values 0 and 1 retain the serial path.
+`OutLayout::place_split` sends both planes to the same workers and waits for all
+strips before returning the buffer. The helper's DEC_MSG_FRAME payload records
+decode time, wait for a CAPTURE buffer and copy time in microseconds.
+`decoder::tests::a_picture_placed_in_strips_is_the_same_picture` checks tight,
+padded, cropped, odd-height and 10-bit sources with two to eight threads.
 `decoder-capture-buffers=0..12` (2026-12-13, default 0: 4, as before): `switches::set_decoder_capture_buffers`, the
 device's only (the helper never sees it): G_CTRL `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE` answers N less two
 (`dec_min_capture`), and a decoder's CAPTURE REQBUFS takes at most N, no more than fit in a third of the pool, never
@@ -312,8 +332,8 @@ the device, how many of them the guest holds (`dec_held_sum`, `dec_all_held`). T
 `decoder-av1-td=0|1` (rt-av1, 2026-12-13, default 0): `switches::set_decoder_av1_td`, passed to the helper as the
 word `av1-td`. `Core::feed` puts AV1's temporal delimiter (`decoder::AV1_TD`, `0x12 0x00`) before an AV1 frame that
 does not start with one, ahead of any sequence header it puts in front after a drain, and counts the frames
-(`Core::td_missing`, `Core::td_added`). `dec-worker` logs `decoder::td_line` once a session. MP4 samples carry no
-delimiter, and Qualcomm's AV1 firmware refuses such a buffer (dec2: `Unsupported input buffer`; docs/hardware.md).
+(`Core::td_missing`, `Core::td_added`). `dec-worker` logs `decoder::td_line` once a session. The Qualcomm
+replay accepted MP4 samples without a delimiter. Adding one did not resolve conflicting sequence headers.
 `encctl decode FILE --strip-td` feeds an IVF's AV1 frames without their delimiters, as MP4 samples are, and
 `--av1-td` turns the switch on. Tests: `an_av1_frame_without_a_temporal_delimiter_gets_one_only_with_the_switch`,
 `strip_td_removes_only_temporal_delimiters`.
@@ -323,12 +343,16 @@ and `decoder-av1-sizes`), go to an IVF file under `switches::DUMP_DIR` (`/data/l
 `DUMP_FILES` (12) a helper; `decoder::Dump`, `decoder::ivf_header`), named in the line `decoder: WHAT: NAME: its
 first frames saved to PATH (decoder-dump=1)`. `encctl decode PATH` replays one without a session. Test:
 `a_dump_is_an_ivf_encctl_reads`.
-`decoder-av1-seq=0|1` (2026-12-13, default 0; on in the galaxy-s25-ultra host row): `switches::set_decoder_av1_seq`, the helper's word `av1-seq`. `Core::feed`
-keeps only the last of the sequence header OBUs before an AV1 frame (`decoder::av1_one_sequence_header`, counted in
-`Core::seq_dropped`, logged once a session) and `decoder::stream_headers` keeps that last one to send again after a
-drain. The guest puts the av1C's sequence header before a session's first frame and Instagram's frames carry their own,
-which differs: Qualcomm's AV1 decoder gave no picture (docs/hardware.md). `encctl decode FILE --av1-seq` turns it on.
-Test: `an_av1_frame_keeps_only_its_last_sequence_header_with_the_switch`.
+
+The [Galaxy S25 Ultra profile](../../../docs/hardware.md#galaxy-s25-ultra-av1-playback)
+enables `decoder-av1-seq=1` for both engines. Other profiles default to `0`. xnuhost calls
+`switches::set_decoder_av1_seq` before starting the helper, which receives `av1-seq`.
+When the guest prefixes a sample with the container's `av1C` sequence header and the sample has
+its own, `Core::feed` keeps the last header and any temporal delimiter. `decoder::stream_headers`
+caches that header for the next restart. When the next sample starts with a temporal delimiter
+and lacks a header, the helper inserts the cached header after the delimiter. A single header
+passes through unchanged.
+`encctl decode FILE --av1-seq` enables this for a standalone replay.
 
 `decoder-fallback=0|1` (rt-dec2, 2026-12-13, default 0): `switches::set_decoder_fallback`, passed to the helper as the
 word `fallback`. `Core` keeps the frames fed and pictures out since the last drain's end and the outputs of no bytes
@@ -467,10 +491,14 @@ paravirtualized decoder had nothing to use. The guest's side and 24A446's messag
 **The pictures' copies.**
 - The helper maps the media pool: xnuhost sends its RAM memfd by SCM_RIGHTS in the first message after the HELLO
   (`ENC_MSG_POOL`, link version 3: the file offset of the pool and its size; `HelperBackend::set_pool`).
-- Each picture is copied once on the host, from MediaCodec's output buffer into the guest's CAPTURE buffer. That is
-  two `copy_from_slice`s for NV12 at MediaCodec's stride; row by row when cropped at the left or top, or for P010,
-  whose high bytes are taken.
-- It is copied once in the guest, into the IOSurface, through a kernel mapping kept per surface.
+- On hosted XNU, the helper copies each picture from MediaCodec's output into the guest's CAPTURE
+  buffer. NV12 at MediaCodec's stride takes two `copy_from_slice` calls. For a left or top crop,
+  or for P010, the helper processes rows and takes the high bytes for P010.
+- On [iKernel](../../../docs/hardware.md#ikernel-video-bursts), the helper releases MediaCodec's
+  output after writing to a private CAPTURE buffer. xnuhost copies the picture in parallel into
+  the client's isolated pool and requeues that CAPTURE buffer on `MSG_RELEASE`. When all slots
+  are held, `Core.ready` keeps later pictures in order until a slot is free.
+- The guest copies the picture into the IOSurface.
 - Only the compressed frames cross the socket.
 - Not zero-copy: MediaCodec's ByteBuffer mode copies its own graphic buffer once more inside Codec2 [I]. A
   Surface/AHardwareBuffer output would need the guest's surfaces imported as dma-bufs (udmabuf, as the GPU's); not
@@ -501,8 +529,9 @@ reordering included.
 - `cargo test -p oneencoder`: `decoder.rs`'s unit tests (the layouts, the headers of each codec, the stand-in one
   frame late, a drain, the headers after a restart, a picture that waits for a CAPTURE buffer) and the device's
   (the 60 s line, the allocator).
-- `tests/decoder.rs` runs the staged DroidVMVTHost.cpp's decoder sequence over the real transport. VP9 and H.264
-  go through the helper process (the pool a memfd the helper maps); AV1 and HEVC run with the stand-in in-process.
+- `tests/decoder.rs` runs the staged DroidVMVTHost.cpp's decoder sequence over the real transport. VP9, H.264 and
+  AV1 go through the helper process with a shared memfd. AV1 and HEVC also run in-process. AV1 checks the
+  first picture and the one after a drain with header filtering both enabled and disabled.
   The pictures are read back from the guest's buffers; there is a drain and a start; every pool buffer comes back.
   Then `decoder=off` and `decoder-codecs=vp9`.
 - `encctl decode` runs on an IVF and an Annex-B file with the stand-in. Until 2026-11-24 it failed 1 run in 3

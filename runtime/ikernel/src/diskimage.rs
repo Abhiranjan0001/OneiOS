@@ -352,6 +352,15 @@ fn fwprep_path() -> Option<CString> {
     None
 }
 
+fn wait_helper(mut wait: impl FnMut() -> Result<c_int, c_int>) -> Option<c_int> {
+    loop {
+        match wait() {
+            Err(libc::EINTR) => continue,
+            other => return other.ok(),
+        }
+    }
+}
+
 /// Runs `fwprep dmg image dest`, returning `(volume_name, size, free)` or `(darwin_errno, message)`.
 fn unpack(image: &CStr, dest: &CStr) -> Result<(String, u64, u64), (c_int, String)> {
     let Some(prog) = fwprep_path() else {
@@ -440,8 +449,15 @@ fn unpack(image: &CStr, dest: &CStr) -> Result<(String, u64, u64), (c_int, Strin
     }
     unsafe { libc::close(pfd[0]) };
     if !ended {
-        let mut st: c_int = 0;
-        if unsafe { libc::waitpid(pid, &mut st, 0) } == pid {
+        if let Some(st) = wait_helper(|| {
+            let mut st = 0;
+            // SAFETY: blocking wait for this helper only, with a live status slot.
+            if unsafe { libc::waitpid(pid, &mut st, 0) } == pid {
+                Ok(st)
+            } else {
+                Err(errno())
+            }
+        }) {
             status = st;
         }
     }
@@ -889,7 +905,7 @@ image-encrypted : false\n\
     out
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ExecRequest {
     pub verb: String,
     pub target: Option<String>,
@@ -902,10 +918,10 @@ pub struct ExecRequest {
     pub force: bool,
 }
 
-/// Parses `/usr/bin/hdiutil` attach/detach/info requests without performing any disk I/O.
+/// Plan hdiutil requests and read-only DiskArbitration probes of synthetic APFS volumes.
 #[inline(never)]
 pub fn plan_exec(exe: &CStr, argv: &[*const c_char]) -> Option<ExecRequest> {
-    if !d::g_macos_ssv.load(Ordering::Relaxed) || exe != c"/usr/bin/hdiutil" {
+    if !d::g_macos_ssv.load(Ordering::Relaxed) {
         return None;
     }
     if argv.len() < 2 || argv[0].is_null() || argv[1].is_null() {
@@ -920,6 +936,19 @@ pub fn plan_exec(exe: &CStr, argv: &[*const c_char]) -> Option<ExecRequest> {
         unsafe { CStr::from_ptr(p) }.to_str().ok()
     };
     let verb = arg_str(1)?;
+    if exe != c"/usr/bin/hdiutil" {
+        let base = exe.to_bytes().rsplit(|&b| b == b'/').next()?;
+        match (base, verb) {
+            (b"apfs.util", "-p" | "-k") => (),
+            (b"fsck_apfs", "-q") if argv.get(3).is_none_or(|p| p.is_null()) => (),
+            _ => return None,
+        }
+        let target = arg_str(2)?;
+        let target = target.strip_prefix("/dev/").unwrap_or(target);
+        let target = if target.starts_with("rdisk") { &target[1..] } else { target };
+        crate::iokit::apfs_volume(target)?;
+        return Some(ExecRequest { verb: verb.into(), target: Some(target.into()), ..Default::default() });
+    }
     if verb == "info" {
         let mut plist = false;
         let mut i = 2;
@@ -1015,6 +1044,16 @@ pub fn run_exec(request: &ExecRequest) -> *mut *mut c_char {
         return answer(&info(request.plist), "", 0, None);
     }
     let target = request.target.as_deref().unwrap_or("");
+    if matches!(request.verb.as_str(), "-p" | "-k" | "-q") {
+        let Some((name, uuid)) = crate::iokit::apfs_volume(target) else {
+            return answer("", "", 1, None);
+        };
+        return match request.verb.as_str() {
+            "-p" => answer(&name, "", 255, None),
+            "-k" => answer(&uuid, "", 253, None),
+            _ => answer("", "", 0, None),
+        };
+    }
     let mut out = String::new();
     let mut err = String::new();
     let mut code = 0;
@@ -1234,6 +1273,13 @@ pub fn boot() {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn interrupted_helper_wait_retains_the_exit_status() {
+        let mut results = [Err(libc::EINTR), Ok(256)].into_iter();
+        assert_eq!(wait_helper(|| results.next().unwrap()), Some(256));
+        assert_eq!(wait_helper(|| Err(libc::ECHILD)), None);
+    }
 
     #[test]
     fn mount_source_escapes_spaces_and_preserves_utf8_without_splitting() {

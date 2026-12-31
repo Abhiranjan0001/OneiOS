@@ -39,12 +39,13 @@ mod s24_reclaim;
 mod sapd;
 pub mod scanout_link;
 pub mod sensors;
-pub mod strips;
+pub use xh_core::strips;
 pub mod supervisor;
 pub mod thermal_link;
 pub mod touch;
 pub mod unixlink;
 mod usb_mux;
+mod vpn_routes;
 pub mod wire;
 
 /// session.rs's entry for engine=ikernel: the whole session, its exit code.

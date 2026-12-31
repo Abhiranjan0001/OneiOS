@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Parser;
-use oneios_common::job;
+use oneios_common::{job, progress};
 use oneios_sapd::kit::{self, Member};
 
 use crate::build_all::child_progress;
@@ -42,8 +42,10 @@ sapd-ios                 OneiOS's tools/sapd (MIT / GPL-3.0-or-later), a Rust po
                          statically (GPL-2.0 for Unicorn's own code), so this binary is distributed under
                          GPL; that is why the kit is not part of the MIT runtime package.
 oneios-anisetted         OneiOS's userland/anisette (MIT, with fpdec MPL-2.0), vendored and adapted from
-                         UniXNU/AppleAuthStore@ceacc01; links apple-auth v0.1.3 (MIT) and MbedTLS 3.6.2
+                         UniXNU/AppleAuthStore@ceacc01; links apple-auth v0.1.6 (MIT), redwood_fp_enroll (GPL-3.0-or-later, from the AppleAuthStore submodule) and MbedTLS 3.6.2
                          (Apache-2.0 OR GPL-2.0-or-later).
+oneios-fairplayd         OneiOS's userland/fairplay offline FairPlay IPA decryption daemon (GPL-3.0-or-later,
+                         ported from tiann/iauth@dc9228b, on the WindySha/iOSStore submodule userland/fairplay/iOSStore).
 lib/libhakios-mescal.dylib, lib/libhakios-store.dylib
                          built from oosexgang/hakios-xnu-kernel components/apple-id/src (MIT for hakios's own
                          work; APSL-2.0 where it extends XNU) with OneiOS's compile-time fixes.
@@ -52,8 +54,10 @@ lib/liboneios-fairplay.dylib
 lib/liboneios-appleid.dylib, lib/liboneios-activation.dylib, lib/liboneios-location.dylib
                          OneiOS's tools/sapd/compat (BSD-2-Clause-Patent, ported from
                          brunostjohn/ios-on-switch-lmao 9f681c3358; AuthKit Anisette relay and FairPlay guards
-                         MIT from UniXNU/AppleAuthStore@ceacc01; iOS-27 sign-in/sign-out hooks in
-                         OneiOSSignInCompat.mm GPL-3.0-or-later from tiann/iauth@88c16e9).
+                         MIT from UniXNU/AppleAuthStore@ceacc01, OneiOSGsaIdentity.mm and
+                         OneiOSICloudSignIn.mm MIT from UniXNU/AppleAuthStore@6721554; iOS-27 sign-in/sign-out hooks in
+                         OneiOSSignInCompat.mm and OneiOSStoreMachine.mm GPL-3.0-or-later from
+                         tiann/iauth@88c16e9).
 oneios-init, oneios-oslog
                          OneiOS's userland/helpers (MIT).
 NOTICE                   this file.
@@ -83,6 +87,9 @@ struct Options {
     /// Take the helpers build from this directory instead of running `build helpers core`.
     #[arg(long)]
     helpers: Option<PathBuf>,
+    /// Reuse prebuilt signed compatibility shims and oneios-anisetted from this directory.
+    #[arg(long)]
+    compat: Option<PathBuf>,
     /// Jobs made available to the builders this command starts (default: every CPU, or JOBS).
     #[arg(long)]
     jobs: Option<usize>,
@@ -143,7 +150,8 @@ fn run_builder(root: &Path, jobs: usize, what: &str, args: &[String]) -> Result<
     command
         .env("JOBS", jobs.to_string())
         .env("CARGO_BUILD_JOBS", jobs.to_string())
-        .env("RAYON_NUM_THREADS", jobs.to_string());
+        .env("RAYON_NUM_THREADS", jobs.to_string())
+        .env("AKCODE_PROGRESS", "0");
     let status = command.status().map_err(|error| format!("{what}: could not start: {error}"))?;
     if status.success() {
         Ok(())
@@ -321,30 +329,63 @@ fn execute(root: &Path, options: Options) -> Result<()> {
         remove(&work.join("helpers"))?;
     }
 
+    let kit_stage = progress::stage_pipeline(
+        format!("Build SAPD kit {version}"),
+        &[
+            "Build SAPD",
+            "Build helpers",
+            "Stage kit files",
+            "Verify Mach-O & policy",
+            "Pack zstd archive",
+            "Verify archive",
+        ],
+    );
+
     // The phone signer and the inject and compatibility dylibs: no host binary and, above all, no Apple file
     // (the assets component is not selected, so nothing of Apple's is fetched or staged).
+    kit_stage.enter_stage(0);
     job::step("kit sapd");
     let sapd = match &options.sapd {
         Some(directory) => directory.clone(),
         None => {
             let directory = work.join("sapd");
-            let args = ["guest", "sapd", "--component", "ios,inject", "--out"]
+            let mut args = ["guest", "sapd", "--component", "ios,inject", "--out"]
                 .map(str::to_owned)
                 .into_iter()
                 .chain([text(&directory)])
                 .collect::<Vec<_>>();
+            if let Some(compat_dir) = &options.compat {
+                args.push("--compat".to_owned());
+                args.push(text(compat_dir));
+            }
             run_builder(root, jobs, "build guest sapd", &args)?;
-            let anisette_args = [
-                "guest".to_owned(),
-                "anisette".to_owned(),
-                "--out".to_owned(),
-                text(&directory.join(kit::ANISETTE_DAEMON)),
-            ];
-            run_builder(root, jobs, "build guest anisette", &anisette_args)?;
+            let anisette_dest = directory.join(kit::ANISETTE_DAEMON);
+            if let Some(prebuilt) =
+                options.compat.as_ref().map(|d| d.join(kit::ANISETTE_DAEMON)).filter(|p| p.is_file())
+            {
+                io(fs::copy(&prebuilt, &anisette_dest), &anisette_dest)?;
+                set_mode(&anisette_dest, 0o755)?;
+            } else {
+                let anisette_args =
+                    ["guest".to_owned(), "anisette".to_owned(), "--out".to_owned(), text(&anisette_dest)];
+                run_builder(root, jobs, "build guest anisette", &anisette_args)?;
+            }
             directory
         }
     };
+    // Every kit carries oneios-fairplayd: reuse a prebuilt copy beside the shims, else build it into the sapd tree.
+    let fairplayd_dest = sapd.join(kit::FAIRPLAYD_DAEMON);
+    if !fairplayd_dest.is_file() {
+        if let Some(prebuilt) = options.compat.as_ref().map(|d| d.join(kit::FAIRPLAYD_DAEMON)).filter(|p| p.is_file()) {
+            io(fs::copy(&prebuilt, &fairplayd_dest), &fairplayd_dest)?;
+            set_mode(&fairplayd_dest, 0o755)?;
+        } else {
+            let args = ["guest".to_owned(), "fairplayd".to_owned(), "--out".to_owned(), text(&fairplayd_dest)];
+            run_builder(root, jobs, "build guest fairplayd", &args)?;
+        }
+    }
     // The signed arm64e service manager, and the os_log helper beside it when it was built.
+    kit_stage.enter_stage(1);
     job::step("kit helpers");
     let helpers = match &options.helpers {
         Some(directory) => directory.clone(),
@@ -355,6 +396,7 @@ fn execute(root: &Path, options: Options) -> Result<()> {
         }
     };
 
+    kit_stage.enter_stage(2);
     job::step("kit stage");
     let stage = work.join("stage");
     io(fs::create_dir_all(stage.join("lib")), &stage)?;
@@ -382,6 +424,7 @@ fn execute(root: &Path, options: Options) -> Result<()> {
     }
     progress.finish();
 
+    kit_stage.enter_stage(3);
     job::step("kit check");
     let names = check_members(&stage)?;
     let lines = check_macho(&stage, &names)?;
@@ -390,6 +433,7 @@ fn execute(root: &Path, options: Options) -> Result<()> {
     let members_file = work.join("members");
     io(fs::write(&members_file, names.iter().map(|name| format!("{name}\n")).collect::<String>()), &members_file)?;
 
+    kit_stage.enter_stage(4);
     job::step("kit pack");
     let tar = work.join("kit.tar");
     let epoch = git_epoch(root)?;
@@ -416,9 +460,11 @@ fn execute(root: &Path, options: Options) -> Result<()> {
         return Err(format!("{} does not hold the archive's SHA-256", sum.display()));
     }
 
+    kit_stage.enter_stage(5);
     job::step("kit verify");
     verify_archive(&archive, &stage, &names, &work.join("verify"))?;
     println!("kit: {asset}, {} files, SHA-256 {digest}", names.len());
+    kit_stage.finish();
     Ok(())
 }
 
@@ -474,10 +520,24 @@ mod tests {
 
     #[test]
     fn parser_takes_the_version_and_every_option() {
-        let options =
-            parse(&["0.1.14", "--out", "files", "--work", "kit", "--sapd", "s", "--helpers", "h", "--jobs", "3"])
-                .unwrap();
+        let options = parse(&[
+            "0.1.14",
+            "--out",
+            "files",
+            "--work",
+            "kit",
+            "--sapd",
+            "s",
+            "--helpers",
+            "h",
+            "--compat",
+            "c",
+            "--jobs",
+            "3",
+        ])
+        .unwrap();
         assert_eq!(options.version, "0.1.14");
+        assert_eq!(options.compat.as_deref(), Some(Path::new("c")));
         assert_eq!(options.out.as_deref(), Some(Path::new("files")));
         assert_eq!(options.work.as_deref(), Some(Path::new("kit")));
         assert_eq!(options.sapd.as_deref(), Some(Path::new("s")));

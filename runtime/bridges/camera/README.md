@@ -131,9 +131,10 @@ The HAL tries full-resolution RAW_SENSOR when the camera advertises the
 size and RAW capability and has usable Bayer calibration. It checks buffer
 allocation and CPU access before accepting the stream. An unsupported
 combination takes the existing YUV ladder. `ONEIOS_CAMERA_RAW=0` in the
-xnuhost environment selects the previous processed still path. The S26 Ultra
-and the Galaxy Z Fold5 use that path unless `ONEIOS_CAMERA_RAW=1` is set: on the
-Fold5 the rear camera never finished opening when RAW16 was asked for (#416).
+xnuhost environment selects the previous processed still path. The S26 Ultra,
+the Galaxy Z Fold5 and the Galaxy S24 Exynos use that path unless `ONEIOS_CAMERA_RAW=1` is set: on the
+Fold5 the rear camera never finished opening when RAW16 was asked for (#416); on the S24 Exynos the front
+camera's RAW16 stills were very noisy indoors, where the provider's own YUV stills were clean.
 On any model, when an open that asked for RAW16 times out, later opens in the
 session do not ask for it (`YUV stills from now on in this session`).
 
@@ -416,6 +417,13 @@ system_server (also surfaceflinger, audioserver and netd: the screen goes dark; 
 6. The sensor's timestamps: whether `fps by the sensor's time` is right for all five (the time base differs per HAL).
 
 ## Native iKernel focus, exposure and flash
+
+On a format restart or a RAW fallback, the camera link restores the active
+lens's zoom before replaying tap focus and exposure. A failed send leaves
+the command eligible for retry. Host tests cover 1080p30, 4K30 and 4K60.
+The link combines consecutive zoom updates across partial writes, flushing
+the latest ratio before other controls. Both the HAL and NDK retain the
+existing V54 lens calibration.
 
 **S24 Ultra, 2026-12-14.** Boot 21 opened the wide camera nine times at 1280x720 and
 logged `hal: still 1920x1080 (seq 1, tag=1, bias=0mEV)`. Boot 27 enumerated all five roles

@@ -86,6 +86,7 @@ typedef struct {
   // may come more than once). From the reader thread with the proxy's lock held: must not block or call back in. NULL: none.
   void (*calls)(void *ctx, const qmux_calls *calls);
   void *calls_ctx;
+  bool register_voice;                          // native QMUX requests call events when opening a VOICE endpoint
   // Initial QRTR NAS availability and changes, using the to_guest context.
   // This is transport discovery only. It says nothing about carrier registration.
   void (*nas_available)(void *ctx, bool available);

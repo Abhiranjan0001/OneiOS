@@ -1,9 +1,10 @@
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use clap::ValueEnum;
 use oneios_common::job::{self, Reading, Sink, Snapshot};
+use oneios_common::progress::{self, TaskProgress};
 use serde_json::{json, Value};
 
 /// Wire prefix for structured progress records emitted on stderr.
@@ -89,6 +90,7 @@ pub enum Mode {
 }
 
 static MODE: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_REPORTER: RwLock<Option<Arc<Reporter>>> = RwLock::new(None);
 
 /// The display selected by the top-level build command. Child build lanes use
 /// this to decide whether their progress records need to remain JSON.
@@ -111,6 +113,7 @@ pub fn install(mode: Mode) {
         },
         Ordering::Relaxed,
     );
+    progress::set_progress_mode_flags(matches!(mode, Mode::Off), matches!(mode, Mode::Json));
     if !matches!(mode, Mode::Off) {
         let args: Vec<String> = std::env::args().collect();
         let lane = if args.get(2).map(String::as_str) == Some("--progress") {
@@ -119,7 +122,39 @@ pub fn install(mode: Mode) {
             args.get(2).cloned()
         }
         .unwrap_or_else(|| "build".to_owned());
-        job::set_sink(Some(Arc::new(Reporter { mode, started: Instant::now(), lane })));
+        let akcode = if !matches!(mode, Mode::Json | Mode::Off) && lane != "all" {
+            let policy = progress::Policy::detect();
+            if policy.transport != progress::TransportMode::Off || policy.agent_milestones {
+                Some(TaskProgress::with_policy(format!("build {lane}"), policy))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let reporter =
+            Arc::new(Reporter { mode, started: Instant::now(), lane, akcode, akcode_used: AtomicBool::new(false) });
+        *ACTIVE_REPORTER.write().unwrap_or_else(|e| e.into_inner()) = Some(reporter.clone());
+        job::set_sink(Some(reporter));
+    } else {
+        *ACTIVE_REPORTER.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Complete or fail the top-level build progress reporter before process exit so
+/// AK Code and OSC 9;4 indicators never remain stuck.
+pub fn finish(ok: bool, reason: Option<&str>) {
+    let reporter = ACTIVE_REPORTER.write().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(reporter) = reporter {
+        if reporter.akcode_used.load(Ordering::Relaxed) {
+            if let Some(akcode) = &reporter.akcode {
+                if ok {
+                    akcode.finish_ref();
+                } else {
+                    akcode.fail_ref(reason.unwrap_or("build failed"));
+                }
+            }
+        }
     }
 }
 
@@ -127,6 +162,8 @@ struct Reporter {
     mode: Mode,
     started: Instant,
     lane: String,
+    akcode: Option<TaskProgress>,
+    akcode_used: AtomicBool,
 }
 
 impl Reporter {
@@ -149,6 +186,12 @@ impl Reporter {
 
 impl Sink for Reporter {
     fn step(&self, step: &str) {
+        if let Some(stage) = progress::active_stage() {
+            stage.set_stage_detail(step);
+        } else if let Some(akcode) = &self.akcode {
+            self.akcode_used.store(true, Ordering::Relaxed);
+            akcode.set_indeterminate(step);
+        }
         match self.mode {
             Mode::Text => eprintln!("[{:>4}s] {step}", self.started.elapsed().as_secs()),
             Mode::Json => self.json(step, None),
@@ -158,6 +201,12 @@ impl Sink for Reporter {
     }
 
     fn progress(&self, p: &Snapshot) {
+        if let Some(stage) = progress::active_stage() {
+            stage.apply_snapshot(p);
+        } else if let Some(akcode) = &self.akcode {
+            self.akcode_used.store(true, Ordering::Relaxed);
+            akcode.apply_snapshot(p);
+        }
         match self.mode {
             Mode::Json => self.json(&p.step, Some(p)),
             Mode::Bars => crate::build_bars::shared().progress(&self.lane, &self.payload(&p.step, Some(p))),

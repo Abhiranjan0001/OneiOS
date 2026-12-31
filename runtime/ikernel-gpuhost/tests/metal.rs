@@ -23,5 +23,6 @@ fn check_metal_fails_cleanly_without_reims_or_hardware_gpu() {
     let log = String::from_utf8_lossy(&result.stderr);
     assert_eq!(result.status.code(), Some(1), "{log}");
     assert!(log.contains("hardware Metal unavailable"), "{log}");
+    assert!(!log.contains("ONEIOS_GPU_UNSUPPORTED") && !log.contains("GPU does not meet"), "{log}");
     assert!(!log.contains("listening on"), "{log}");
 }

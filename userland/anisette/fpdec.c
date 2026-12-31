@@ -44,7 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
-/* Shared /dev/unixnu_fp UAPI ABI (must match patches/xnu-12377/added/bsd/dev/HakiosFairPlayCore.h) */
+/* Shared /dev/oneios_fp UAPI ABI (matches kernel/patches/oneios-hosted/fairplay-pager/FairPlayPagerCore.h). The layout/magic/flags parity is checked by tests/test_fpdec_crypto.c. */
 #define HAKIOS_FP_ABI_MAGIC       0x554E4650u /* "UNFP" */
 #define HAKIOS_FP_ABI_VERSION     1u
 #define HAKIOS_FP_FLAG_NONE       0u
@@ -3671,7 +3671,7 @@ rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
 	}
 
 	/*
-	 * Wave 43: In-kernel apple_protect_pager registration (/dev/unixnu_fp).
+	 * Wave 43: In-kernel apple_protect_pager registration (/dev/oneios_fp).
 	 * Preserves 100% unmodified Apple App Store Mach-O, cryptid=1, CMS chain,
 	 * CodeDirectory, entitlements, and TeamIdentifier on disk (0 disk writes, 0 ldid).
 	 * XNU vm_apple_protect.c invokes page_decrypt() on 4 KiB sub-pages even on

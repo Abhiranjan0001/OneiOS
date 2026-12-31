@@ -10,7 +10,8 @@
 // idroid_signal_entry on the alternate stack. Two registers differ between the worlds:
 //   x18        guest: its thread pointer (Apple leaves x18 to the platform)
 //              host: Android's shadow call stack
-//   TPIDR_EL0  guest: ThreadHost* (guest `mrs xN, tpidr_el0` reads are rewritten to 0)
+//   TPIDR_EL0  guest: ThreadHost* (rewritten reads in shared system libraries load
+//              ThreadHost::cpu_register. Standalone reads still return 0.)
 //              host: bionic's TLS
 // The host values live in the ThreadHost block at the base of the alternate stack.
 
@@ -351,7 +352,7 @@ idroid_guest_cas32_recover:
     mov w0, #-1
     ret
 
-// Mach receive: copy into a guest buffer without a syscall per descriptor.
+// Copy into or out of a guest buffer. Both loads and stores are recoverable.
 // The signal handler gives CoW its usual chance to finish before recovery.
     .globl idroid_guest_write
     .globl idroid_guest_write_fault_lo

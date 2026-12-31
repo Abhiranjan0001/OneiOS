@@ -345,10 +345,37 @@ fn the_keystore_edit_fits_the_pinned_source() {
         return;
     }
     let staged = build_oneios_keystore::staged_text(std::fs::read_to_string(&source).unwrap()).unwrap();
+    // 102 appears once: native handshake no longer lists it and hosted dispatch owns the 102/103 latch pair.
     assert_eq!(staged.matches("case 102:").count(), 1, "selector 102 must appear exactly once (in extended dispatch)");
-    assert_eq!(staged.matches("oneios_keystore_selector(selector, args)").count(), 1);
+    assert_eq!(
+        staged
+            .matches("case kSelWrapKey: case kSelUnwrapKey: rc = oneios_keystore_wrap(selector, args); break;")
+            .count(),
+        1
+    );
+    assert_eq!(staged.matches("case kSelBagUuid: rc = oneios_keystore_selector(selector, args); break;").count(), 1);
+    assert_eq!(
+        staged.matches("case kSelStashCreate: rc = oneios_keystore_migration(selector, args); break;").count(),
+        1
+    );
+    assert_eq!(staged.matches("case 93: rc = oneios_keystore_migration(selector, args); break;").count(), 1);
+    assert_eq!(staged.matches("case 100: case 102: case 103: case 115: case 139: rc = oneios_keystore_selector(selector, args); break;").count(), 1);
+    assert_eq!(
+        staged
+            .matches(
+                "if (!softScreenLockEnabled() && !useKb) { rc = oneios_keystore_selector(selector, args); break; }"
+            )
+            .count(),
+        1
+    );
+    assert_eq!(
+        staged.matches("if (!keybagModeEnabled()) { rc = oneios_keystore_selector(selector, args); break; }").count(),
+        1
+    );
+    assert_eq!(staged.matches("oneios_keystore_selector(selector, args)").count(), 4); // bagUuid, 8/32, 107, extended dispatch
     assert_eq!(staged.matches("releaseAsyncReference64(args->asyncReference)").count(), 1);
     assert!(build_oneios_keystore::staged_text(staged).is_err());
+    assert_eq!(build_oneios_keystore::HEADERS.len(), 6);
 }
 
 #[test]
@@ -472,7 +499,7 @@ fn the_contact_identifier_is_a_free_one_of_1_to_28_and_the_pointer_gets_29() {
 #[test]
 fn an_anchor_that_is_gone_stops_the_generator() {
     let error = build_oneios_keystore::staged_text("namespace {\n".to_string()).unwrap_err().to_string();
-    assert_eq!(error, "build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one default: break;");
+    assert_eq!(error, "build-oneios-keystore: NativeKeyStoreEvents.cpp no longer has exactly one case kSelWrapKey: rc = wrapKey(args); break;\n        case kSelUnwrapKey: rc = unwrapKey(args); break;\n        case kSelBagUuid: rc = bagUuid(args); break;");
     let twice = golden("synthetic/net_transport.in").repeat(2);
     assert!(build_oneios_net::staged_text(twice)
         .unwrap_err()

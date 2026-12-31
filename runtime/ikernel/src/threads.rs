@@ -19,7 +19,7 @@ use crate::kevent;
 use crate::lock::{futex_call, Hold, Lock};
 use crate::qos;
 use crate::signals::{
-    create_host_thread, current_thread, end_if_terminating, guest_signals_set_mask, log_stragglers, set_pthread_made,
+    create_guest_thread, current_thread, end_if_terminating, guest_signals_set_mask, log_stragglers, set_pthread_made,
     stop_exec_siblings, thread_prepare, thread_retire, threads_retired_reset, ThreadHost,
 };
 use crate::sys::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
@@ -62,13 +62,23 @@ fn futex(addr: &AtomicI32, op: c_int, val: c_int) -> c_long {
     futex_call(addr.as_ptr().cast(), op, val, ptr::null())
 }
 
-/// XNU writes the thread's port into its TSD slot along with the TSD base.
-///
-/// # Safety
-/// `x18` is the guest TSD base of a live pthread_t.
-unsafe fn set_port_slot(x18: u64, port: u32) {
-    // SAFETY: the caller's.
-    unsafe { ((x18 + reg().mach_thread_self_offset as u64) as *mut u32).write_unaligned(port) }
+/// XNU writes the thread's port into the TSD slot. The guest may remove
+/// the mapping between creation and a later workqueue upcall.
+fn set_port_slot(x18: u64, port: u32) -> bool {
+    x18.checked_add(u64::from(reg().mach_thread_self_offset))
+        .is_some_and(|slot| crate::bsd_sysctl::copy_out(slot, ptr::from_ref(&port).cast(), 4))
+}
+
+fn pthread_slot(pthread: u64, registration: Registration) -> Option<(u64, u64, u32)> {
+    let x18 = pthread.checked_add(u64::from(registration.tsd_offset))?;
+    let slot = x18.checked_add(u64::from(registration.mach_thread_self_offset))?;
+    let mut sig = 0u64;
+    let mut saved = 0u32;
+    (pthread != 0
+        && crate::bsd_sysctl::copy_in(ptr::from_mut(&mut sig).cast(), pthread, 8)
+        && crate::bsd_sysctl::copy_in(ptr::from_mut(&mut saved).cast(), slot, 4)
+        && crate::bsd_sysctl::copy_out(slot, ptr::from_ref(&saved).cast(), 4))
+    .then_some((x18, sig, saved))
 }
 
 // ---- per-thread CFS nice mapping (QoS -> nice, strictly SCHED_OTHER, within RLIMIT_NICE) ----
@@ -277,6 +287,10 @@ fn set_thread_nice(tid: c_int, nice: c_int) {
     }
 }
 
+pub(crate) fn reset_helper_nice() {
+    set_thread_nice(0, current_process_sched_tier().baseline_nice());
+}
+
 /// Applies the QoS-mapped Linux nice for `pthread_priority_t` `pp` to the calling thread.
 /// Intended for `bsdthread_ctl` QoS updates without requiring `CAP_SYS_NICE`.
 pub fn apply_qos_nice_for_priority(pp: u64) {
@@ -405,7 +419,8 @@ struct Start {
     sigmask: u32, // creator's Darwin signal mask (0 for workqueue threads)
     initial_nice: c_int,
     initial_state: u32,
-    pthread_made: bool, // XNU's thread_terminate refuses it
+    pthread_made: bool,                             // XNU's thread_terminate refuses it
+    ready: Option<std::sync::mpsc::SyncSender<()>>, // suspended pthread startup
 }
 
 /// Threads started and not in the live table yet: exec waits for them too (stop_exec_siblings cannot see them).
@@ -417,7 +432,7 @@ fn start_thread(s: Start) -> c_int {
     g_starting.fetch_add(1, Ordering::SeqCst);
     let e = detached_attr(|attr| {
         let mut t: libc::pthread_t = 0;
-        create_host_thread(&mut t, attr, host_thread_main, s.cast())
+        create_guest_thread(&mut t, attr, host_thread_main, s.cast())
     });
     if e != 0 {
         g_starting.fetch_sub(1, Ordering::SeqCst);
@@ -450,6 +465,23 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
         set_thread_nice(0, s.initial_nice);
         start_state_packed(s.initial_state, base);
     }
+    let initial = if s.worker.is_null() {
+        if s.regs.x[1] == s.port.name as u64 {
+            s.regs.x[1] = port.name as u64;
+        }
+        s.regs
+    } else {
+        // SAFETY: this thread owns the worker and its stack.
+        let stack = unsafe { (*s.worker).stack_base } + vm::kPage;
+        let pthread = stack + kWqStackSize + kPthreadTOffset;
+        GuestRegs {
+            x: [pthread, u64::from(port.name), stack, 0, 0, 0, 0, 0],
+            sp: pthread & !15,
+            pc: reg().wqthread,
+            x18: pthread + u64::from(reg().tsd_offset),
+        }
+    };
+    crate::signals::startup_enter(th, &initial, s.ready.is_some());
     // SAFETY: thread_prepare returns this thread's live block.
     let host_tid = unsafe {
         (*th).set_thread_port(port);
@@ -469,14 +501,17 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
             sync_worker_port(th, s.worker);
             s.kevent_flags = 0;
         }
-    } else if s.regs.x[1] == s.port.name as u64 {
-        s.regs.x[1] = port.name as u64;
     }
     // SAFETY: th is this thread's block; x18 is the new thread's TSD base.
     unsafe {
         (*th).tsd = s.regs.x18;
         set_port_slot(s.regs.x18, (*th).thread_port().name);
     }
+    if let Some(ready) = s.ready.take() {
+        let _ = ready.send(());
+    }
+    crate::proc::wait_pid_hold();
+    crate::signals::startup_leave(th);
     enter_guest(&s.regs)
 }
 
@@ -921,6 +956,7 @@ fn dispatch_worker_request(rq: &Request) {
                 initial_nice: want_nice,
                 initial_state: 0,
                 pthread_made: true,
+                ready: None,
             });
             if e != 0 {
                 // SAFETY: the failed start never published the worker.
@@ -1013,6 +1049,10 @@ fn restart(c: &mut Ctx, r: &GuestRegs) {
     }
 }
 
+pub(crate) fn clear_worker_voucher(port: ipc::ThreadPort) {
+    ipc::thread_set_voucher_by_key(port.key, 0);
+}
+
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more
 // events at once if there are some, else park until a request arrives and restart
 // _pthread_wqthread with REUSE by rewriting the saved context.
@@ -1022,6 +1062,9 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
         return false;
     }
     sync_worker_port(c.th, w);
+    // Clear this work item's identity before any early restart or park.
+    // SAFETY: only the running worker owns its port and this request.
+    clear_worker_voucher(unsafe { (*w).port });
     let mut r = GuestRegs::default();
     // SAFETY: w is this thread's worker (only it reads req outside the lock while running).
     let flags = |w: *mut Worker| unsafe { (*w).req.upcall_flags };
@@ -1211,7 +1254,8 @@ fn spawn_with_nice(
     initial_nice: c_int,
     initial_state: u32,
     pthread_made: bool,
-) {
+    suspended: bool,
+) -> c_int {
     let cur = current_thread();
     let sigmask = if !cur.is_null() {
         // SAFETY: cur is the calling thread's live ThreadHost block.
@@ -1219,7 +1263,13 @@ fn spawn_with_nice(
     } else {
         0
     };
-    start_thread(Start {
+    let (ready, wait) = if suspended {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+    let err = start_thread(Start {
         regs: *r,
         port: thread_port,
         kevent_flags: 0,
@@ -1228,12 +1278,26 @@ fn spawn_with_nice(
         initial_nice,
         initial_state,
         pthread_made,
+        ready,
     });
+    if err == 0 {
+        if let Some(wait) = wait {
+            let _ = wait.recv();
+        }
+    }
+    err
 }
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice(), 0, false);
+    spawn_with_nice(
+        r,
+        ipc::ThreadPort::from_name(thread_port),
+        current_process_sched_tier().baseline_nice(),
+        0,
+        false,
+        false,
+    );
 }
 
 /// bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -1246,7 +1310,11 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     }
     flags &= !0x20000000u32; // SUSPENDED
     flags |= 0x10000000; // TSD_BASE_SET
+    let Some((x18, sig, saved_port)) = pthread_slot(a[3], reg()) else { return Sys::fail(darwin::EFAULT_) };
     let port = ipc::ThreadPort::create();
+    if port.name == 0 {
+        return Sys::fail(darwin::EAGAIN_);
+    }
     let mut r = GuestRegs { pc: reg().thread_start, ..Default::default() };
     r.x[0] = a[3]; // pthread_t
     r.x[1] = port.name as u64;
@@ -1255,16 +1323,21 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     r.x[4] = a[2]; // stack
     r.x[5] = flags as u64;
     r.sp = a[2];
-    r.x18 = a[3] + reg().tsd_offset as u64;
+    r.x18 = x18;
     // The port is in the new thread's TSD before the call returns: pthread_join reads it
     // to tell a running thread from an exited one.
-    // SAFETY: a[3] is the guest's pthread_t, mapped by libpthread before the call.
-    unsafe { set_port_slot(r.x18, port.name) };
+    if !set_port_slot(r.x18, port.name) {
+        port.terminate(port.name);
+        return Sys::fail(darwin::EFAULT_);
+    }
     let initial_state = qos::decode_bsdthread_create_state(raw_flags);
     let initial_nice = nice_for_bsdthread_create(current_process_sched_tier(), raw_flags);
-    spawn_with_nice(&r, port, initial_nice, initial_state, true);
-    // SAFETY: as above.
-    let sig = unsafe { (a[3] as *const u64).read_unaligned() };
+    let err = spawn_with_nice(&r, port, initial_nice, initial_state, true, raw_flags & 0x20000000 != 0);
+    if err != 0 {
+        set_port_slot(x18, saved_port);
+        port.terminate(port.name);
+        return Sys::fail(darwin::err(err));
+    }
     ilog!(
         kTrap,
         "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x",
@@ -1425,6 +1498,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn pthread_creation_checks_signature_and_slot_before_start() {
+        let registration = Registration { tsd_offset: 64, mach_thread_self_offset: 8, ..Default::default() };
+        let page = vm::test_guest_page();
+        let p = page + 1;
+        assert!(crate::bsd_sysctl::copy_out(p, ptr::from_ref(&9u64).cast(), 8));
+        assert!(crate::bsd_sysctl::copy_out(p + 72, ptr::from_ref(&17u32).cast(), 4));
+        assert_eq!(pthread_slot(p, registration), Some((p + 64, 9, 17)));
+        assert_eq!(pthread_slot(u64::MAX - 66, registration), None);
+        // SAFETY: this test owns the guest page for both protection changes.
+        for protection in [libc::PROT_READ, libc::PROT_NONE] {
+            assert_eq!(unsafe { libc::mprotect(page as *mut _, vm::kPage as usize, protection) }, 0);
+            assert_eq!(pthread_slot(p, registration), None);
+            assert!(!set_port_slot(p + 64, 11));
+        }
+        let mut c = Ctx { th: ptr::null_mut(), uc: ptr::null_mut() };
+        assert_eq!(bsdthread_create(&mut c, &[0, 0, 0, p, 0x01000000]), Sys::fail(darwin::EFAULT_));
+    }
+
+    #[test]
     fn a_policy_moves_a_thread_within_its_programs_tier() {
         use ProcessSchedTier::*;
         let nice = |tier, change| nice_for_state(tier, qos::apply(0, change), 0);
@@ -1576,7 +1668,7 @@ mod tests {
         let start = |which: usize| {
             READY.store(0, Ordering::SeqCst);
             let mut t: libc::pthread_t = 0;
-            assert_eq!(create_host_thread(&mut t, ptr::null(), blocked_main, which as *mut c_void), 0);
+            assert_eq!(crate::signals::create_host_thread(&mut t, ptr::null(), blocked_main, which as *mut c_void), 0);
             while READY.load(Ordering::SeqCst) == 0 {
                 futex(&READY, FUTEX_WAIT_PRIVATE, 0);
             }
@@ -1744,6 +1836,31 @@ mod tests {
         assert_eq!(dequeue_best_pending(&mut pending, &mut n, false).unwrap().wl_id, 3);
         assert_eq!(dequeue_best_pending(&mut pending, &mut n, false).unwrap().wl_id, 2);
         assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn only_host_helpers_reset_to_process_baseline() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        extern "C" fn read_nice(_: *mut c_void) -> *mut c_void {
+            // SAFETY: getpriority with tid zero queries only the calling thread.
+            unsafe { libc::getpriority(libc::PRIO_PROCESS, 0) as isize as *mut c_void }
+        }
+        select_process_tier(b"/Applications/PosterBoard.app/PosterBoard");
+        let before = read_nice(ptr::null_mut()) as isize;
+        let baseline = current_process_sched_tier().baseline_nice() as isize;
+        for (start, expected) in
+            [(crate::signals::create_host_thread as fn(_, _, _, _) -> _, baseline), (create_guest_thread, before)]
+        {
+            let mut t = 0;
+            let mut result = ptr::null_mut();
+            assert_eq!(start(&mut t, ptr::null(), read_nice, ptr::null_mut()), 0);
+            // SAFETY: successfully created a joinable thread just above.
+            assert_eq!(unsafe { libc::pthread_join(t, &mut result) }, 0);
+            assert_eq!(result as isize, expected);
+            assert_eq!(read_nice(ptr::null_mut()) as isize, before);
+        }
     }
 
     #[test]

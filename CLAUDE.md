@@ -15,7 +15,7 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > 2. Fix the cause in our code. Look for leaks, busy loops, polling without a sleep, the same event sent again and
 >    again (iOS redraws or asks again), work repeated per frame or per key, and slow paths (a syscall here costs about
 >    70 us, a page fault about 30 us: 20-30 times an iPhone).
-> 3. Say what the fix changes, how it was tested (host tests), and which phone lines prove it.
+> 3. In the handoff, say what the fix changes, which host tests ran and which phone log lines prove it.
 >
 > A lasting tool (an `oneios-tool` command, a cheap log line that stays on) is fine; a one-boot probe is not. Give
 > this rule to every helper you start. Do not leave a task half done: finish it, or say exactly what is left.
@@ -31,6 +31,16 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > **Follow long jobs via logs, not polling (2026-11-25).** Use the environment's job monitor when available.
 > Read the result and exit status before reporting success or failure.
 
+> **Report live progress with `akcode-progress` when AK Code is available (2026-12-27).** When running under AK Code
+> (`T3CODE_PROGRESS_URL`, `AKCODE_PROGRESS_URL`, or `T3CODE_THREAD_ID` is set), run long-running `oneios-tool`
+> commands (`build`, `release`, `phone stage|pull-data|gsi flash`, `fwprep`) with progress reporting active — use the
+> default or `--progress text` (`oneios-tool build --progress text ...`, `oneios-tool release ... --progress text`) and
+> preserve the `T3CODE_*` / `AKCODE_*` environment variables so live stages, percentages, and ETAs stream automatically
+> to AK Code and emit throttled `[oneios progress]` lines on `stderr`. Do not pass `--progress off`, `--progress json`,
+> `--quiet`/`-q`, `--json`, or `AKCODE_PROGRESS=0` unless machine-readable output is required. Wire any new
+> long-running Rust subcommand or subprocess wrapper through `oneios_common::progress` (`akcode-progress`) rather than
+> running silent ad-hoc shell loops.
+
 > **Always skip the tests lane in releases (2026-12-11).** Build releases with
 > `oneios-tool release VERSION --skip-tests`: host tests are run and fixed separately before the release,
 > never as a release lane. The runtime lane's own package and auth add-on checks still run.
@@ -39,13 +49,35 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > test-kernel or `--mode bench` boots) to check a change, unless the owner asks for it. Run the fast host tests
 > (`runtime/host-tests.sh`, whose qemu `boot` part now runs only with `QEMU=1`; `kernel/tests/host.sh`, unit tests),
 > build, and test directly on the phone attached to this machine (`adb devices -l`, `oneios-tool phone`): the phone is
-> the test. If no phone is currently attached, say "not booted" and list what to stage and the proof lines.
+> the test. If no phone is currently attached, say "not booted" in the handoff and list what to stage and the proof lines.
 
 > **Device testing is non-mandatory for issue fixes; close fixed issues automatically (2026-12-21).** Do not block
 > fixing or closing issues on device/phone testing unless the owner explicitly asks for device testing in that session.
 > When a PR fixes issues, include GitHub closing keywords (`Closes #N` / `Fixes #N`) in the PR description so merging
-> closes them automatically. Continue noting clearly in PRs and release notes whether changes were host-tested only or
-> phone-booted.
+> closes them automatically. In PRs, technical docs and handoffs, distinguish host tests from phone boots.
+> Name the devices tested and include the evidence for each result.
+
+> **Galaxy A series and iKernel (2026-12-27).** OneiOS does not officially support iKernel on Samsung Galaxy
+> A-series phones. During issue triage, including after releases, check the model, engine, latest comments and
+> linked PRs. Reply once that the device is unsupported and close individual A-series iKernel reports and
+> support requests as **not planned**. Verify the closure and unlink the issue. A community boot or an
+> automatic profile alone does not establish support.
+>
+> Keep a report open when a project PR is adding support for that model. Review support PRs on their merits.
+> Once a support PR lands, check what it covers before applying this rule. Assess hosted XNU, mixed-device
+> trackers and bugs affecting supported phones separately. If the device or engine is unclear, check the
+> evidence before closing.
+
+> **Review open issues after every release (2026-12-26).** Once the release is public, automatically review all
+> open GitHub issues in this repository, including older reports. Read each report and its latest comments.
+> Compare the reported device, engine, build and symptoms with the fixes in the published tag and the assets
+> actually shipped, including the app revision when relevant. A commit on `main` or a mention in a changelog
+> alone is insufficient. Recheck the issue before closing it.
+>
+> Close fully resolved reports as completed without asking again. Keep partially addressed reports, uncertain
+> matches, regressions reported on the new build and ongoing tracking issues open. Verify each closure on GitHub
+> and follow the T3 linking rules below. In the handoff, link closed issues to their fixes and briefly explain
+> what remains open. Keep this review out of the public release notes.
 
 > **No unbooted S24 Ultra default flips in releases (2026-11-29).** Never change an S24 Ultra default
 > (`runtime/xnuhost/src/config.rs`, `kernel/patches/oneios-hosted/display/OneiOSDisplay.cpp`,
@@ -57,8 +89,8 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > in the applicable shipping device/backend defaults rather than leaving them opt-in indefinitely. Existing installs
 > should pick up the new behavior with the runtime update, without a new setting or image rebuild unless the change
 > actually requires one. Preserve explicit user settings; keep an off switch or documented rollback for higher-risk
-> changes, and report the devices and validation level. Scope device-specific changes to the appropriate profile.
-> Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
+> changes, and record the devices and validation level in the handoff. Scope device-specific changes to the appropriate
+> profile. Keep the S24 Ultra phone-validation rule above and do not relax thermal or recovery safeguards.
 
 > **Keep the battery safeguard on by default (2026-12-16).** In Android takeover, a battery reading at or above
 > 55 C must request return to One UI on every device and hold the 60% CPU ceiling (or a stricter cap) until
@@ -71,10 +103,18 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > `624bab3`) as a stopgap without asking the owner first. `oneios-tool release` defaults to `metal2vulkan-rt` and
 > refuses publishing legacy `624bab3` without `ONEIOS_ALLOW_LEGACY_METAL=1`.
 
-> **Always include a changelog with commit/PR links on updates (2026-11-29).** Every release, GitHub release note,
-> tracker update, and user-facing update summary must include a clear categorized changelog of what changed, with
-> clickable links to the corresponding commits and PRs whenever possible (and an explicit note on what was phone-booted
-> vs host-tested only).
+> **Write short, categorized changelogs (2026-12-26).** For releases, tracker updates and user-facing summaries,
+> describe what changed for users and link each change to the relevant PR or commit whenever possible.
+> Keep host and device results in tracker updates and handoffs.
+>
+> **Public GitHub release notes.** Write the main body in `docs/changelogs/v<VERSION>.md` and kit changes alone in
+> `docs/changelogs/sapd-kit-<VERSION>.md`. GitHub supplies the title. Use one sentence case `##` heading per relevant
+> topic and short, plain bullets with inline links. Keep important migration warnings and compatibility limits.
+> Omit emojis, duplicate headings, routine install or matching kit reminders, validation and phone status, test counts,
+> logs, checksums, build or CI metadata and raw commit lists.
+> Let the CLI add full comparison links. When an APK is present, it also adds one line for the Android updater
+> containing `versionName **<name>**, versionCode **<code>**`. Leave both out of the source files.
+> [Preview both bodies](docs/building.md#public-release-notes) with `oneios-tool release-notes` before publishing.
 
 > **Run `cargo fmt` after every Rust edit (2026-12-08).** Immediately after modifying any Rust code, run
 > `cargo fmt --all` on each touched workspace (`runtime`, `tools/oneios-tool`, `tools/oneios-gui`, `tools/sapd`) using
@@ -89,6 +129,12 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
 > (such as full-frame pixel scans, tile hashing, blits, format conversions, or shader/buffer processing) on the GPU or
 > display hot path. Compute it directly on the GPU (Vulkan/KGSL/Metal) whenever possible, or split it across
 > multithreaded CPU workers (e.g. `COPY_POOL` / parallel strips) when CPU work is unavoidable — never single-threaded.
+
+> **Always use the direct GPU screenshot tool, never the in-iOS Photos chord (2026-12-30).** When capturing the
+> live iOS display from the host or inside `oneios-phone` tools/benchmarks, always use the direct GPU framebuffer
+> snapshot (`oneios-tool phone screenshot --out PATH`, backed by `oneios_phone::snapshot::run`). Never pass `--photos`
+> or call `oneios_phone::screenshot::run` (which injects the in-iOS screenshot button chord, flashes the screen, and
+> saves copies into iOS Photos) unless explicitly testing iOS's own screenshot/Photos workflow.
 
 - **Guard XNU diagnostic hooks before any dereference (2026-11-29).** In `kernel/patches/oneios-hosted/`, every
   diagnostic or optional hook must check its boot-arg/enabled gate *before* evaluating caller arguments or casting or
@@ -106,6 +152,11 @@ kernel. Read first: [README.md](README.md) (status), [docs/architecture.md](docs
   they replace, and skip patches already included in the pinned source. If the workflow cannot apply the series,
   fix the workflow or the affected individual patches. Verify the series applies cleanly from the pinned base
   before committing or pushing. Any temporary combined diff must stay in ignored build output.
+- **Prefer xtool for cross-compilation.** When xtool and a compatible SDK are installed, use them to
+  cross-compile iOS and other supported apps from source. Check `xtool sdk status` and `swift sdk list`.
+  Keep app builds in `oneios-tool`, using the xtool Darwin SDK with Swift and Clang as appropriate.
+  Respect explicit SDK overrides. Document any target or component that still requires another toolchain
+  or a prebuilt dependency and verify the resulting app bundle.
 - **One Rust build interface (2026-12-04).** Every new build step and its orchestration belongs in the Rust
   `tools/oneios-tool` crates. Do not add a Bash, Python, or second-language build entry point, and do not leave two
   competing ways to build the same component. Each component must work both as a standalone
@@ -198,6 +249,9 @@ runtime|runtime-asis|image`, `manifest DIR --stage`, `conf show|push|set|unset|c
 `display-restart`, `touch`, `pen`, `backlight`, `cpu`, `hw`, `procs`), `oneios-tool app` and `cycle`. Use adb only where the CLI has
 no command yet (say so, and add the command).
 
+- **Screenshots:** always use the direct GPU snapshot (`oneios-tool phone screenshot --out PATH`, i.e. `snapshot::run`
+  in Rust); never use `--photos` / `screenshot::run` (in-iOS button chord + Photos copy) unless specifically testing
+  iOS's screenshot UI.
 - **Logs:** `oneios-tool phone pull-log DIR` (iOS's log of a boot in seconds, beside an open session, with
   `ioslog health`, `ioslog keyboard` and `ioslog haptics`); `phone log --save FILE` for `xnuhost.log`; then `oneios-tool log summary`,
   `log stacks`, `log gpu|cpu|display|perf|pen`. `phone pull-data` (the whole store) only when the store itself is needed.
@@ -253,19 +307,3 @@ the owner. The `/track` skill (`.claude/skills/track/SKILL.md`) has the commands
   run. No email address, no personal detail, no Apple file in anything sent to the tracker.
 - Not signed in on this machine (`whoami` gives 401): skip the update and tell the owner to run `/track` once.
 - A contributor who ports a phone (CONTRIBUTING.md "Add a device") is pointed at `/track` for their own fork and phone.
-
-## iOSOnAnd tracker
-
-In this fork the section above about `akshaynexus/OneiOS` / `s24-ultra` is upstream's; use the target below.
-
-This port's per-phone status is on the iOSOnAnd tracker (https://hackios.appaiproxy.com/device/s23), repo julfy-0/OneiOS-S23, phone s23.
-Follow the iosonand-tracker skill (.claude/skills/iosonand-tracker/SKILL.md; latest at https://hackios.appaiproxy.com/SKILL.md):
-   * CLI: TRACKER_URL=https://hackios.appaiproxy.com node ~/.local/share/iosonand/cli.mjs (keep it outside the repo; read and check its sha256 when downloaded or updated)
-   * first use: ask the user once how tracker updates and release posts should go (auto, ask or off) and save the answers in ~/.config/iosonand/agent-prefs.json (never committed)
-   * read first: <CLI> status-get --device s23; the area slugs: <CLI> areas
-   * record after a phone boot: <CLI> status-set s23 <area> works|in-progress|broken --detail "<phone model, build, date, log line>" --source "<public commit, doc or issue URL>" --os ios|macos|tvos --version "<e.g. iOS 27.2>"
-   * GPU acceleration and issues: <CLI> gpu-set s23 ... and <CLI> gpu-issue-add s23 ...; notable extra hardware: <CLI> feature-add s23 ...
-   * release updates (per posts pref): <CLI> update s23 --text "<release summary and URL>" (post-add is for Reddit links only)
-   * images and videos: always ask and show the exact file and caption before any --photo, media-upload or update with files, even when updates are set to auto
-   * no personal data, no vendor files, no keys in git; only claim what a log, capture or pushed doc shows; unproven stays unknown
-   * tracker unreachable: <CLI> queue status-set ..., then <CLI> flush later

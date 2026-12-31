@@ -1,9 +1,11 @@
 //! Host-side release orchestration. Component builders still own their build and validation logic.
 mod apk;
+pub(crate) mod notes;
 mod publish;
 mod runtime;
 
 use clap::Args as ClapArgs;
+use oneios_common::progress::{self, StageTracker};
 use serde_json::{json, Value};
 use std::env;
 use std::fs::{self, File, OpenOptions};
@@ -26,7 +28,7 @@ pub struct Args {
     /// Build and verify assets and notes without publishing
     #[arg(long)]
     build_only: bool,
-    /// Exclude the OneOS APK
+    /// Exclude the OneiOS APK
     #[arg(long, conflicts_with = "apk_only")]
     runtime_only: bool,
     /// Exclude the OneiOS runtime
@@ -68,6 +70,9 @@ pub struct Args {
     /// Omit Gunyah host components
     #[arg(long, conflicts_with_all = ["gunyah_host_dir", "gunyah_loaders", "gunyah_guest_kit"])]
     no_gunyah: bool,
+    /// Build Gunyah host modules directly from verified DDK archives without Docker
+    #[arg(long)]
+    no_docker: bool,
     /// Reuse an existing Gunyah host build
     #[arg(long)]
     gunyah_host_dir: Option<PathBuf>,
@@ -114,7 +119,7 @@ impl Budget {
 }
 
 fn default_mode() -> Mode {
-    if std::io::stderr().is_terminal() {
+    if std::io::stderr().is_terminal() && !progress::is_agent_env() {
         Mode::Bars
     } else {
         Mode::Text
@@ -153,6 +158,8 @@ struct Context {
     ndk: Option<PathBuf>,
     path: Option<std::ffi::OsString>,
     gunyah_host_cache_key: Option<String>,
+    stage: Option<Arc<StageTracker>>,
+    build_reporter: Option<progress::BuildReporter>,
 }
 
 impl Context {
@@ -178,13 +185,15 @@ struct Lane {
     name: &'static str,
     log: Mutex<File>,
     budget: Option<Arc<Budget>>,
+    lane_handle: Option<progress::LaneHandle>,
 }
 
 impl Lane {
     fn new(ctx: Arc<Context>, name: &'static str) -> Result<Self> {
         let log =
             File::create(ctx.out.join("logs").join(format!("{name}.log"))).map_err(|e| format!("{name} log: {e}"))?;
-        Ok(Self { ctx, name, log: Mutex::new(log), budget: None })
+        let lane_handle = ctx.build_reporter.as_ref().map(|b| b.lane(name, name));
+        Ok(Self { ctx, name, log: Mutex::new(log), budget: None, lane_handle })
     }
 
     fn jobs(&self) -> usize {
@@ -194,7 +203,11 @@ impl Lane {
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut command = self.ctx.command(program);
         let jobs = self.jobs().to_string();
-        command.env("JOBS", &jobs).env("CARGO_BUILD_JOBS", &jobs).env("RAYON_NUM_THREADS", jobs);
+        command
+            .env("JOBS", &jobs)
+            .env("CARGO_BUILD_JOBS", &jobs)
+            .env("RAYON_NUM_THREADS", jobs)
+            .env("AKCODE_PROGRESS", "0");
         command
     }
 
@@ -215,6 +228,9 @@ impl Lane {
     }
 
     fn progress(&self, value: &Value) {
+        if let Some(lh) = &self.lane_handle {
+            progress::apply_build_progress_json(lh, value);
+        }
         match self.ctx.mode {
             Mode::Bars => crate::build_bars::shared().progress(self.name, value),
             Mode::Json => eprintln!("{PREFIX}{value}"),
@@ -235,10 +251,19 @@ impl Lane {
     }
 
     fn phase(&self, label: &str) {
+        if let Some(stage) = &self.ctx.stage {
+            stage.set_stage_detail(format!("{}: {label}", self.name));
+        }
+        if let Some(lh) = &self.lane_handle {
+            lh.set_detail(label);
+        }
         self.progress(&json!({"lane": self.name, "phase": label}));
     }
 
     fn complete(&self) {
+        if let Some(lh) = &self.lane_handle {
+            lh.finish();
+        }
         if self.ctx.mode == Mode::Bars {
             crate::build_bars::shared().finish(self.name);
         } else {
@@ -252,9 +277,18 @@ impl Lane {
         if let Some(mut record) = line.strip_prefix(PREFIX).and_then(|body| serde_json::from_str::<Value>(body).ok()) {
             if let Some(fields) = record.as_object_mut() {
                 fields.insert("lane".into(), self.name.into());
+                if let Some(stage) = &self.ctx.stage {
+                    let _ = stage.feed_line(line);
+                }
                 self.progress(&record);
                 return Ok(());
             }
+        }
+        if let Some(stage) = &self.ctx.stage {
+            let _ = stage.feed_line(line);
+        }
+        if let Some(lh) = &self.lane_handle {
+            let _ = lh.feed_line(line);
         }
         // A real terminal gets a stable dashboard. Unabridged child output
         // stays in the lane log; pipes and --progress text still stream it.
@@ -283,6 +317,9 @@ impl Lane {
         // lane children, and Rust does not start them with SIGINT ignored.
         let mut child =
             command.stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{name}: {e}"))?;
+        if let Some(lh) = &self.lane_handle {
+            lh.set_pid(child.id());
+        }
         let stdout = child.stdout.take().expect("piped stdout");
         let stderr = child.stderr.take().expect("piped stderr");
         let (status, out, err) = thread::scope(|scope| {
@@ -534,17 +571,19 @@ fn preflight(root: &Path, args: &Args) -> Result<Context> {
         ndk,
         path,
         gunyah_host_cache_key: None,
+        stage: None,
+        build_reporter: None,
     };
     let host = needs_gunyah_build(args);
     if host {
-        ctx.gunyah_host_cache_key = runtime::warm_gunyah_host_key(&ctx);
+        ctx.gunyah_host_cache_key = runtime::warm_gunyah_host_key(&ctx, args.no_docker);
     }
     let build_host = host && ctx.gunyah_host_cache_key.is_none();
     if build_host {
         check_gunyah_rust(ctx.path.as_deref())?;
     }
     crate::build_gunyah::ensure_build_dependencies(
-        build_host,
+        build_host.then(|| crate::build_gunyah::ModuleBuilder::select(args.no_docker)),
         args.gunyah_loaders || args.gunyah_guest_kit,
         args.gunyah_guest_kit,
     )?;
@@ -569,19 +608,20 @@ fn lock(root: &Path, version: &str) -> Result<File> {
     Ok(lock)
 }
 
-fn kit(lane: &mut Lane, _: &Args) -> Result<()> {
+fn kit(lane: &mut Lane, _: &Args, shared_compat: Option<&Path>) -> Result<()> {
     lane.phase("Build SAPD kit");
-    lane.run(
-        lane.tool(&["build", "kit", &lane.ctx.version, "--out"])
-            .arg(&lane.ctx.files)
-            .arg("--work")
-            .arg(lane.ctx.out.join("kit")),
-    )
+    let mut cmd = lane.tool(&["build", "kit", &lane.ctx.version, "--out"]);
+    cmd.arg(&lane.ctx.files).arg("--work").arg(lane.ctx.out.join("kit"));
+    if let Some(compat) = shared_compat {
+        cmd.arg("--compat").arg(compat);
+    }
+    lane.run(&mut cmd)
 }
 
 #[cfg(unix)]
 fn execute(root: &Path, args: &Args) -> Result<()> {
-    let ctx = Arc::new(preflight(root, args)?);
+    let mut ctx = preflight(root, args)?;
+    progress::set_progress_mode_flags(ctx.mode == Mode::Off, ctx.mode == Mode::Json);
     // Component builders also use shared repo outputs, so lock across versions.
     let _guard = lock(root, "active")?;
     if ctx.out.exists() {
@@ -610,32 +650,68 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
     .into_iter()
     .filter_map(|(name, enabled)| enabled.then_some(name))
     .collect();
+    let waves: Vec<Vec<&'static str>> = lanes.chunks(ctx.jobs).map(|w| w.to_vec()).collect();
+    let mut stage_names: Vec<String> =
+        waves.iter().map(|w| format!("Build release lanes ({})", w.join(", "))).collect();
+    let publish_stage_idx = stage_names.len();
+    stage_names.push(if args.build_only { "Finalize local release" } else { "Publish GitHub release" }.to_owned());
+    let build_reporter = progress::build_reporter(
+        format!("oneios-release-{}", ctx.version),
+        format!("oneios-tool · Release {}", ctx.tag),
+        "oneios-release",
+    );
+    let stage = if build_reporter.is_some() {
+        progress::stage_pipeline_milestones_only(format!("OneiOS Release {}", ctx.tag), &stage_names)
+    } else {
+        progress::stage_pipeline(format!("OneiOS Release {}", ctx.tag), &stage_names)
+    };
+    ctx.stage = Some(stage.stage().clone());
+    ctx.build_reporter = build_reporter.clone();
+    let ctx = Arc::new(ctx);
+    // Build the signed compatibility shims, oneios-anisetted and oneios-fairplayd once when both runtime and SAPD
+    // kit pack them, so neither is compiled twice and ld64 GOT ordering cannot diverge between archives.
+    let shared_compat = if !args.apk_only && !args.no_metal && args.metal_dir.is_none() && !args.no_kit {
+        let mut compat_lane = Lane::new(ctx.clone(), "compat")?;
+        compat_lane.phase("Build shared compatibility shims, Anisette and FairPlay daemon");
+        let dir = runtime::prepare_compat(&mut compat_lane)?;
+        compat_lane.complete();
+        Some(dir)
+    } else {
+        None
+    };
     let (sender, receiver) = mpsc::sync_channel::<Result<()>>(1);
     let (mut sender, mut receiver) = (Some(sender), Some(receiver));
     let mut errors = Vec::new();
-    for wave in lanes.chunks(ctx.jobs) {
-        let budget = Arc::new(Budget { total: ctx.jobs, active: Mutex::new(wave.to_vec()) });
+    for (wave_idx, wave) in waves.iter().enumerate() {
+        stage.enter_stage(wave_idx);
+        let wave_total = wave.len();
+        let wave_done = std::sync::atomic::AtomicUsize::new(0);
+        let budget = Arc::new(Budget { total: ctx.jobs, active: Mutex::new(wave.clone()) });
         let mut wave_errors = thread::scope(|scope| {
             let workers: Vec<_> = wave
                 .iter()
                 .map(|&name| {
                     let ctx = ctx.clone();
                     let budget = budget.clone();
+                    let wave_done_ref = &wave_done;
                     let ready = if name == "gunyah" { sender.take() } else { None };
                     let prerequisite = if name == "runtime" && use_gunyah { receiver.take() } else { None };
+                    let shared_compat = shared_compat.clone();
+                    let build_reporter = build_reporter.clone();
                     (
                         name,
                         scope.spawn(move || {
                             let mode = ctx.mode;
+                            let stage_ref = ctx.stage.clone();
                             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 let mut lane = Lane::new(ctx, name)?;
                                 lane.budget = Some(budget.clone());
                                 lane.phase("Starting");
                                 match name {
                                     "gunyah" => runtime::prepare_gunyah(&mut lane, args),
-                                    "runtime" => runtime::run(&mut lane, args, prerequisite),
+                                    "runtime" => runtime::run(&mut lane, args, prerequisite, shared_compat),
                                     "apk" => apk::run(&mut lane, args),
-                                    "kit" => kit(&mut lane, args),
+                                    "kit" => kit(&mut lane, args, shared_compat.as_deref()),
                                     "tests" => apk::tests(&mut lane),
                                     _ => unreachable!("unregistered release lane"),
                                 }?;
@@ -644,10 +720,19 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                             }))
                             .unwrap_or_else(|_| Err("worker panicked".into()));
                             budget.finish(name);
+                            if result.is_ok() {
+                                let finished = wave_done_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                                if let Some(s) = &stage_ref {
+                                    s.set_stage_counts(finished as u64, wave_total as u64, "lanes");
+                                }
+                            }
                             if let Some(ready) = ready {
                                 let _ = ready.send(result.clone());
                             }
                             if let Err(error) = &result {
+                                if let Some(b) = &build_reporter {
+                                    b.lane(name, name).fail(error.clone());
+                                }
                                 report_lane_failure(mode, name, error, true);
                             }
                             result
@@ -666,7 +751,8 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
         });
         errors.append(&mut wave_errors);
     }
-    after_prerequisites(errors, &ctx.out, || {
+    let final_result = after_prerequisites(errors, &ctx.out, || {
+        stage.enter_stage(publish_stage_idx);
         let mut lane = Lane::new(ctx.clone(), "release")?;
         match publish::finish(&mut lane, args) {
             Ok(()) => {
@@ -678,7 +764,22 @@ fn execute(root: &Path, args: &Args) -> Result<()> {
                 Err(format!("{error}; see {}/logs/release.log", lane.ctx.out.display()))
             }
         }
-    })
+    });
+    match &final_result {
+        Ok(()) => {
+            if let Some(b) = &build_reporter {
+                b.finish();
+            }
+            stage.finish();
+        }
+        Err(err) => {
+            if let Some(b) = &build_reporter {
+                b.fail(err.clone());
+            }
+            stage.fail(err.clone());
+        }
+    }
+    final_result
 }
 
 pub fn main(args: Args, root: &Path) -> i32 {
@@ -758,6 +859,8 @@ mod tests {
             ndk: None,
             path: None,
             gunyah_host_cache_key: None,
+            stage: None,
+            build_reporter: None,
         };
         let lane = Lane::new(Arc::new(context), "apk").unwrap();
         let status = lane.run_redacted(
@@ -801,6 +904,11 @@ mod tests {
         };
         assert!(needs_gunyah_build(&args(&[])));
         assert!(needs_gunyah_build(&args(&["--gunyah-guest-kit"])));
+        assert!(!args(&[]).no_docker);
+        let native = args(&["--no-docker"]);
+        assert!(native.no_docker && needs_gunyah_build(&native));
+        assert!(!needs_gunyah_build(&args(&["--no-docker", "--gunyah-host-dir", "verified"])));
+        assert!(!needs_gunyah_build(&args(&["--no-docker", "--apk-only"])));
         for flags in [&["--apk-only"][..], &["--no-gunyah"][..], &["--gunyah-host-dir", "prebuilt"][..]] {
             assert!(!needs_gunyah_build(&args(flags)));
         }

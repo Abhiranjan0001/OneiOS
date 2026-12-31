@@ -1,4 +1,4 @@
-From 0b7c12b7694cb391fa275c43b0075279d8392309 Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Mon, 21 Dec 2026 12:04:49 +0300
 Subject: [PATCH] Lower kernel imageblock slices with keyed integer storage
@@ -7,16 +7,12 @@ Subject: [PATCH] Lower kernel imageblock slices with keyed integer storage
 A formatless storage image still has a signed or unsigned sampled type.
 Admit this kernel variant dependency only after the translator receives
 its storage choice. Cover missing and supplied inputs at texture slot 3.
----
- crates/metal2vulkan/src/lower/select.rs       | 15 +++---
- .../src/tests/engine_imageblock.rs            | 50 +++++++++++++++++++
- 2 files changed, 58 insertions(+), 7 deletions(-)
 
 diff --git a/crates/metal2vulkan/src/lower/select.rs b/crates/metal2vulkan/src/lower/select.rs
-index 0df6152..c357c08 100644
+index f12009230eeb3125a2f45912718d16303af926bd..0e3274e8647a2945dafdab97aa0d744af7daa7d7 100644
 --- a/crates/metal2vulkan/src/lower/select.rs
 +++ b/crates/metal2vulkan/src/lower/select.rs
-@@ -1683,14 +1683,15 @@ fn finish(
+@@ -1667,14 +1667,15 @@ fn finish(
      Ok(plan)
  }
 
@@ -40,12 +36,12 @@ index 0df6152..c357c08 100644
 
  /// Under the identity domains on profile `p`, the plans lowered so far: a kernel, a vertex or a
 diff --git a/crates/metal2vulkan/src/tests/engine_imageblock.rs b/crates/metal2vulkan/src/tests/engine_imageblock.rs
-index 15f8304..02df3dc 100644
+index ff7c61446f10ad51ef78ba1cdf219aa721b89271..d7c4b4c2865c1fd2b4956ca58bdf178e51863f36 100644
 --- a/crates/metal2vulkan/src/tests/engine_imageblock.rs
 +++ b/crates/metal2vulkan/src/tests/engine_imageblock.rs
-@@ -1146,3 +1146,53 @@ fn a_cell_holds_the_widest_access_through_its_pointer() {
+@@ -1239,3 +1239,53 @@ fn an_integer_slice_saturates_to_its_channels() {
      }
-     assert!(ran > 0);
+     assert!(ran > 0, "no profile writes an integer slice: {refused:#?}");
  }
 +
 +/// The integer slice intrinsic carries no signedness. Slot 3 needs an input even on a

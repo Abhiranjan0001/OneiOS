@@ -24,7 +24,7 @@ use oneios_common::job;
 use oneios_package::pack;
 use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -72,6 +72,11 @@ pub enum GuestPart {
     Dns,
     Gpsd,
     UltraIsland,
+    VpnAuth,
+    BootGuard,
+    Passcode,
+    FaceId,
+    StatusBar,
     CameraZoom,
     OneiosApp,
     Oneinstaller,
@@ -83,19 +88,37 @@ pub enum GuestPart {
     MacInput,
 }
 
-const V54_PARTS: [GuestPart; 7] = [
+const V54_PARTS: [GuestPart; 11] = [
     GuestPart::Audio,
     GuestPart::Camera,
     GuestPart::Dns,
     GuestPart::Gpsd,
     GuestPart::UltraIsland,
+    GuestPart::VpnAuth,
+    GuestPart::BootGuard,
+    GuestPart::StatusBar,
     GuestPart::CameraZoom,
     GuestPart::OneiosApp,
+    GuestPart::Installer,
 ];
+
+pub(crate) const PASSCODE_OUT: &str = "out/ikernel-passcode";
+pub(crate) const FACE_ID_OUT: &str = "out/ikernel-faceid";
 
 /// The benchmark is built alongside the native stack but never copied to the runtime.
 pub(crate) fn runtime_guest_parts() -> Vec<GuestPart> {
     V54_PARTS.into_iter().chain([GuestPart::Netbench]).collect()
+}
+
+/// Both package entry points pass explicit part lists, so the standalone builders' SDK defaults do not run.
+pub(crate) fn runtime_parts(with_mac: bool) -> (Vec<GpuPart>, Vec<GuestPart>) {
+    let mut gpu = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    let mut guest = runtime_guest_parts();
+    if with_mac {
+        gpu.push(GpuPart::BundleMac);
+        guest.extend([GuestPart::AudioMac, GuestPart::DnsMac, GuestPart::MacInput]);
+    }
+    (gpu, guest)
 }
 
 #[derive(ClapArgs, Debug, Default)]
@@ -109,13 +132,13 @@ pub struct Args {
     /// Subset of `gpu` steps to run (comma-separated: sources,lib,host,record,driver,bundle,bundle-mac,native-metal; default: iOS parts)
     #[arg(long, value_enum, value_delimiter = ',')]
     gpu_parts: Vec<GpuPart>,
-    /// Subset of `guest` steps to run (comma-separated: audio,camera,clipboard,dns,gpsd,ultra-island,camera-zoom,oneios-app,oneinstaller,installer,tests,netbench,audio-mac,dns-mac,mac-input; default: iOS parts)
+    /// Subset of guest steps to run (passcode, face-id and oneinstaller are opt-in).
     #[arg(long, value_enum, value_delimiter = ',')]
     guest_parts: Vec<GuestPart>,
     /// Build iDroid's pinned Go `tools/fwprep` instead of the default Rust `oneios-fwprep` crate
     #[arg(long)]
     fwprep_ref: bool,
-    /// The output folder (default: out/ikernel)
+    /// The output folder (default: out/ikernel, or out/ikernel-passcode when building passcode)
     #[arg(long, value_name = "DIR")]
     out: Option<PathBuf>,
     /// An iDroid source tree to build instead of the pinned commit (e.g. a checkout with local changes)
@@ -139,7 +162,7 @@ pub fn plan(targets: &[Target], skip: &[Target]) -> Result<Vec<Target>> {
         targets
     };
     let mut out: Vec<Target> = EVERY.into_iter().filter(|t| wanted.contains(t) && !skip.contains(t)).collect();
-    if wanted.contains(&Target::Jailbreak) && !skip.contains(&Target::Jailbreak) {
+    if targets.contains(&Target::Jailbreak) && !skip.contains(&Target::Jailbreak) {
         out.push(Target::Jailbreak);
     }
     if out.is_empty() {
@@ -198,7 +221,7 @@ fn jobs() -> Result<usize> {
 }
 
 /// Match the external/ikernel-oneios gitlink. The GPU manifests come from this same revision.
-pub(crate) const IDROID_COMMIT: &str = "b39c8ec716758af8b3411661f9b7532823b4cc27";
+pub(crate) const IDROID_COMMIT: &str = "1a7bdada05131e92e64c99215f5cbeb6381c6528";
 pub(crate) const IDROID_URL: &str = "https://github.com/tiann/iDroid";
 
 /// Prefer an explicit mirror, then the submodule, shared reference clone and the build cache.
@@ -386,11 +409,15 @@ pub(crate) fn logged(
         let pump = |stream: Box<dyn Read + Send>| {
             let file = file.clone();
             let progress = &progress;
+            let active_stage = oneios_common::progress::active_stage();
             scope.spawn(move || {
-                for line in BufReader::new(stream).lines().map_while(io::Result::ok) {
+                let _ = oneios_common::progress::read_lines_cr_lf(stream, |line| {
                     let _ = writeln!(file.lock().unwrap(), "{line}");
-                    progress(&line);
-                }
+                    progress(line);
+                    if let Some(stage) = &active_stage {
+                        let _ = stage.feed_line(line);
+                    }
+                });
             });
         };
         pump(Box::new(stdout));
@@ -838,7 +865,7 @@ fn stage_port(ctx: &Ctx, built: &Path, bin: &str) -> Result<PathBuf> {
 pub(crate) const ADRENOTOOLS_HOOK_LIBS: [&str; 4] =
     ["libmain_hook.so", "libhook_impl.so", "libfile_redirect_hook.so", "libgsl_alloc_hook.so"];
 
-fn copy_bundle_dir(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_bundle_dir(src: &Path, dst: &Path) -> Result<()> {
     if dst.exists() {
         fs::remove_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
     }
@@ -1123,7 +1150,7 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
         let ctx =
             Ctx::new(root, root.join("out/ikernel-cache/runtime"), jobs()?, None, vec![], V54_PARTS.to_vec(), false);
         crate::build_ikernel_guest::build(&ctx).map_err(|e| {
-            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,camera-zoom,oneios-app` outputs)", dir.display())
+            format!("{} has no V54 guest helpers and building them failed: {e} (provide `oneios-tool build ikernel guest --guest-parts audio,camera,dns,gpsd,ultra-island,vpn-auth,boot-guard,status-bar,camera-zoom,oneios-app,installer` outputs)", dir.display())
         })?;
         source = ctx.out.join("guest");
         raw = true;
@@ -1162,7 +1189,17 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
             fs::remove_dir(&stale).map_err(|e| format!("{}: {e}", stale.display()))?;
         }
     }
-    for optional in [pack::IKERNEL_ISLAND, pack::IKERNEL_CAMERA_ZOOM] {
+    for optional in [
+        pack::IKERNEL_ISLAND,
+        pack::IKERNEL_VPN_AUTH,
+        pack::IKERNEL_BOOT_GUARD,
+        pack::IKERNEL_STATUS_BAR,
+        pack::IKERNEL_CAMERA_ZOOM,
+        pack::IKERNEL_INSTALLER,
+        pack::IKERNEL_PASSCODE,
+        pack::IKERNEL_FACE_ID,
+        pack::IKERNEL_FACE_UNLOCK,
+    ] {
         if source.join(optional).is_file() {
             continue;
         }
@@ -1176,16 +1213,20 @@ fn stage_native_guest(root: &Path, dir: &Path, out: &Path) -> Result<()> {
     Ok(())
 }
 
-fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+pub(crate) fn mac_guest_source(dir: &Path) -> PathBuf {
     let raw_src = dir.join("guest-mac");
-    let staged_src = dir.join(pack::MAC_GUEST);
-    let source = if raw_src.is_dir() {
+    if raw_src.is_dir() {
         raw_src
-    } else if staged_src.is_dir() {
-        staged_src
     } else {
+        dir.join(pack::MAC_GUEST)
+    }
+}
+
+fn stage_mac_guest(dir: &Path, out: &Path) -> Result<()> {
+    let source = mac_guest_source(dir);
+    if !source.is_dir() {
         return Ok(());
-    };
+    }
     let files = pack::mac_guest_files_in(&source);
     if files.is_empty() {
         return Ok(());
@@ -1223,11 +1264,11 @@ pub(crate) fn stage_runtime(root: &Path, out: &Path) -> Result<()> {
     if let Some(dir) = std::env::var_os("IKERNEL_DIR").filter(|v| !v.is_empty()) {
         return stage_runtime_from_dir(root, Path::new(&dir), out);
     }
-    let mut gpu_parts = vec![GpuPart::Lib, GpuPart::Driver, GpuPart::Bundle];
+    let (mut gpu_parts, guest_parts) = runtime_parts(resolve_macos_sdk(root).is_ok());
     if !metal_dir_has_nativemetal() {
         gpu_parts.push(GpuPart::NativeMetal);
     }
-    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, runtime_guest_parts(), false);
+    let ctx = Ctx::new(root, root.join("out/ikernel"), jobs()?, None, gpu_parts, guest_parts, false);
     for bin in ["ikernel", "ikernel-gpuhost"] {
         build_and_stage_port(&ctx, bin)?;
     }
@@ -1530,7 +1571,14 @@ pub fn main(args: Args, root: &Path) -> i32 {
             return 2;
         }
     };
-    let out = match std::path::absolute(args.out.unwrap_or_else(|| root.join("out/ikernel"))) {
+    let default_out = if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::FaceId) {
+        FACE_ID_OUT
+    } else if targets.contains(&Target::Guest) && args.guest_parts.contains(&GuestPart::Passcode) {
+        PASSCODE_OUT
+    } else {
+        "out/ikernel"
+    };
+    let out = match std::path::absolute(args.out.unwrap_or_else(|| root.join(default_out))) {
         Ok(out) => out,
         Err(error) => {
             eprintln!("build ikernel: output path: {error}");
@@ -1538,8 +1586,11 @@ pub fn main(args: Args, root: &Path) -> i32 {
         }
     };
     let ctx = Ctx::new(root, out, jobs, args.src, args.gpu_parts, args.guest_parts, args.fwprep_ref);
+    let stage_names: Vec<String> = targets.iter().map(|t| format!("Build ikernel {}", name(*t))).collect();
+    let stage = oneios_common::progress::stage_pipeline("Build iKernel", &stage_names);
     let mut outcomes = Vec::new();
-    for target in targets {
+    for (idx, target) in targets.into_iter().enumerate() {
+        stage.enter_stage(idx);
         let _prefix = job::step_prefix(name(target));
         let outcome = build_one(&ctx, target);
         match &outcome {
@@ -1567,11 +1618,13 @@ pub fn main(args: Args, root: &Path) -> i32 {
         .collect();
     println!("build ikernel: {} (in {})", summary.join(", "), ctx.out.display());
     if failed(&outcomes, args.rust_optional) {
+        stage.fail("ikernel target failed");
         1
     } else {
         if outcomes.iter().any(|(_, o)| matches!(o, Outcome::Failed(_))) {
             eprintln!("build ikernel: a Rust port did not compile (--rust-optional: not a failure of this run)");
         }
+        stage.finish();
         0
     }
 }
@@ -1584,6 +1637,10 @@ pub(crate) fn write_test_guest(guest: &Path, raw: bool) {
         ("usr/libexec/idroid-dns", "idroid-dns", 2, oneios_phone::ikernel::DNS_UDP_MARKER),
         ("usr/libexec/ikernel-gpsd", "com.apple.gpsd", 2, "com.apple.gpsd.ikernel"),
         (pack::IKERNEL_ISLAND, "org.oneios.UltraIsland", 6, "layout"),
+        (pack::IKERNEL_VPN_AUTH, "org.oneios.VPNAuth", 6, "VPN authentication status"),
+        (pack::IKERNEL_BOOT_GUARD, "org.oneios.BootGuard", 6, "SpringBoard startup guard"),
+        (pack::IKERNEL_STATUS_BAR, "org.oneios.StatusBar", 6, "status bar"),
+        (pack::IKERNEL_INSTALLER, "idroid-installd", 2, "kern.oneios_jailbreak"),
         (pack::IKERNEL_CAMERA_ZOOM, "org.oneios.CameraZoom", 6, "camera zoom"),
         ("Applications/OneiOS.app/OneiOS", "org.oneios.ControlCenter", 2, "app"),
     ] {
@@ -1638,6 +1695,7 @@ mod tests {
     fn plans() {
         assert_eq!(plan(&[], &[]).unwrap(), RUST_PORTS);
         assert_eq!(plan(&[Target::All], &[]).unwrap(), EVERY);
+        assert_eq!(plan(&[Target::All, Target::Jailbreak], &[]).unwrap().last(), Some(&Target::Jailbreak));
         assert_eq!(plan(&[Target::All], &[Target::Gpu]).unwrap().len(), 5);
         assert_eq!(plan(&[Target::Fwprep, Target::Ref, Target::Ref], &[]).unwrap(), [Target::Ref, Target::Fwprep]);
         assert!(plan(&[Target::Ref], &[Target::Ref]).is_err());
@@ -1659,7 +1717,7 @@ mod tests {
             "--skip",
             "gpu",
             "--guest-parts",
-            "audio,dns,camera-zoom,oneios-app",
+            "audio,dns,boot-guard,camera-zoom,oneios-app",
             "--fwprep-ref",
             "--out",
             "o",
@@ -1668,7 +1726,10 @@ mod tests {
         .unwrap();
         assert_eq!(t.a.targets, [Target::Ref, Target::Rust]);
         assert_eq!(t.a.skip, [Target::Gpu]);
-        assert_eq!(t.a.guest_parts, [GuestPart::Audio, GuestPart::Dns, GuestPart::CameraZoom, GuestPart::OneiosApp]);
+        assert_eq!(
+            t.a.guest_parts,
+            [GuestPart::Audio, GuestPart::Dns, GuestPart::BootGuard, GuestPart::CameraZoom, GuestPart::OneiosApp]
+        );
         assert!(t.a.fwprep_ref);
         assert_eq!(t.a.out.as_deref(), Some(Path::new("o")));
         assert!(t.a.rust_optional);
@@ -1889,6 +1950,11 @@ mod tests {
         fs::write(bundle.join("wire-version-3"), b"").unwrap();
 
         write_test_guest(&src.join("guest"), true);
+        fs::write(
+            src.join("guest").join(pack::IKERNEL_PASSCODE),
+            oneios_testkit::fixture::signed_macho("org.oneios.Passcode", 6, true, b"passcode").0,
+        )
+        .unwrap();
         fs::write(src.join("guest/usr/libexec/test-only"), b"extraneous").unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         for (rel, want_mode) in [
@@ -1904,6 +1970,9 @@ mod tests {
             ("lib/guest/reims-graphics.bundle/wire-version-3", 0o644),
             ("lib/guest/ikernel/24B156/usr/libexec/idroid-dns", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-ultra-island.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib", 0o755),
+            ("lib/guest/ikernel/24B156/usr/libexec/idroid-status-bar.dylib", 0o755),
             ("lib/guest/ikernel/24B156/usr/local/lib/liboneios-camera-zoom.dylib", 0o755),
             ("lib/guest/ikernel/24B156/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/Info.plist", 0o644),
             ("lib/LICENSES.ikernel-gpu.txt", 0o644),
@@ -1914,7 +1983,7 @@ mod tests {
         }
 
         let kit = dst.join(pack::IKERNEL_GUEST);
-        assert_eq!(pack::files_of(&kit).unwrap().len(), 11);
+        assert_eq!(pack::files_of(&kit).unwrap().len(), 16);
         for (name, mode) in pack::IKERNEL_APP_FILES {
             let staged = kit.join(name);
             assert_eq!(
@@ -1929,13 +1998,27 @@ mod tests {
         stage_runtime_from_dir(&dir, &dst, &repacked).unwrap();
         pack::check_ikernel_guest(&repacked.join(pack::IKERNEL_GUEST)).unwrap();
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_ISLAND).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_VPN_AUTH).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_BOOT_GUARD).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_STATUS_BAR).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_PASSCODE).is_file());
+        assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_INSTALLER).is_file());
         assert!(repacked.join(pack::IKERNEL_GUEST).join(pack::IKERNEL_APP).join("OneiOS").is_file());
         fs::remove_dir_all(src.join("guest").join(pack::IKERNEL_APP)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_ISLAND)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_VPN_AUTH)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_BOOT_GUARD)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_STATUS_BAR)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_PASSCODE)).unwrap();
         fs::remove_file(src.join("guest").join(pack::IKERNEL_CAMERA_ZOOM)).unwrap();
+        fs::remove_file(src.join("guest").join(pack::IKERNEL_INSTALLER)).unwrap();
         stage_runtime_from_dir(&dir, &src, &dst).unwrap();
         assert_eq!(pack::files_of(&kit).unwrap().len(), 5);
         assert!(!kit.join(pack::IKERNEL_ISLAND).exists());
+        assert!(!kit.join(pack::IKERNEL_VPN_AUTH).exists());
+        assert!(!kit.join(pack::IKERNEL_BOOT_GUARD).exists());
+        assert!(!kit.join(pack::IKERNEL_STATUS_BAR).exists());
+        assert!(!kit.join(pack::IKERNEL_PASSCODE).exists());
         assert!(!kit.join(pack::IKERNEL_APP).exists());
         let dns = src.join("guest/usr/libexec/idroid-dns");
         fs::remove_file(&dns).unwrap();

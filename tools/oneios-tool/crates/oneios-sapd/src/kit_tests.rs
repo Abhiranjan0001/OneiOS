@@ -306,6 +306,7 @@ fn a_kit_holds_what_verify_materials_needs_and_nothing_of_apples() {
     for required in [
         crate::SAPD_DAEMON,
         crate::ANISETTE_DAEMON,
+        crate::FAIRPLAYD_DAEMON,
         crate::MESCAL_DYLIB,
         crate::STORE_DYLIB,
         crate::FAIRPLAY_DYLIB,

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Optional pure-Rust Procursus rootless bootstrap (`/var/jb`) and Sileo staging/CLI logic for
-//! `oneios-tool build ikernel jailbreak` and `oneios-tool phone ikernel jailbreak`.
+//! `oneios-tool build ikernel jailbreak` and `oneios-tool phone ikernel install-jailbreak`.
 //!
 //! Ported from upstream `tiann/iDroid#1381` (`scripts/build-sileo.sh` and `GuestFiles.java`,
 //! author `tqmane`) to OneiOS's single-language Rust tooling:
@@ -291,10 +291,10 @@ impl Default for BuildOptions {
     fn default() -> Self {
         Self {
             bootstrap_url: DEFAULT_BOOTSTRAP_URL.to_owned(),
-            bootstrap_sha256: None,
+            bootstrap_sha256: Some("8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb".into()),
             bootstrap_local: None,
             sileo_url: DEFAULT_SILEO_URL.to_owned(),
-            sileo_sha256: None,
+            sileo_sha256: Some("8e3c90e5a7d32f4ca207a0ac30d3cfa8a13dca86a2b4e11cb3f9e5c68d7bc97a".into()),
             sileo_local: None,
             ios_version: DEFAULT_IOS_VERSION.to_owned(),
             out_dir: None,
@@ -304,7 +304,7 @@ impl Default for BuildOptions {
     }
 }
 
-/// Actions supported by `oneios-tool phone ikernel jailbreak`.
+/// Legacy marker and local extraction helpers. The phone installer uses the transaction in oneios-phone.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PhoneAction {
     /// Inspect opt-in marker files, Safe Mode status, and `/var/jb` presence on the phone.
@@ -1278,6 +1278,8 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     let archive_final = cache_dir.join(&archive_name);
     let archive_part = cache_dir.join("jb.tar.gz.part");
     pack_tar_gz(&jb, &archive_part)?;
+    oneios_phone::ikernel::validate_jailbreak_archive(&archive_part)
+        .map_err(|e| format!("validate built bootstrap: {e:#}"))?;
     pack_progress.add(1);
     fs::rename(&archive_part, &archive_final).map_err(|e| format!("rename {}: {e}", archive_final.display()))?;
     pack_progress.finish();
@@ -1305,7 +1307,7 @@ pub fn build_jailbreak_bundle(repo_root: &Path, opts: &BuildOptions) -> Result<B
     Ok(manifest)
 }
 
-/// Plans the guest-root marker and config operations for `oneios-tool phone ikernel jailbreak`.
+/// Plans the guest-root marker and config operations for `oneios-tool phone ikernel install-jailbreak`.
 pub fn phone_action_commands(ikernel_root: &str, action: &PhoneAction) -> Result<Vec<String>, String> {
     if ikernel_root.is_empty() || ikernel_root.contains('\n') || ikernel_root.contains('\'') {
         return Err(format!("unsafe ikernel_root path: {ikernel_root:?}"));
@@ -1353,6 +1355,53 @@ pub fn unpack_local_archive(
     let report = extract_auto_tar(archive, dest, preserve_user_state, None)?;
     ensure_sileo_runtime_layout(dest, ios_version)?;
     Ok(report)
+}
+
+const INSTALLER_URL: &str = "https://github.com/denis0001-dev/OneInstaller/releases/download/2.1.3/com.opa334.trollstorelite_2.1.3_iphoneos-arm64.deb";
+const INSTALLER_SHA: &str = "8a11e339c84ba11e9a83ff75718fdde5e3748a71e74300bf43d02f3dba5e4566";
+
+fn pinned_deb(cache: &Path, url: &str, digest: &str) -> Result<DebWorkspace, String> {
+    let deb = cache.join(url.rsplit('/').next().unwrap());
+    if !deb.is_file() {
+        download_file(url, &deb)?;
+    }
+    if sha256_file_hex(&deb)? != digest {
+        return Err(format!("package checksum mismatch: {}", deb.display()));
+    }
+    let workspace = DebWorkspace::new(cache).map_err(|e| e.to_string())?;
+    let path = fs::canonicalize(deb).map_err(|e| e.to_string())?;
+    let status = Command::new("ar")
+        .arg("x")
+        .arg(&path)
+        .current_dir(&workspace.0)
+        .status()
+        .map_err(|e| format!("extract {}: {e}", path.display()))?;
+    if !status.success() {
+        return Err(format!("extract {}: {status}", path.display()));
+    }
+    Ok(workspace)
+}
+
+pub(crate) fn stage_oneinstaller(cache: &Path, jb: &Path, local: Option<&Path>) -> Result<(), String> {
+    job::step("stage OneInstaller and its helper");
+    let workspace;
+    let source = if let Some(app) = local {
+        app.to_owned()
+    } else {
+        workspace = pinned_deb(cache, INSTALLER_URL, INSTALLER_SHA)?;
+        let progress = job::Progress::new("extract OneInstaller", "entries", 0);
+        extract_auto_tar(&find_deb_member(&workspace.0, "data.tar.")?, &workspace.0, false, Some(&progress))?;
+        progress.finish();
+        workspace.0.join("var/jb/Applications/TrollStoreLite.app")
+    };
+    for name in ["Info.plist", "TrollStoreLite", "trollstorehelper"] {
+        let file = source.join(name);
+        if !file.is_file() || (name != "Info.plist" && !oneios_ios::is_executable(&file)) {
+            return Err(format!("missing or unusable OneInstaller member: {}", file.display()));
+        }
+    }
+    ensure_no_symlink_ancestors(jb, "Applications/OneInstaller.app", true).map_err(|e| e.to_string())?;
+    crate::build_ikernel::copy_bundle_dir(&source, &jb.join("Applications/OneInstaller.app"))
 }
 
 fn download_file(url: &str, dst: &Path) -> Result<(), String> {
@@ -1707,6 +1756,25 @@ mod tests {
         }
     }
 
+    #[test]
+    fn installer_rejects_bad_cache_and_requires_both_executables() {
+        let temp = TempDir::new("oneinstaller");
+        let jb = temp.0.join("jb");
+        fs::create_dir(&jb).unwrap();
+        fs::write(temp.0.join(INSTALLER_URL.rsplit('/').next().unwrap()), "corrupt").unwrap();
+        assert!(stage_oneinstaller(&temp.0, &jb, None).unwrap_err().contains("checksum"));
+        let app = temp.0.join("source.app");
+        fs::create_dir(&app).unwrap();
+        fs::write(app.join("Info.plist"), "metadata").unwrap();
+        for name in ["TrollStoreLite", "trollstorehelper"] {
+            assert!(stage_oneinstaller(&temp.0, &jb, Some(&app)).is_err());
+            fs::write(app.join(name), "binary").unwrap();
+            set_safe_mode(&app.join(name), 0o755, false);
+        }
+        stage_oneinstaller(&temp.0, &jb, Some(&app)).unwrap();
+        assert!(oneios_ios::is_executable(&jb.join("Applications/OneInstaller.app/trollstorehelper")));
+    }
+
     fn push_tar_entry(out: &mut Vec<u8>, name: &str, kind: u8, mode: u32, link: &str, payload: &[u8]) {
         if name.len() > 100 {
             let mut long_payload = name.as_bytes().to_vec();
@@ -1857,6 +1925,7 @@ mod tests {
         let progress = job::Progress::new("test extraction", "entries", 0);
         let report = extract_compressed_tar(&source, "cat", &[], &dest, false, Some(&progress)).unwrap();
         assert_eq!(report.files, 1);
+        assert!(!tmp_sibling(&source).exists());
         assert_eq!(progress.done(), 1);
         assert_eq!(fs::read(dest.join("file")).unwrap(), b"data");
     }

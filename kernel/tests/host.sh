@@ -111,6 +111,7 @@ for table in "$PINS_SOURCES" "$PINS_TOOLCHAIN"; do
   done
 done
 [[ $XNU_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail "XNU_COMMIT"
+[[ $AKS_COMMIT =~ ^[0-9a-f]{40}$ ]] || fail "AKS_COMMIT"
 ok "pins are full commits"
 
 # The series and profile checks are `oneios-tool kernel series-check` (kernel/tests/series-check.py until 2026-11-13),
@@ -546,7 +547,7 @@ if command -v "${CXX:-c++}" > /dev/null; then
   "$t/tee" || fail "keystore TEE: gate, capacity, scope, failure or timeout"
   rm -rf "$t"
   ok "keystore migration: selectors 34 and 93 validate requests and return empty replies"
-  ok "keystore selectors: 8/23/31/32/40/100/102/103/107/115/139, bag UUID v8, notify latch and async release"
+  ok "keystore selectors: hosted dispatch 100/102/103/139 and adapter hooks, bag UUID v8, notify latch and async release"
   ok "keystore TEE: stock boot stays off and KeyMint errors preserve guest output"
 else
   echo "skipped: keystore migration test (no C++ compiler)"
@@ -675,6 +676,9 @@ EOF
   "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_logic.c -o "$t/test_compat_logic" ||
     fail "compat logic: build"
   "$t/test_compat_logic" || fail "compat logic: tests"
+  "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_signin_retry.c -o "$t/test_signin_retry" ||
+    fail "sign-in retry limits: build"
+  "$t/test_signin_retry" || fail "sign-in retry limits: tests"
   # Vendored injected-compat policy helpers (launchd disabled.plist XML/bplist parser, FairPlay IOKit
   # tri-state classifier, process role classifiers, loopback main-thread/backoff policy).
   "${CC:-cc}" -std=c11 -O1 -g -Wall -Wextra $werror tools/sapd/compat/tests/test_compat_policy.c -o "$t/test_compat_policy" ||
@@ -881,4 +885,10 @@ if command -v "${CC:-cc}" > /dev/null; then
 else
   echo "skipped: 0129 test (no ${CC:-cc})"
 fi
+# On-device FairPlay stack: fpdec (with kernel-pager parity), the vendored iOSStore engine, and oneios-fairplayd.
+if [ "${FAIRPLAYD_HOST_TEST:-1}" = 1 ]; then
+  sh "$ROOT/userland/anisette/tests/host-test.sh" > /dev/null || fail "anisette/fairplay host tests (userland/anisette/tests/host-test.sh)"
+  ok "fpdec crypto/parity, oneios-fairplayd engine and daemon host tests"
+fi
+
 echo "all $pass tests passed"

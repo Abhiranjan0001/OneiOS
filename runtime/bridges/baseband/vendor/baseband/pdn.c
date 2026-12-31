@@ -14,7 +14,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101, ATTEMPTS = 3 };
+enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101, ATTEMPTS = 3, RELEASE_WAIT_S = 3600 };
 struct attach {
     int sub;
     bool mapped, sole;
@@ -27,9 +27,10 @@ struct br_pdn {
     pthread_t worker;
     struct br_pdn_net guest_net;
     char *scratch;
+    char fallback_apn[APN_SIZE];
     unsigned slot;
     struct attach by_slot[2];
-    bool radio, enabled, guest, stopping, busy, release_failed, slot_map_verified;
+    bool radio, enabled, guest, stopping, busy, release_failed, release_pending, slot_map_verified;
     int active_sub;
     unsigned active_slot;
     uint64_t epoch;
@@ -120,6 +121,30 @@ static bool remember_queried_apn(br_pdn *p, uint64_t epoch, int sub, const char 
     return current;
 }
 
+static void set_release_pending(br_pdn *p, bool on) {
+    pthread_mutex_lock(&p->mu);
+    p->release_pending = on;
+    pthread_cond_broadcast(&p->changed);
+    pthread_mutex_unlock(&p->mu);
+}
+
+// During a 2G call the network suspends packet data and the modem answers StopNetwork only when the call is
+// over (the S23 Ultra, 2026-12-30). Mux 8 stays ours until then; nothing is sent again. True: released.
+static bool late_release(br_pdn *p, qmi_client *c, uint16_t *err) {
+    fprintf(stderr, "pdn: StopNetwork not answered yet, waiting (a voice call suspends data)\n");
+    set_release_pending(p, true);
+    int rc = -ETIMEDOUT;
+    for (unsigned s = 0; rc == -ETIMEDOUT && s < RELEASE_WAIT_S; ++s) {
+        pthread_mutex_lock(&p->mu);
+        bool stop = p->stopping;
+        pthread_mutex_unlock(&p->mu);
+        if (stop) break;
+        rc = qmi_wds_stop_network_late(c, 1000, err);
+    }
+    set_release_pending(p, false);
+    return !rc;
+}
+
 static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
     for (unsigned attempt = 1; attempt <= ATTEMPTS; ++attempt) {
         if (cancelled(p, epoch, attempt == 1 ? 0 : 60)) return;
@@ -148,11 +173,15 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
             int query_rc = qmi_wds_get_lte_attach_apn(c, apn, sizeof apn, &query_error);
             if (query_rc) {
                 fprintf(stderr, "pdn: GetLTEAttachParameters rc=%d qmi=0x%04x\n", query_rc, query_error);
-                err = query_error;
-                goto release;
+                if (!p->fallback_apn[0]) {
+                    err = query_error;
+                    goto release;
+                }
+                selected_apn = p->fallback_apn;
+            } else {
+                if (!remember_queried_apn(p, epoch, a->sub, apn)) goto release;
+                selected_apn = apn;
             }
-            if (!remember_queried_apn(p, epoch, a->sub, apn)) goto release;
-            selected_apn = apn;
         }
         step = "StartNetwork";
         if (cancelled(p, epoch, 0) || qmi_wds_start_network(c, 0, selected_apn, 0, &handle, &err)) goto release;
@@ -179,7 +208,8 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
         br_pdn_net_restore(&net);
         // Even cancellation between StartNetwork and GetCurrentSettings,
         // or a failed setup, must stop the exact handle on its owning client.
-        bool failed = started && qmi_wds_stop_network(c, handle.handle, &err);
+        int stop_rc = started ? qmi_wds_stop_network(c, handle.handle, &err) : 0;
+        bool failed = stop_rc && (stop_rc != -ETIMEDOUT || !late_release(p, c, &err));
         qmi_client_close(c);
         if (failed) {
             fprintf(stderr, "pdn: StopNetwork failed (QMI 0x%04x), mux unavailable\n", err);
@@ -226,14 +256,16 @@ static void *pdn_thread(void *opaque) {
     return NULL;
 }
 
-br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot) {
+br_pdn *br_pdn_create_with_apn(const char *scratch, const char *fallback_apn, bool radio, bool enabled, unsigned slot) {
     if (!scratch || !*scratch || slot > 2) return NULL;
+    if (fallback_apn && !apn_bytes_valid((const uint8_t *)fallback_apn, strlen(fallback_apn))) return NULL;
     br_pdn *p = calloc(1, sizeof *p);
     if (!p) return NULL;
     p->radio = radio;
     p->enabled = enabled;
     p->slot = slot;
     p->active_sub = -1;
+    if (fallback_apn) memcpy(p->fallback_apn, fallback_apn, strlen(fallback_apn) + 1);
     p->scratch = strdup(scratch);
     if (!p->scratch || pthread_mutex_init(&p->mu, NULL)) goto fail;
     pthread_condattr_t attr;
@@ -250,6 +282,10 @@ fail:
     free(p->scratch);
     free(p);
     return NULL;
+}
+
+br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot) {
+    return br_pdn_create_with_apn(scratch, NULL, radio, enabled, slot);
 }
 
 void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary_slot, bool sole) {
@@ -338,11 +374,19 @@ void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot) {
 bool br_pdn_guest_start(br_pdn *p) {
     if (!p) return true;
     pthread_mutex_lock(&p->mu);
-    if (p->radio && p->enabled && !p->guest) {
+    bool taken = p->radio && p->enabled && !p->guest && !p->release_pending;
+    if (taken) {
         p->guest = true;
         advance(p);
     }
-    while (p->busy) pthread_cond_wait(&p->changed, &p->mu);
+    // The caller holds the proxy lock, so a release that waits for the end of a call must not block it:
+    // hanging up goes through the same proxy. The guest is refused and the host keeps the data session.
+    while (p->busy && !p->release_pending) pthread_cond_wait(&p->changed, &p->mu);
+    if (p->busy) {
+        if (taken) { p->guest = false; advance(p); }
+        pthread_mutex_unlock(&p->mu);
+        return false;
+    }
     bool ok = p->guest && p->radio && p->enabled && !p->release_failed && !p->stopping;
     pthread_mutex_unlock(&p->mu);
     return ok;

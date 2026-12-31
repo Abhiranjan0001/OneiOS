@@ -1,0 +1,252 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sat, 26 Dec 2026 05:48:23 -0800
+Subject: [PATCH] Read a pass's own colour once, not at each use
+
+A fragment function that uses a [[color(n)]] input several times fetched the
+attachment at each use. With METAL2VULKAN_FETCH_ONCE=1 a read is kept for the
+uses it dominates. The pixels are the same.
+
+Off by default. The choice is part of the device profile, so the two never
+share a cached translation.
+---
+ crates/metal2vulkan-runtime/src/device.rs     |  1 +
+ crates/metal2vulkan-runtime/src/floor.rs      | 17 +++++++++++++
+ .../src/tests/one_path.rs                     |  5 ++++
+ crates/metal2vulkan/src/device/derive.rs      |  1 +
+ crates/metal2vulkan/src/device/description.rs |  5 ++++
+ crates/metal2vulkan/src/device/profile.rs     |  3 +++
+ crates/metal2vulkan/src/lower/emit.rs         | 18 ++++++++++++++
+ .../metal2vulkan/src/lower/fragment/color.rs  | 12 +++++++++-
+ crates/metal2vulkan/src/lower/fragment/mod.rs |  3 +++
+ crates/metal2vulkan/src/lower/texture/slot.rs |  1 +
+ .../src/tests/engine_ordinary_textures.rs     | 24 +++++++++++++++++++
+ 11 files changed, 89 insertions(+), 1 deletion(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index c0e27b9c4fa5ac9006e2a3d0a93c16c291e1ec05..99c68e6966d666f875cfdab447f58e0c1cc127d2 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2552,6 +2552,7 @@ unsafe fn description(
+             // without the fragment interlock ([`floor::small`]).
+             description.unordered_raster_order_groups = floor::small();
+             description.ordinary_textures = floor::ordinary_textures();
++            description.fetch_once = floor::fetch_once();
+             description
+         })
+         .map_err(Error::translation)
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index c4487dc6f516f6b62045794d800a7a0774e09216..d5a0913180ca804124c1e920570b0413d197e2d4 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1085,6 +1085,23 @@ pub(crate) fn ordinary_textures() -> bool {
+     })
+ }
+ 
++/// OneiOS: whether a fragment function reads each `[[color(n)]]` input's attachment once, not at each
++/// use, for a device A/B, from `METAL2VULKAN_FETCH_ONCE=1` in the host's environment, read once
++/// (`DeviceDescription::fetch_once`). The pixels are the same. It is a field of the translator's
++/// device profile, whose fingerprint every cached translation and pipeline is keyed by.
++pub(crate) fn fetch_once() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let asked = std::env::var("METAL2VULKAN_FETCH_ONCE").unwrap_or_default();
++        let on = asked == "1";
++        if !asked.is_empty() {
++            let chose = if on { "on" } else { "unknown, read as unset: off" };
++            eprintln!("metal2vulkan: METAL2VULKAN_FETCH_ONCE={asked:?}: {chose}");
++        }
++        on
++    })
++}
++
+ /// OneiOS: counts a draw of a content with both kinds of `VkPipeline` under
+ /// [`ordinary_textures`], and says every 100,000 draws how many took which: a run whose draws
+ /// mostly take the general one gains nothing from the switch.
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index ac10c8d453ed7c3027fa86bdd00039bfbbad89e1..48a981a8c2d9ec0f957da8abcd524899e52ab73d 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -230,6 +230,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/floor.rs",
+         "let asked = std::env::var(\"METAL2VULKAN_PLAIN_TEXTURES\").unwrap_or_default();",
+     ),
++    // OneiOS: a device A/B the host asks for by name (floor.rs). It names no device.
++    (
++        "metal2vulkan-runtime/src/floor.rs",
++        "let asked = std::env::var(\"METAL2VULKAN_FETCH_ONCE\").unwrap_or_default();",
++    ),
+     // The registry of the `METAL2VULKAN_*` variables: tool paths, operational settings and
+     // diagnostics, never a translation's branch.
+     (
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index 1fb6b0578c5230c6f723c92ee35a42fcf8c7b313..c48548b7536618559288d570d23865d46df82aff 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -202,6 +202,7 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
+         unordered_raster_order: desc.unordered_raster_order_groups
+             && !has(VkFeature::FragmentShaderPixelInterlock),
+         ordinary_textures: desc.ordinary_textures,
++        fetch_once: desc.fetch_once,
+         barycentric: has(VkFeature::FragmentShaderBarycentric),
+         stencil_export: ext(VkExtension::ExtShaderStencilExport),
+         sample_rate_shading: has(VkFeature::SampleRateShading),
+diff --git a/crates/metal2vulkan/src/device/description.rs b/crates/metal2vulkan/src/device/description.rs
+index 054f830f64a5a284faa19fe29563c6d1ffa6a0c7..47d810a0cfc709e908c5348b21ab9f142ec79088 100644
+--- a/crates/metal2vulkan/src/device/description.rs
++++ b/crates/metal2vulkan/src/device/description.rs
+@@ -78,6 +78,10 @@ pub struct DeviceDescription {
+     /// choices differ.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub ordinary_textures: bool,
++    /// OneiOS: a fragment function reads a `[[color(n)]]` input's attachment once where one read
++    /// dominates the input's other uses. False (the default): at each use.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub fetch_once: bool,
+ }
+ 
+ /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
+@@ -126,6 +130,7 @@ impl DeviceDescription {
+             khr_format_feature_flags2: false,
+             unordered_raster_order_groups: false,
+             ordinary_textures: false,
++            fetch_once: false,
+             allocation: AllocationLimits::default(),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index 80da35c4b0200f6a27f957c332e827b430c85a80..0e87eb193572054d715e2cd55b31739d815c0bf7 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -655,6 +655,9 @@ pub struct FragmentCaps {
+     /// Not a Vulkan feature: the description's
+     /// [`ordinary_textures`](crate::device::DeviceDescription).
+     pub ordinary_textures: bool,
++    /// Not a Vulkan feature: the description's
++    /// [`fetch_once`](crate::device::DeviceDescription).
++    pub fetch_once: bool,
+     pub barycentric: bool,
+     pub stencil_export: bool,
+     pub sample_rate_shading: bool,
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 91c70cb0960c6c77d2aac1db38dc9fb2295e7bdd..8e31ec12baa79fac25ba3038c553d5decf97e62d 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -242,6 +242,8 @@ pub struct EmitCx<'a> {
+ /// (`dispatch::emit_entry`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Invariant {
++    /// The value of color input `[[color(n)]]` ([`EmitCx::color_input`]).
++    Color(u32),
+     Push(PushField),
+     /// A kernel's slot of the runtime's private arena, placed as a pointer to its words
+     /// ([`EmitCx::arena_slot`]), in the function's first block.
+@@ -723,6 +725,22 @@ impl<'a> EmitCx<'a> {
+         Ok(made)
+     }
+ 
++    /// The value of color input `color`, made by `make` where no read made before dominates here.
++    pub(crate) fn color_input(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        color: u32,
++        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<SValue>,
++    ) -> BResult<SValue> {
++        let key = Invariant::Color(color);
++        if let Some(value) = self.recall(fb, key) {
++            return Ok(value);
++        }
++        let value = make(self, fb)?;
++        self.remember(fb, key, value);
++        Ok(value)
++    }
++
+     /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
+     /// runtime sampler slot `sampler`, for sites of `lanes` plane lanes
+     /// (`lower::sampler::emit::pair_scaling`): made by `make` once, in the function's first block,
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 3ecbfa3d6ff021a16e59070fd94bc3e7a95f6c2e..301cbd6df46e7c44d1f7bf042afb111cbf636156 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -530,12 +530,22 @@ pub(crate) fn texture_decl(class: ImageHandleClass) -> ImageDecl {
+ 
+ /// The value of color input `c` in its lowered representation, at the invocation's sample for a
+ /// per-sample function: a read at each use (the use may sit in a construct whose values do not
+-/// dominate the rest of the block).
++/// dominate the rest of the block), or, under `FragmentPlan::fetch_once`, the value an earlier
++/// read left where it dominates this one ([`EmitCx::color_input`]): the parameter is one value for
++/// the whole call, and the function writes its attachment only as it returns.
+ pub(super) fn value(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     c: ColorInput,
+ ) -> BResult<SValue> {
++    match cx.plan.families.fragment.fetch_once {
++        true => cx.color_input(fb, c.color, |cx, fb| read(cx, fb, c)),
++        false => read(cx, fb, c),
++    }
++}
++
++/// [`value`]'s read.
++fn read(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: ColorInput) -> BResult<SValue> {
+     let texel = input_texel(cx, fb, c.color)?;
+     let texel = match c.codes {
+         Some(fields) => extended_unorm::fetched(fb, fields, texel)?,
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index 737648112fadd482ae42da6e141ea89605158265..1a29464d9ace207daeedbed67861cee7ba82faf0 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -161,6 +161,9 @@ impl FamilyStrategy for FragmentStrategy {
+ /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct FragmentPlan {
++    /// Whether a color input's read is kept for the uses it dominates ([`color::value`]): the
++    /// profile's `FragmentCaps::fetch_once`.
++    pub fetch_once: bool,
+     /// Each discard site's form, by instruction; filled by [`finish`].
+     pub discards: BTreeMap<InstId, DiscardForm>,
+     /// The non-quad subgroup operations before which a quad whose every invocation is discarded
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+index a2dd5e9932251d839183a4a0ce125766cf08f418..62eb5318e677665bcef00194d730665fc9b7175c 100644
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1223,6 +1223,7 @@ pub(crate) fn depth_comparison(cx: &mut SelectCx<'_>) {
+ /// queries, or whose faces it fetches, and contribute its descriptors and runtime facts.
+ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     cx.families.texture.check_occupancy = !cx.profile.fields().descriptors.null_descriptor;
++    cx.families.fragment.fetch_once = cx.profile.fields().fragment.fetch_once;
+     cx.families.texture.ordinary =
+         cx.stage == Stage::Fragment && cx.profile.fields().fragment.ordinary_textures;
+     let mut facts = Vec::new();
+diff --git a/crates/metal2vulkan/src/tests/engine_ordinary_textures.rs b/crates/metal2vulkan/src/tests/engine_ordinary_textures.rs
+index 6aefa421ee330aa70f7824838c069325985f2f93..edcc855ea8b7f3701f49271eee3fb9a29eca9bfe 100644
+--- a/crates/metal2vulkan/src/tests/engine_ordinary_textures.rs
++++ b/crates/metal2vulkan/src/tests/engine_ordinary_textures.rs
+@@ -68,3 +68,27 @@ fn a_fragment_functions_word_tests_wait_on_unusual_textures_where_the_consumer_a
+     assert_eq!((gates(&off), gates(&on)), (0, 1));
+     assert_eq!(valid, Ok(()));
+ }
++
++/// How many of `m`'s instructions `is` holds of, given each one's opcode and operands.
++fn instructions(m: &StageModule, is: impl Fn(u32, &[u32]) -> bool) -> usize {
++    let (mut at, mut n) = (5, 0);
++    while at < m.spirv.len() {
++        let len = ((m.spirv[at] >> 16) as usize).max(1);
++        n += usize::from(is(m.spirv[at] & 0xffff, &m.spirv[at + 1..at + len]));
++        at += len;
++    }
++    n
++}
++
++#[test]
++fn a_color_input_is_read_once_where_the_consumer_asks() {
++    let (Some((off, _)), Some((on, valid))) = (layer(|_| ()), layer(|d| d.fetch_once = true)) else {
++        return;
++    };
++    // `OpImageFetch` (95) and `OpImageRead` (98): the shader samples its texture, so each is the
++    // color input's.
++    let reads = |m: &StageModule| instructions(m, |op, _| op == 95 || op == 98);
++    assert_eq!(reads(&off), 2 * reads(&on), "two uses, one read");
++    assert!(reads(&on) > 0);
++    assert_eq!(valid, Ok(()));
++}

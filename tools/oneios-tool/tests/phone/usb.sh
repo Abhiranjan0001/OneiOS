@@ -131,7 +131,8 @@ SH
   # A replug after something unbound the gadget (no framework to bind it again).
   # Use a value without a final newline to check the watcher's EOF-with-data behavior.
   : > "$U/config/usb_gadget/g1/UDC"; printf 1 > "$U/sys/class/power_supply/usb/online"
-  wait_for 10 grep -qx "$CTRL" "$U/config/usb_gadget/g1/UDC" && grep -q "the gadget was unbound: UDC $CTRL written" "$U/usb.log" &&
+  # The watcher logs success after writing the node. Check both once the write is acknowledged.
+  wait_for 10 grep -Fq "the gadget was unbound: UDC $CTRL written" "$U/usb.log" && grep -Fxq "$CTRL" "$U/config/usb_gadget/g1/UDC" &&
     ok "usb watcher: a replug with the gadget unbound gets One UI's UDC back" || bad "usb watcher: the UDC" "$(tail -n 2 "$U/usb.log" | tr '\n' '|')"
   echo configured > "$U/sys/class/udc/$CTRL/state"
   # adb dropped from the gadget
@@ -146,7 +147,7 @@ SH
   echo 0 > "$U/sys/class/power_supply/usb/online"; echo "not attached" > "$U/sys/class/udc/$CTRL/state"
   p0=$(polls); wait_for 10 polls_past $((p0 + 2))
   echo 1 > "$U/sys/class/power_supply/usb/online"
-  wait_for 20 test "$(grep -c "re-armed" "$U/usb.log")" -ge 2
+  wait_for 20 grep -q "re-armed .*2 of 2 for this plug-in" "$U/usb.log"
   p0=$(polls); wait_for 20 polls_past $((p0 + 30))
   local n; n=$(grep -c "re-armed" "$U/usb.log")
   [ "$n" = 2 ] && grep -q "is 'not attached': re-armed (sys.usb.config none, then mtp,adb; 2 of 2 for this plug-in)" "$U/usb.log" &&

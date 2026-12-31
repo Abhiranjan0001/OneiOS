@@ -2,14 +2,14 @@
 //! `build gunyah host-mods` and `hugepage`: the host's kernel modules, for GKI 6.6 (the Galaxy S25), 6.1 and 6.12.
 //!
 //! Ported from Cris's build-host-mods.sh and build-gh-hugepage.sh (crisazas/OneOS 732c97e, Apache-2.0). The modules
-//! build in the pinned Android DDK container (docker), the only build of the GKI headers and clang. Outputs:
+//! use either a pinned DDK container or the corresponding pinned archives with --no-docker. Outputs:
 //!   out/gunyah/host/mods/{gunyah-host-share,gh-unmovable,udmabuf}-gki-<branch>.ko   (the session script insmods them)
 //!   out/gunyah/host/mods/gunyah-kvcalloc-gki-6.1.ko   (guest RAM above 2 GiB on 6.1)
 //!   out/gunyah/host/ksu/gh-hugepage-reserve/   the KernelSU module of the guest's 2 MiB page pool (the 6.6 build, and
 //!     the others as gh_hugepage_reserve-gki-<branch>.ko)
 //!     (`oneios_gunyah.sh --install-ksu-module` installs it to /data/adb/modules/gh-hugepage-reserve)
 
-use super::{checked, copy, need, patch_files, pin, sha256_file, Ctx, Result, DDKS};
+use super::{checked, copy, need, patch_files, pin, sha256_file, Ctx, ModuleBuilder, Result, DDKS};
 use oneios_common::job;
 use std::fs;
 use std::path::Path;
@@ -72,7 +72,7 @@ fn volume(from: &Path, to: &str, read_only: bool) -> String {
     format!("{}:{to}{}", from.display(), if read_only { ":ro" } else { "" })
 }
 
-pub(crate) fn host_mods(ctx: &Ctx) -> Result<()> {
+pub(super) fn host_mods(ctx: &Ctx, builder: ModuleBuilder) -> Result<()> {
     let src = ctx.out.join("src/gunyah_host_mod");
     super::fetch(&pin("gunyah_host_mod"), &src, &ctx.log("fetch-gunyah_host_mod"))?;
     super::git(&src, &["checkout", "-q", "--", "."])?;
@@ -84,6 +84,10 @@ pub(crate) fn host_mods(ctx: &Ctx) -> Result<()> {
     fs::create_dir_all(&out).map_err(|e| format!("{}: {e}", out.display()))?;
     for (gki, dir, source, module) in HOST_MODULES {
         let ddk = DDKS.iter().find(|d| d.gki == gki).ok_or_else(|| format!("no DDK for GKI {gki}"))?;
+        if builder == ModuleBuilder::Native {
+            super::ddk::build_module(ctx, ddk, &src.join(dir).join(source), module, &out.join(format!("{module}.ko")))?;
+            continue;
+        }
         job::step(&format!("{module}.ko ({} DDK)", ddk.kmi));
         crate::build_ikernel::logged(
             docker()
@@ -125,7 +129,7 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn hugepage(ctx: &Ctx) -> Result<()> {
+pub(super) fn hugepage(ctx: &Ctx, builder: ModuleBuilder) -> Result<()> {
     let src = ctx.out.join("src/gh-hugepage-reserve");
     super::fetch(&pin("gh-hugepage-reserve"), &src, &ctx.log("fetch-gh-hugepage-reserve"))?;
     let abi = src.join("abi");
@@ -140,6 +144,16 @@ pub(crate) fn hugepage(ctx: &Ctx) -> Result<()> {
     let ko_dir = work.join("ko");
     fs::create_dir_all(&ko_dir).map_err(|e| format!("{}: {e}", ko_dir.display()))?;
     for ddk in &DDKS {
+        if builder == ModuleBuilder::Native {
+            super::ddk::build_module(
+                ctx,
+                ddk,
+                &src.join("gh_hugepage_reserve.c"),
+                "gh_hugepage_reserve",
+                &ko_dir.join(format!("{}.ko", ddk.kmi)),
+            )?;
+            continue;
+        }
         job::step(&format!("gh_hugepage_reserve.ko ({} DDK)", ddk.kmi));
         let label = format!("gh_hugepage_reserve.ko for {}", ddk.gki);
         crate::build_ikernel::logged(
@@ -157,7 +171,9 @@ pub(crate) fn hugepage(ctx: &Ctx) -> Result<()> {
         )?;
         need(&ko_dir.join(format!("{}.ko", ddk.kmi)), "the DDK build")?;
     }
-    if abi.join("kapi_check.c").is_file() {
+    if builder == ModuleBuilder::Native {
+        super::kapi::build_kapi_check(ctx, &src, &work)?;
+    } else if abi.join("kapi_check.c").is_file() {
         job::step("kapi_check (Debian arm64)");
         crate::build_ikernel::logged(
             docker()

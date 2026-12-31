@@ -1,5 +1,35 @@
 # iDroid GPU patch inventory
 
+## Snapdragon S22 Ultra integration
+
+The [#633](https://github.com/akshaynexus/OneiOS/pull/633) changes use the December 26 pins below.
+Metal2Vulkan overlays 0010 through 0013 were adapted individually for the current texture decode,
+heap pipeline selection, raster ordering and device-specific driver table. Overlay 0004 uses the current
+`OverCopy.layout` test fixture. No upstream patches were removed. The resulting Metal2Vulkan tree
+is `b4f4a269e14a895b4d05ad88d1a657938a9ba3e0` and Mesa with Turnip patches 0012 and 0013 is
+`4c075deda0533a112553d1b7b62f1774613a007d`. The Android Reims library and Turnip driver built on Linux.
+The texture, colour input, attachment copy and driver selection host tests passed. No phone boot.
+
+## GPU compatibility at the December 26 iDroid update
+
+The [1a7bdada source lock](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/sources.lock)
+contains the [Reims and Metal2Vulkan rebase](https://github.com/tiann/iDroid/commit/4c043594).
+`oneios-tool build ikernel gpu --gpu-parts sources` applied each patch individually.
+Two clean replays on Linux produced the following Git trees, including Reims' Android preparation.
+
+| Source | iDroid + runtime + userland | After manifest | After local patches |
+| --- | --- | --- | --- |
+| [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a) | 55 + 28 + 3 | `96fc0d42ab49ac13ede4462e140056cbfbc02d3b` | `03b3a67efdb57f771353b12060b0bf53378758cc` |
+| [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a) | 92 + 34 + 8 | `496ed930ffbb046ab09e11b72f86a3b8c6606813` | `5e8aee7d9a5aba68dd7856e42114e368fc9061ae` |
+| [Mesa fe24cbae](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | 2 + 11 + 0 | `292df56e7017de2ffe70d610b6e437866d386b0f` | `b4dfe6e3684d71e3d604b9f07cc27a5652f7b5b6` |
+
+Unpatched libadrenotools at `8fae8ce254dfc1344527e05301e43f37dea2df80` produced
+`be9ea825da63c65c0ff1e412df1ee6cb155a17c6`. The separate PanVK checkout uses
+the OneiOS Mali profile. See [Metal overlay replacements](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md)
+and [Reims changes](../../runtime/ikernel-gpuhost/patches/reims-vgpu/README.md).
+The Android arm64 Reims check, 143 GPU host tests and the independent Reims wire
+header comparison passed on Linux. No phone boot.
+
 ## GPU compatibility at the December 21 iDroid update
 
 The [iDroid 40914818 lock](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/sources.lock)
@@ -180,6 +210,20 @@ whole wait set. A probe of an unsubmitted point with an expired deadline
 returns immediately. The native multi-wait path is unchanged. The 12-patch
 Mesa tree was `10c68ecf`. The Android driver built and 18 host checks
 covered deadlines, wakeups, pending work, native waits and device loss.
+
+[Turnip 0012](../../runtime/ikernel-gpuhost/patches/mesa/0012-turnip-count-written-colour-targets.patch)
+counts colour targets up to the last one a draw writes. iOS attaches two extra
+targets to nearly every full-screen pass and most draws write only the first;
+on the Adreno 730 each counted target costs fill rate even with an empty write
+mask. On SM-S908U1 the mean time of a heavy GPU job fell by 7 to 10%. It applies
+to every Turnip GPU and was run only on the Adreno 730.
+
+[Turnip 0013](../../runtime/ikernel-gpuhost/patches/mesa/0013-turnip-read-raw-tables-through-the-texture-unit.patch)
+sends reorderable fragment reads of raw addresses through buffer descriptors, so
+small Metal argument tables use the texture unit's cache. On SM-S908U1 the mean
+time of a heavy GPU job fell by another 6 to 7%, and by about 11% on the lock
+screen. It is on by default for the Adreno 730 only; `TU_RAW_WINDOWS=1` or `=0`
+overrides that on any A7xx.
 
 On December 15 the two builds matched on all four trees. Repeating source preparation with
 `--src "$PWD/external/ikernel-oneios"` also matched. The patched trees were `e53d5850`

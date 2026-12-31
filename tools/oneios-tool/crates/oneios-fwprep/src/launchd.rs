@@ -14,9 +14,9 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 mod oneios_daemons;
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v32\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v31\n";
-const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v32-noapp\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v35\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v34\n";
+const LAUNCHD_PRUNE_NOAPP_VERSION: &[u8] = b"p1-2-v35-noapp\n";
 
 // Daemons backed by the App cryptex (141-08824-252.dmg). When a root lacks
 // private/preboot/Cryptexes/App, /System/Cryptexes/App dangles: launchd spawns
@@ -86,7 +86,17 @@ const SIRI_SERVICES: &[&str] = &[
     "com.apple.modelcatalogd",
     "com.apple.modelmanagerd",
 ];
+// Find My items (AirTags / Find My network) and device location services, plus iCloud Bluetooth
+// MagicPairing (AirPods / AudioAccessoryServices / HearingModeService). Kept strictly on demand
+// with no eager triggers so they spawn only when Find My, bluetoothd, sharingd, or Settings ask.
+const FINDMYLOCATED: &str = "com.apple.findmy.findmylocated";
+const FINDMYDEVICED: &str = "com.apple.icloud.findmydeviced";
+const SEARCHPARTYD: &str = "com.apple.icloud.searchpartyd";
+const CLOUDPAIRD: &str = "com.apple.cloudpaird";
+// Fitness waits for its first availability query to com.apple.seymour before drawing the home screen.
+const FITCORE: &str = "com.apple.fitcore";
 const RESTORE_ONCE: &[&str] = &[
+    FITCORE,
     "com.apple.deviceconfigurationd",
     "com.apple.DeviceConfigurationAgent",
     RAPPORTD,
@@ -104,6 +114,10 @@ const RESTORE_ONCE: &[&str] = &[
     CDPD,
     MOBILE_SOFTWARE_UPDATED,
     CORESPEECHD,
+    FINDMYLOCATED,
+    FINDMYDEVICED,
+    SEARCHPARTYD,
+    CLOUDPAIRD,
 ];
 const PASSD: &str = "com.apple.passd";
 const FINANCED: &str = "com.apple.financed";
@@ -152,7 +166,11 @@ fn native_on_demand_services() -> Vec<&'static str> {
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
-const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD];
+const IMAGENT: &str = "com.apple.imagent";
+const STATUSKIT: &str = "com.apple.StatusKitAgent";
+const CMFSYNC: &str = "com.apple.cmfsyncagent";
+const CELLULAR_DISABLED_LABELS: &[&str] =
+    &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD, IMAGENT, STATUSKIT, CMFSYNC];
 
 // Crash-looping SEP/APFS daemons, Apple Intelligence daemons (no Apple Neural Engine on Android),
 // and auxiliary symptomsd telemetry helpers (core com.apple.symptomsd remains on demand for Storefront).
@@ -199,10 +217,8 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.nanotimekitcompaniond",
     "com.apple.watchpresenced",
     "com.apple.visioncompaniond",
-    // Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): heard
-    // talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird, pruned below, which
-    // without Bluetooth spins itself), reconnecting without pause while it is missing, and holds
-    // launchd and itself busy and the interface stalled.
+    // Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): keep heard
+    // disabled until explicitly needed so it does not spin polling absent hearing-aid audio routes.
     "com.apple.accessibility.heard",
     // Hardware / firmware / accessory / UWB / NFC / camera ISP updaters absent on Android.
     "com.apple.iomfb_bics_daemon",
@@ -274,7 +290,6 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.spotlightknowledged.updater",
     "com.apple.parsecd",
     "com.apple.triald",
-    "com.apple.fitcore",
     "com.apple.fitcore.session",
     "com.apple.activityawardsd",
     "com.apple.activitysharingd",
@@ -292,10 +307,10 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     CALLSERVICESD,
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
-    "com.apple.imagent",
-    "com.apple.StatusKitAgent",
+    IMAGENT,
+    STATUSKIT,
     "com.apple.sociallayerd",
-    "com.apple.cmfsyncagent",
+    CMFSYNC,
     // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
     "com.apple.backupd",
     "com.apple.ind",
@@ -306,17 +321,14 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.gamepolicyd",
     "com.apple.seserviced",
     "com.apple.frauddefensed",
-    // Routine / Find My / Maps Push.
+    // Routine / Maps Push (Find My daemons are restored on demand via RESTORE_ONCE).
     "com.apple.routined",
     "com.apple.Maps.mapspushd",
-    "com.apple.findmy.findmylocated",
-    "com.apple.icloud.findmydeviced",
-    "com.apple.icloud.searchpartyd",
     // Screen Time / Family Controls / MDM / Device Configuration.
     "com.apple.UsageTrackingAgent",
     "com.apple.appmanagedfeaturesd",
-    // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-    "com.apple.cloudpaird",
+    // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers
+    // (com.apple.cloudpaird is restored on demand via RESTORE_ONCE for AirPods / MagicPairing).
     "com.apple.coreservices.useractivityd",
     "com.apple.carkitd",
     "com.apple.MobileInternetSharing",
@@ -489,6 +501,12 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                     LAUNCHD_PRUNE_VERSION
                         | LAUNCHD_PRUNE_NOAPP_VERSION
                         | LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v34-noapp\n"
+                        | b"p1-2-v33\n"
+                        | b"p1-2-v33-noapp\n"
+                        | b"p1-2-v32\n"
+                        | b"p1-2-v32-noapp\n"
+                        | b"p1-2-v31\n"
                         | b"p1-2-v31-noapp\n"
                         | b"p1-2-v30\n"
                         | b"p1-2-v30-noapp\n"
@@ -580,16 +598,37 @@ pub fn sync_ikernel_daemons(root: &Path, native_cellular: bool) -> Result<()> {
 
     // A root prepared by fwprep may have had these job definitions pruned from its cache.
     restore_pruned_jobs(root, native_cellular)?;
-    if !native_cellular {
-        return Ok(());
+    if native_cellular {
+        sync_cellular_overrides(root, true)?;
     }
-    let path = db.join("disabled.plist");
-    let mut disabled =
-        unmarshal(&read_file(&path)?)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
-    for label in CELLULAR_DISABLED_LABELS {
-        disabled.remove(label);
-    }
-    write_file_atomic(path, &marshal_xml_indent(&Value::Dictionary(disabled))?)
+    Ok(())
+}
+
+/// Update only the radio jobs on a stopped guest. The caller checks the parent
+/// directories, including when a firmware upgrade has just replaced Data.
+pub fn sync_cellular_overrides(root: &Path, enabled: bool) -> Result<()> {
+    let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+    crate::data::update_preference(path, 0o644, |old| {
+        let mut disabled = match old {
+            Some(raw) => {
+                unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?
+            }
+            None => Dictionary::new(),
+        };
+        let mut changed = false;
+        for &label in CELLULAR_DISABLED_LABELS {
+            if enabled {
+                changed |= disabled.remove(label).is_some();
+            } else if disabled.get(label) != Some(&b(true)) {
+                disabled.insert(label.into(), b(true));
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(None);
+        }
+        marshal_xml_indent(&Value::Dictionary(disabled)).map(Some)
+    })
 }
 
 // Older fwprep removed the job and wrote a true override. Clear that override only
@@ -665,11 +704,24 @@ pub fn restore_pruned_jobs(root: &Path, native_cellular: bool) -> Result<()> {
                 continue;
             }
             if label == FAIRPLAYD {
-                if let Some(existing) = jobs.get(&key).and_then(Value::as_dictionary) {
-                    if generated_h2_job(existing, spec) && !explicit_h2_enable(root)? {
-                        jobs.remove(&key);
-                        changed = true;
+                let h2_state = h2_disabled_state(root)?;
+                let explicit_enabled = h2_state == Some(false);
+                let explicit_disabled = h2_state == Some(true);
+                let stock_before = spec.clone();
+                if let Some(existing) = jobs.get_mut(&key).and_then(Value::as_dictionary_mut) {
+                    let generated = generated_h2_job(existing, spec) || *existing == stock_before;
+                    if generated && stock_h2_job(existing) && !explicit_enabled && !explicit_disabled {
+                        let before = existing.clone();
+                        make_on_demand(existing, false);
+                        if existing.get("_ExponentialThrottling").and_then(Value::as_boolean) == Some(true) {
+                            existing.remove("_ExponentialThrottling");
+                        }
+                        changed |= *existing != before;
                     }
+                } else if !jobs.contains_key(&key) && !explicit_disabled {
+                    make_on_demand(spec, false);
+                    jobs.insert(key, job);
+                    changed = true;
                 }
                 continue;
             }
@@ -730,12 +782,19 @@ pub(crate) fn make_on_demand(job: &mut Dictionary, watch: bool) {
     if job.get("Label").and_then(Value::as_string) == Some("com.apple.symptomsd") {
         job.remove("WatchPaths");
     }
+    if job.get("Label").and_then(Value::as_string) == Some(FITCORE) {
+        // Registration with apsd would wake FitCore at every boot after the first use.
+        if let Some(services) = job.get_mut("MachServices").and_then(Value::as_dictionary_mut) {
+            services.remove("com.apple.aps.seymour");
+        }
+    }
     store_events::prune(job, watch);
 }
 
-// On native 24B156 the H2 program exits immediately, leaving clients waiting
-// for a Mach listener. Restore the pre-v24 policy only for our own two
-// generated configurations. Leave local replacements and overrides alone.
+// On native iKernel the H2 job must stay in the launchd cache so its Mach
+// services are registered for AMS/Music. The injected liboneios-fairplay.dylib
+// companion handles an early H2 exit; keep the job on demand. Local
+// replacements and an explicit disabled.plist disable are left alone.
 fn stock_h2_job(job: &Dictionary) -> bool {
     job.get("Label").and_then(Value::as_string) == Some(FAIRPLAYD)
         && job.get("Program").and_then(Value::as_string) == Some("/usr/sbin/fairplayd.H2")
@@ -760,15 +819,15 @@ fn generated_h2_job(current: &Dictionary, original: &mut Dictionary) -> bool {
     current == original
 }
 
-fn explicit_h2_enable(root: &Path) -> Result<bool> {
+fn h2_disabled_state(root: &Path) -> Result<Option<bool>> {
     let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
     let raw = match read_file(path) {
         Ok(raw) => raw,
-        Err(e) if e.is_not_exist() => return Ok(false),
+        Err(e) if e.is_not_exist() => return Ok(None),
         Err(e) => return Err(e),
     };
     let flags = unmarshal(&raw)?.into_dictionary().ok_or_else(|| errorf!("disabled.plist has no dictionary"))?;
-    Ok(flags.get(FAIRPLAYD).and_then(Value::as_boolean) == Some(false))
+    Ok(flags.get(FAIRPLAYD).and_then(Value::as_boolean))
 }
 
 // The native iPhone has a single Data volume. registry.rs deliberately omits
@@ -809,9 +868,7 @@ pub fn prune_launchd_doc_with(doc: &mut Dictionary, watch: bool, app_cryptex: bo
             {
                 continue;
             }
-            if disabled.contains(label)
-                || (!watch && stock_h2_job(job))
-                || (!watch && !app_cryptex && job_program(job).starts_with(APP_CRYPTEX_PREFIX))
+            if disabled.contains(label) || (!watch && !app_cryptex && job_program(job).starts_with(APP_CRYPTEX_PREFIX))
             {
                 remove.push(key.clone());
                 continue;
@@ -1028,6 +1085,9 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
         crate::cache::refresh_mac_cache_patches(root)?;
         crate::macos::ensure_mac_guest_jobs(root)?;
         crate::macos::ensure_mac_display_override(root)?;
+        if let Err(err) = crate::macos::ensure_mac_home_directories(root) {
+            eprintln!("fwprep: cannot prepare macOS home directories: {err}");
+        }
         if let Err(err) = crate::macos::enable_mac_apps(root) {
             eprintln!("fwprep: cannot enable macOS Apps: {err}");
         }
@@ -1050,9 +1110,12 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
     }
     crate::data::disable_daemons(&root.join("private/var/db/com.apple.xpc.launchd"), watch)?;
     prune_launchd_cache(root)?;
-    crate::cache::refresh_watch_cache_patches(root)?;
-    if !watch {
+    if watch {
+        crate::cache::refresh_watch_cache_patches(root)?;
+    } else {
+        crate::cache::refresh_d27_cache_patches(root)?;
         crate::data::seed_screen_recording(root);
+        crate::data::seed_single_home_press(root);
         if let Err(err) = crate::data::seed_managed_global_prefs(root, false) {
             eprintln!("fwprep: cannot set managed global preferences: {err}");
         }
@@ -1060,7 +1123,9 @@ pub fn job_cmd(args: &[String]) -> Result<()> {
             eprintln!("fwprep: cannot refresh Wi-Fi service: {err}");
         }
     }
-    ensure_own_jobs(root)
+    ensure_own_jobs(root)?;
+    crate::data::container_db::quarantine_zeroed_databases(root);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1316,6 +1381,14 @@ mod tests {
     }
 
     #[test]
+    fn fitness_restores_seymour_without_push_wake_or_session_job() {
+        for stamp in [b"p1-2-v32\n".as_slice(), b"p1-2-v32-noapp\n", b"p1-2-v31\n"] {
+            check_on_demand_migration(FITCORE, "com.apple.seymour", stamp);
+        }
+        assert!(disabled_labels(false).contains(&"com.apple.fitcore.session"));
+    }
+
+    #[test]
     fn stock_listeners_are_on_demand_and_respect_later_disables() {
         for (label, service) in [
             (RAPPORTD, "com.apple.PairingManager"),
@@ -1458,7 +1531,7 @@ mod tests {
     }
 
     #[test]
-    fn only_generated_h2_jobs_are_removed_on_upgrade() {
+    fn fairplayd_h2_stays_on_demand_and_respects_explicit_disable() {
         const KEY: &str = "/System/Library/LaunchDaemons/com.apple.fairplayd.H2.plist";
         const RETRY: &str = "_ExponentialThrottling";
         let v24 = dict([
@@ -1470,7 +1543,8 @@ mod tests {
         stock.as_dictionary_mut().unwrap().insert("KeepAlive".into(), b(true));
         let mut v25 = v24.clone();
         v25.as_dictionary_mut().unwrap().insert(RETRY.into(), b(true));
-        let expected = dict([("LaunchDaemons", dict([]))]);
+        let expected_job = v24.clone();
+        let expected = dict([("LaunchDaemons", dict([(KEY, expected_job.clone())]))]);
         let document = |job| dict([("LaunchDaemons", dict([(KEY, job)]))]);
         let original = document(stock);
         let mut fresh = original.as_dictionary().unwrap().clone();
@@ -1481,7 +1555,9 @@ mod tests {
         let dir = TempDir::new();
         let root = dir.path();
         let xpc = root.join("System/Library/xpc");
+        let db = root.join("private/var/db/com.apple.xpc.launchd");
         fs::create_dir_all(&xpc).unwrap();
+        fs::create_dir_all(&db).unwrap();
         let cache = xpc.join("launchd.plist");
         write_plist(xpc.join("launchd.plist.orig"), &original).unwrap();
         for (version, job) in [(24, &v24), (25, &v25)] {
@@ -1508,13 +1584,30 @@ mod tests {
             restore_pruned_jobs(root, true).unwrap();
             assert_eq!(fs::read(&cache).unwrap(), before, "changed custom {key}");
         }
-        let db = root.join("private/var/db/com.apple.xpc.launchd");
-        fs::create_dir_all(&db).unwrap();
-        write_plist(db.join("disabled.plist"), &dict([(FAIRPLAYD, b(false))])).unwrap();
+
         write_plist(&cache, &document(v25)).unwrap();
+        write_plist(db.join("disabled.plist"), &dict([(FAIRPLAYD, b(false))])).unwrap();
         let before = fs::read(&cache).unwrap();
         restore_pruned_jobs(root, false).unwrap();
-        assert_eq!(fs::read(&cache).unwrap(), before);
+        assert_eq!(fs::read(&cache).unwrap(), before, "explicitly enabled H2 must keep its shape");
+
+        write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+        write_plist(db.join("disabled.plist"), &dict([(FAIRPLAYD, b(true))])).unwrap();
+        restore_pruned_jobs(root, false).unwrap();
+        assert_eq!(
+            parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(),
+            dict([("LaunchDaemons", dict([]))]).as_dictionary().unwrap().clone(),
+            "explicitly disabled H2 must not be restored"
+        );
+
+        write_plist(&cache, &dict([("LaunchDaemons", dict([]))])).unwrap();
+        write_plist(db.join("disabled.plist"), &dict([])).unwrap();
+        restore_pruned_jobs(root, false).unwrap();
+        assert_eq!(
+            parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap(),
+            expected.as_dictionary().unwrap().clone(),
+            "missing H2 is restored on demand"
+        );
     }
 
     #[test]
@@ -1629,12 +1722,19 @@ mod tests {
         if label == "com.apple.symptomsd" {
             spec.insert("WatchPaths".into(), strs(&["/test"]));
         }
+        if label == FITCORE {
+            spec.get_mut("MachServices")
+                .unwrap()
+                .as_dictionary_mut()
+                .unwrap()
+                .insert("com.apple.aps.seymour".into(), b(true));
+        }
         let stock = dict([("LaunchDaemons", dict([(job, eager)]))]);
         let mut fresh = stock.as_dictionary().unwrap().clone();
         prune_launchd_doc(&mut fresh);
         assert_eq!(fresh["LaunchDaemons"].as_dictionary().unwrap().get(job), Some(&expected));
         assert!(!disabled_labels(false).contains(&label));
-        assert!(disabled_labels(false).contains(&"com.apple.cloudpaird"));
+        assert!(disabled_labels(false).contains(&"com.apple.accessibility.heard"));
         let mut watch = stock.as_dictionary().unwrap().clone();
         prune_launchd_doc_for(&mut watch, true);
         assert!(!watch["LaunchDaemons"].as_dictionary().unwrap().contains_key(job));
@@ -1671,6 +1771,19 @@ mod tests {
             sync_ikernel_daemons(root, sync.unwrap_or(false)).unwrap();
             let after_sync = unmarshal(&fs::read(disabled).unwrap()).unwrap().into_dictionary().unwrap();
             assert_eq!(after_sync.get(label), Some(&b(true)));
+        }
+    }
+
+    #[test]
+    fn findmy_and_cloudpaird_are_on_demand_on_fresh_and_migrated_iphone_roots() {
+        for (label, service) in [
+            (FINDMYLOCATED, "com.apple.findmy.findmylocate.locationservice"),
+            (FINDMYDEVICED, "com.apple.icloud.findmydeviced"),
+            (SEARCHPARTYD, "com.apple.icloud.searchpartyd.beaconmanager"),
+            (CLOUDPAIRD, "com.apple.BTServer.cloudpairing"),
+        ] {
+            check_on_demand_migration(label, service, b"p1-2-v33\n");
+            assert!(disabled_labels(true).contains(&label));
         }
     }
 
@@ -1738,6 +1851,29 @@ mod tests {
     }
 
     #[test]
+    fn cellular_refresh_only_changes_radio_overrides_and_rejects_damaged_data() {
+        let dir = TempDir::new();
+        let root = dir.path();
+        let path = root.join("private/var/db/com.apple.xpc.launchd/disabled.plist");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        sync_cellular_overrides(root, true).unwrap();
+        assert!(!path.exists());
+        let keep = dict([("com.apple.DumpPanic", b(false)), ("com.example.user-disabled", b(true))]);
+        write_plist(&path, &keep).unwrap();
+        for enabled in [false, false, true, true] {
+            sync_cellular_overrides(root, enabled).unwrap();
+            let mut actual = unmarshal(&fs::read(&path).unwrap()).unwrap().into_dictionary().unwrap();
+            for &label in CELLULAR_DISABLED_LABELS {
+                assert_eq!(actual.remove(label), (!enabled).then_some(b(true)));
+            }
+            assert_eq!(Value::Dictionary(actual), keep);
+        }
+        fs::write(&path, b"damaged").unwrap();
+        assert!(sync_cellular_overrides(root, true).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"damaged");
+    }
+
+    #[test]
     fn test_sync_ikernel_daemons_toggles_cellular_and_restores_pruned_jobs() {
         let dir = TempDir::new();
         let root = dir.path();
@@ -1753,6 +1889,9 @@ mod tests {
                 ("cellular.plist", dict([("Label", s(COMMCENTER)), ("RunAtLoad", b(true))])),
                 ("noncellular.plist", dict([("Label", s(COMMCENTER))])),
                 ("helper.plist", dict([("Label", s(COMMCENTER_MOBILE_HELPER))])),
+                ("imagent.plist", dict([("Label", s(IMAGENT)), ("RunAtLoad", b(true))])),
+                ("statuskit.plist", dict([("Label", s(STATUSKIT)), ("RunAtLoad", b(true))])),
+                ("cmfsync.plist", dict([("Label", s(CMFSYNC)), ("RunAtLoad", b(true))])),
                 (
                     "calls.plist",
                     dict([
@@ -1786,7 +1925,10 @@ mod tests {
         }
         let cache = parse_launchd_doc(&fs::read(&cache).unwrap()).unwrap();
         let jobs = cache["LaunchDaemons"].as_dictionary().unwrap();
-        assert_eq!(jobs.len(), 4);
+        assert_eq!(jobs.len(), 7);
+        for name in ["imagent.plist", "statuskit.plist", "cmfsync.plist"] {
+            assert_eq!(jobs[name], stock.as_dictionary().unwrap()["LaunchDaemons"].as_dictionary().unwrap()[name]);
+        }
         assert_eq!(
             jobs["calls.plist"],
             dict([("Label", s(CALLSERVICESD)), ("MachServices", dict([("com.apple.callkit.service", b(true))]))])

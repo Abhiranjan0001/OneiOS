@@ -1,12 +1,14 @@
 # Reims overlays for Android
 
-[iDroid PR 4215](https://github.com/tiann/iDroid/pull/4215) pins
-[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1).
-The GPU builder enables Linux configuration sites for Android, applies all 56 patches
-in [iDroid manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/reims-vgpu/series),
-then the 25 numbered patches here, then the three
+[iDroid PR 4631](https://github.com/tiann/iDroid/pull/4631) pins
+[Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a).
+The GPU builder enables Linux configuration sites for Android, applies all 55 patches
+in [iDroid manifest order](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/reims-vgpu/series),
+then the 28 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
-The gaps in the numbering keep earlier patch references stable.
+The gaps in the numbering keep earlier patch references stable. The [December 26 replay](../../../../docs/port-handoff/gpu-patches.md)
+keeps the local queue policy and precompile budgets. Warm-up waits on Reims' shared idle
+condition and supplies the library marker sequence when replaying shader dependencies.
 
 [0029](0029-android-require-hardware-metal.patch) handles automatic profiles with
 `ONEIOS_REQUIRE_METAL=1`. Reims filters Vulkan candidates before selecting a

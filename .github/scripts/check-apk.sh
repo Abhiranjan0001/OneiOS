@@ -2,6 +2,8 @@
 # The OneOS APK that a OneiOS release carries holds no package set, no image and no firmware: nothing of Apple's,
 # Samsung's, Google's or OPPO's (docs/releases.md, "What is never in a release").
 #   .github/scripts/check-apk.sh APK PACKAGES_DIR
+# ONEIOS_REQUIRE_SETUP=1 requires the full edition's verified assets/oneios/jb.tgz.
+# ONEIOS_SKIP_JAILBREAK=1 refuses that asset even if a previous build left its manifest.
 # JOBS limits parallel content scans (default: available CPUs). Reports stay in entry order on each stream.
 # PACKAGES_DIR is the fork's app-android/packages: its <set>.sha256 lists name every file of every Android package
 # set (the OEM files: jars, apks, images, Samsung's camera tar). The build packs them only with
@@ -29,6 +31,10 @@ cat "${sets[@]}" | awk '!/^#/ && NF == 2 && $2 != "OneOSGuest.apk" { print $1 }'
 [ -s "$W/set-hashes" ] || { echo "check-apk: the set lists in $packages name no file" >&2; exit 2; }
 mkdir "$W/x"
 unzip -q "$apk" -d "$W/x"
+if [ "${ONEIOS_REQUIRE_SETUP:-}" = 1 ] && [ ! -s "$W/x/assets/oneios/jb.tgz" ]; then
+  echo "check-apk: required rootless setup is missing" >&2
+  exit 3
+fi
 # sha256 -> "name (list)" from the APK's own lists
 : > "$W/names"
 for l in "$W"/x/assets/oneos/sets/*.sha256; do
@@ -39,6 +45,12 @@ max=$((64 * 1024 * 1024))
 # Audited app resource: the current OneOS model-card pictures (66 PNG/WebP files), not a package archive.
 # Pin the exact bytes; re-audit and update this digest if the upstream asset changes.
 safe_devpics_sha256=8fc2c066c9a92862e1c1fad73ca1849144e824be44ecfecbbdecfb76d4b6b03c
+# Trust only the exact bootstrap produced alongside this APK, never a manifest from inside it.
+setup_manifest="$(dirname "$0")/../../out/ikernel-cache/jailbreak/manifest.txt"
+setup_sha256=
+if [ -f "$setup_manifest" ] && [ "${ONEIOS_SKIP_JAILBREAK:-}" != 1 ]; then
+  setup_sha256=$(sed -n 's/^archive_sha256=//p' "$setup_manifest")
+fi
 bad=0
 refuse() {
   local message="check-apk: refused $1: $2"
@@ -66,7 +78,11 @@ name_rule() { # <entry> <lower-case name> <SHA-256>
       if [ "$1" != "assets/oneos/files/$safe_devpics_sha256" ] || [ "$3" != "$safe_devpics_sha256" ]; then
         refuse "$1" "an unrecognized device-picture archive ($2)"
       fi ;;
-    *.apex|*.capex|*.odex|*.vdex|*.oat|*.tar|*.tar.*)
+    jb.tgz)
+      if [ "$1" != assets/oneios/jb.tgz ] || [ "$3" != "$setup_sha256" ]; then
+        refuse "$1" "unrecognized OneiOS setup archive"
+      fi ;;
+    *.apex|*.capex|*.odex|*.vdex|*.oat|*.tar|*.tar.*|*.tgz)
       refuse "$1" "a system image's file or a package-set archive ($2)" ;;
   esac
 }

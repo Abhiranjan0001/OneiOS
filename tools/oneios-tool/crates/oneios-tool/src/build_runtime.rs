@@ -36,7 +36,21 @@ fn setting(name: &str) -> Option<OsString> {
 }
 
 fn checked(command: &mut Command) -> io::Result<()> {
-    let status = command.status().map_err(|err| {
+    let status = if let Some(stage) = oneios_common::progress::active_stage() {
+        oneios_common::progress::run_command_with_stage(command, &stage, true)
+    } else if !oneios_common::progress::is_cli_suppressed() {
+        let task = oneios_common::progress::TaskProgress::new(command.get_program().to_string_lossy().into_owned());
+        let res = oneios_common::progress::run_command_with_progress(command, &task, true);
+        match &res {
+            Ok(s) if s.success() => task.finish(),
+            Ok(s) => task.fail(format!("exited with {s}")),
+            Err(e) => task.fail(e.to_string()),
+        }
+        res
+    } else {
+        command.status()
+    }
+    .map_err(|err| {
         io::Error::new(err.kind(), format!("could not start {}: {err}", command.get_program().to_string_lossy()))
     })?;
     if status.success() {
@@ -298,6 +312,11 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
         }
         Ok::<_, io::Error>(())
     };
+    let stage_guard = oneios_common::progress::stage_pipeline(
+        "Build Android runtime",
+        &["Compile runtime binaries", "Stage runtime & display assets", "Verify ELF binaries"],
+    );
+    stage_guard.enter_stage(0);
     let jobs = jobs();
     if let Some(display) = &display {
         if jobs == 1 {
@@ -327,6 +346,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
         compile_dynamic(jobs)?;
     }
 
+    stage_guard.enter_stage(1);
     fs::create_dir_all(stage.join("bin"))?;
     if component == Component::All {
         build.stage(&static_dir, &stage, STATIC)?;
@@ -363,6 +383,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
     if with_ikernel {
         crate::build_ikernel::stage_runtime(&root, &stage).map_err(io::Error::other)?;
     }
+    stage_guard.enter_stage(2);
     let output = stage.join(match component {
         Component::Gunyah => "bin/oneios-gunyah",
         Component::Display => "bin/oneios-display",
@@ -371,6 +392,7 @@ fn runtime(stage: &Path, component: Component, require_gunyah: bool, with_ikerne
     let check = if component == Component::Gunyah { &output } else { &stage };
     checked(build.command(build.runtime.join("package/elf-check.sh")).arg(check))?;
     println!("build: {} ({} bytes)", output.display(), output.metadata()?.len());
+    stage_guard.finish();
     Ok(())
 }
 

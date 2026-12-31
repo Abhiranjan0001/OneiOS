@@ -28,6 +28,7 @@ enum Value {
     I32(i64),
     I64(i64),
     Timeval(timeval32x),
+    ClockInfo([i32; 5]),
 }
 
 type Getter = fn() -> Value;
@@ -172,6 +173,19 @@ const fn oid(v: &[c_int]) -> [c_int; 4] {
     o
 }
 
+fn has_cap(vector: libc::c_ulong, bit: u64) -> i64 {
+    // Test hosts have different auxiliary vector bit assignments.
+    i64::from(cfg!(target_arch = "aarch64") && unsafe { libc::getauxval(vector) } as u64 & bit != 0)
+}
+
+// Expose the policy actually selected for launchd. A marker left on disk
+// after an explicit opt-out must not reactivate the guest installer.
+static BOOT_JAILBREAK: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_boot_jailbreak(enabled: bool) {
+    BOOT_JAILBREAK.store(enabled, Ordering::Release);
+}
+
 static kEntries: &[Entry] = &[
     e!("kern.ostype", [1, 1], || str(c"Darwin")),
     e!("kern.osrelease", [1, 2], || str(c"27.2.0")),
@@ -190,6 +204,8 @@ static kEntries: &[Entry] = &[
     e!("kern.securelevel", [1, 9], || i32(0)),
     e!("kern.hostname", [1, 10], || str(if loader::is_macos() { c"Mac" } else { id().hostname() })),
     e!("kern.hostid", [1, 11], || i32(0)),
+    // hz, tick (us), tickadj, stathz and profhz are Darwin constants.
+    e!("kern.clockrate", [1, 12], || Value::ClockInfo([100, 10000, 0, 100, 100])),
     e!("kern.boottime", [1, 21], || {
         let us = crate::commpage::boot_wall_us();
         Value::Timeval(timeval32x { sec: (us / 1_000_000) as i64, usec: (us % 1_000_000) as i32, pad: 0 })
@@ -241,7 +257,20 @@ static kEntries: &[Entry] = &[
     e!("kern.exclaves_relaxed_requirements", [0], || i32(1)),
     e!("kern.initproc_spawned", [0], || i32(1)),
     e!("kern.minimalboot", [0], || i32(0)),
-    e!("kern.bootargs", [0], || str(c"")),
+    e!("kern.bootargs", [0], || {
+        // The shared NativeMetal bundle's BacklightMode.inc forces legacy brightness
+        // transactions for hosted XNU. On iKernel that skips handleCAWindowServerDisplay:
+        // and CoreBrightness asserts on context.display (#597, #598). Use the bundle's
+        // existing opt-out so BLControl makes the same display choice as with Reims.
+        if crate::gpu::is_nativemetal() && !loader::is_macos() {
+            // SAFETY: the guest executable path is fixed before its threads start.
+            let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+            if matches!(exe.to_bytes(), b"/usr/libexec/backboardd" | b"backboardd") {
+                return str(c"oneios-bl-sync=1");
+            }
+        }
+        str(c"")
+    }),
     e!("kern.osbuildconfig", [0], || str(c"user")),
     e!("kern.dyld_flags", [0], || i64(0)),
     e!("hw.osenvironment", [0], || str(c"")),
@@ -259,7 +288,7 @@ static kEntries: &[Entry] = &[
     e!("vm.ecc.enabled", [0], || i32(0)),
     e!("kern.bootobjectspath", [0], || str(c"")),
     e!("kern.memorystatus_level", [0], || i32(proc::memorystatus_level() as i64)),
-    e!("hw.machine", [6, 1], || str(if loader::is_macos() { c"arm64" } else { id().machine() })),
+    e!("hw.machine", [6, 1], || str(if loader::is_macos() { c"arm64" } else { identity::displayed_model() })),
     e!("hw.model", [6, 2], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().board() })),
     e!("hw.ncpu", [6, 3], || i32(ncpu() as i64)),
     e!("hw.byteorder", [6, 4], || i32(1234)),
@@ -286,12 +315,47 @@ static kEntries: &[Entry] = &[
     e!("hw.pagesize32", [0], || i64(16384)),
     e!("hw.targettype", [0], || str(if loader::is_macos() { c"J313" } else { id().target_type() })),
     e!("hw.platform", [0], || str(if loader::is_macos() { c"J313" } else { id().target_type() })),
-    e!("hw.product", [0], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().machine() })),
+    e!("hw.product", [0], || str(if loader::is_macos() { c"MacBookAir10,1" } else { identity::displayed_model() })),
     e!("hw.nperflevels", [0], || i32(1)),
     e!("hw.perflevel0.physicalcpu", [0], || i32(ncpu() as i64)),
     e!("hw.perflevel0.logicalcpu", [0], || i32(ncpu() as i64)),
     e!("hw.perflevel0.physicalcpu_max", [0], || i32(ncpu() as i64)),
     e!("hw.perflevel0.logicalcpu_max", [0], || i32(ncpu() as i64)),
+    e!("hw.optional.AdvSIMD", [0], || i32(1)),
+    e!("hw.optional.AdvSIMD_HPFPCvt", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDHP))),
+    e!("hw.optional.armv8_1_atomics", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ATOMICS))),
+    e!("hw.optional.armv8_2_fhm", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDFHM))),
+    e!("hw.optional.armv8_2_sha3", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA3))),
+    e!("hw.optional.armv8_2_sha512", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA512))),
+    e!("hw.optional.armv8_3_compnum", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FCMA))),
+    e!("hw.optional.arm.FEAT_FP", [0], || i32(1)),
+    e!("hw.optional.arm.FEAT_AdvSIMD", [0], || i32(1)),
+    e!("hw.optional.arm.FEAT_AES", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_AES))),
+    e!("hw.optional.arm.FEAT_PMULL", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_PMULL))),
+    e!("hw.optional.arm.FEAT_SHA1", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA1))),
+    e!("hw.optional.arm.FEAT_SHA256", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA2))),
+    e!("hw.optional.arm.FEAT_CRC32", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_CRC32))),
+    e!("hw.optional.arm.FEAT_RDM", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDRDM))),
+    e!("hw.optional.arm.FEAT_LSE2", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_USCAT))),
+    e!("hw.optional.arm.FEAT_FP16", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FPHP))),
+    e!("hw.optional.arm.FEAT_FHM", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDFHM))),
+    e!("hw.optional.arm.FEAT_DotProd", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDDP))),
+    e!("hw.optional.arm.FEAT_FCMA", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FCMA))),
+    e!("hw.optional.arm.FEAT_JSCVT", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_JSCVT))),
+    e!("hw.optional.arm.FEAT_LRCPC", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_LRCPC))),
+    e!("hw.optional.arm.FEAT_LRCPC2", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ILRCPC))),
+    e!("hw.optional.arm.FEAT_SHA3", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA3))),
+    e!("hw.optional.arm.FEAT_SHA512", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SHA512))),
+    e!("hw.optional.arm.FEAT_FlagM", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_FLAGM))),
+    e!("hw.optional.arm.FEAT_FlagM2", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_FLAGM2))),
+    e!("hw.optional.arm.FEAT_FRINTTS", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_FRINT))),
+    e!("hw.optional.arm.FEAT_I8MM", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_I8MM))),
+    e!("hw.optional.arm.FEAT_BF16", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_BF16))),
+    e!("hw.optional.arm.FEAT_DIT", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_DIT))),
+    e!("hw.optional.arm.FEAT_DPB", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_DCPOP))),
+    e!("hw.optional.arm.FEAT_DPB2", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_DCPODP))),
+    e!("hw.optional.arm.FEAT_SB", [0], || i32(has_cap(libc::AT_HWCAP, crate::sys::HWCAP_SB))),
+    e!("hw.optional.arm.FEAT_BTI", [0], || i32(has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_BTI))),
     e!("hw.optional.arm64", [0], || i32(1)),
     e!("hw.optional.neon", [0], || i32(1)),
     e!("hw.optional.floatingpoint", [0], || i32(1)),
@@ -312,6 +376,7 @@ static kEntries: &[Entry] = &[
     e!("machdep.cpu.core_count", [0], || i32(ncpu() as i64)),
     e!("machdep.cpu.thread_count", [0], || i32(ncpu() as i64)),
     e!("security.mac.amfi.developer_mode_status", [0], || i32(1)),
+    e!("kern.oneios_jailbreak", [0], || i32(i64::from(BOOT_JAILBREAK.load(Ordering::Acquire)))),
     e!("security.mac.sandbox.sentinel", [0], || str(c".sb-00000000")),
 ];
 const kCount: c_int = kEntries.len() as c_int;
@@ -351,20 +416,14 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
     kEntries.iter().position(|e| e.oid[0] == oid[0] && e.oid[1] == oid[1])
 }
 
-/// A plain guest store (the C++ memcpys to guest pointers without copy_out here).
-unsafe fn put_raw<T: Copy>(addr: u64, v: T) {
-    // SAFETY: the caller's: as the C++, addr is the guest's pointer.
-    unsafe { (addr as usize as *mut T).write_unaligned(v) }
-}
-unsafe fn get_raw<T: Copy>(addr: u64) -> T {
-    // SAFETY: the caller's.
-    unsafe { (addr as usize as *const T).read_unaligned() }
-}
-
 fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if a[4] != 0 {
         // XNU hvg_sysctl.c registers this integer without CTLFLAG_WR. Boot policy is read-only.
-        return if e.name == "kern.hv_vmm_present" { Sys::fail(d::EPERM_) } else { Sys::ok(0) };
+        return if matches!(e.name, "kern.hv_vmm_present" | "kern.oneios_jailbreak") {
+            Sys::fail(d::EPERM_)
+        } else {
+            Sys::ok(0)
+        };
     }
     let (oldp, oldlenp) = (a[2], a[3]);
     let v = (e.get)();
@@ -392,6 +451,10 @@ fn table_request(e: &Entry, a: &[u64]) -> Sys {
             src = i64b.as_ptr();
             len = 8;
         }
+        Value::ClockInfo(ref rates) => {
+            src = rates.as_ptr().cast();
+            len = core::mem::size_of_val(rates);
+        }
         Value::Timeval(ref tv) => {
             src = (tv as *const timeval32x).cast();
             len = core::mem::size_of::<timeval32x>();
@@ -400,27 +463,29 @@ fn table_request(e: &Entry, a: &[u64]) -> Sys {
     if oldlenp == 0 {
         return Sys::ok(0);
     }
-    // SAFETY: as the C++: oldlenp, oldp are the guest's pointers; src is len readable bytes.
-    unsafe {
-        let cap: u64 = if oldp == 0 { 0 } else { get_raw(oldlenp) };
-        // XNU's sysctl_io_number: a 64-bit number read into an int when it fits in one
-        // (getpagesize reads hw.pagesize that way).
-        if matches!(v, Value::I64(_)) && oldp != 0 && cap == 4 && iv == i32v as i64 {
-            src = i32b.as_ptr();
-            len = 4;
+    let mut cap = 0u64;
+    if oldp != 0 && !copy_in(core::ptr::from_mut(&mut cap).cast(), oldlenp, 8) {
+        return Sys::fail(d::EFAULT_);
+    }
+    // Darwin permits a 64-bit number to be read as an int if the value fits.
+    if matches!(v, Value::I64(_)) && cap == 4 && iv == i32v as i64 {
+        src = i32b.as_ptr();
+        len = 4;
+    }
+    if oldp != 0 {
+        if cap < len as u64 && !is_str {
+            return Sys::fail(d::ENOMEM_);
         }
-        if oldp != 0 {
-            if cap < len as u64 && !is_str {
-                return Sys::fail(d::ENOMEM_);
-            }
-            let n = if cap < len as u64 { cap as usize } else { len };
-            core::ptr::copy_nonoverlapping(src, oldp as usize as *mut u8, n);
-            if cap < len as u64 {
-                put_raw::<u64>(oldlenp, n as u64);
-                return Sys::fail(d::ENOMEM_);
-            }
+        let n = len.min(cap as usize);
+        if n != 0 && !copy_out(oldp, src.cast(), n) {
+            return Sys::fail(d::EFAULT_);
         }
-        put_raw::<u64>(oldlenp, len as u64);
+        if n < len {
+            return Sys::fail(if copy_out_val(oldlenp, &(n as u64)) { d::ENOMEM_ } else { d::EFAULT_ });
+        }
+    }
+    if !copy_out_val(oldlenp, &(len as u64)) {
+        return Sys::fail(d::EFAULT_);
     }
     Sys::ok(0)
 }
@@ -464,18 +529,26 @@ fn dyn_read(dv: &Dyn, oldp: u64, oldlenp: u64) -> Sys {
     if oldlenp == 0 {
         return Sys::ok(0);
     }
-    // SAFETY: as the C++: the guest's pointers.
-    unsafe {
-        let cap: u64 = get_raw(oldlenp);
-        if oldp != 0 {
-            if cap < dv.len as u64 {
-                return Sys::fail(d::ENOMEM_);
-            }
-            core::ptr::copy_nonoverlapping(dv.val.as_ptr(), oldp as usize as *mut u8, dv.len as usize);
-        }
-        put_raw::<u64>(oldlenp, dv.len as u64);
+    read_blob(dv.val.as_ptr().cast(), dv.len as u64, oldp, oldlenp)
+}
+
+fn dyn_input(a: &[u64]) -> Result<([u8; 256], u32), Sys> {
+    let mut buf = [0u8; 256];
+    let n = buf.len().min(a[5] as usize);
+    if n != 0 && !copy_in(buf.as_mut_ptr().cast(), a[4], n) {
+        return Err(Sys::fail(d::EFAULT_));
     }
-    Sys::ok(0)
+    Ok((buf, n as u32))
+}
+
+fn copy_name(buf: &mut [u8; 256], addr: u64, len: u64, too_long: c_int) -> Result<&[u8], Sys> {
+    if len > buf.len() as u64 {
+        return Err(Sys::fail(too_long));
+    }
+    if len != 0 && !copy_in(buf.as_mut_ptr().cast(), addr, len as usize) {
+        return Err(Sys::fail(d::EFAULT_));
+    }
+    Ok(trim_trailing_nul(&buf[..len as usize]))
 }
 
 /// Adds a dynamic entry named n (n.len() < sizeof name), or None if the table is full.
@@ -500,6 +573,12 @@ pub fn copy_in(dst: *mut c_void, src: u64, n: usize) -> bool {
     if !vm::range_in_guest(src, n as u64) {
         return false;
     }
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    if !crate::signals::current_thread().is_null() {
+        // SAFETY: dst is the caller's output. The guest access is within
+        // the recoverable range in entry.S on a registered signal stack.
+        return unsafe { crate::signals::idroid_guest_write(dst.cast(), src as *const u8, n) == 0 };
+    }
     let local = libc::iovec { iov_base: dst, iov_len: n };
     let remote = libc::iovec { iov_base: src as usize as *mut c_void, iov_len: n };
     // SAFETY: process_vm_readv on this process: a fault is an error return, not a signal.
@@ -509,6 +588,12 @@ pub fn copy_in(dst: *mut c_void, src: u64, n: usize) -> bool {
 pub fn copy_out(dst: u64, src: *const c_void, n: usize) -> bool {
     if !vm::range_in_guest(dst, n as u64) {
         return false;
+    }
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    if !crate::signals::current_thread().is_null() {
+        // SAFETY: as for copy_in. The fault handler first prepares lazy or
+        // copy-on-write memory, then recovers an unsupported access.
+        return unsafe { crate::signals::idroid_guest_write(dst as *mut u8, src.cast(), n) == 0 };
     }
     let local = libc::iovec { iov_base: src as *mut c_void, iov_len: n };
     let remote = libc::iovec { iov_base: dst as usize as *mut c_void, iov_len: n };
@@ -691,16 +776,33 @@ fn kern_procargs2(pid: i32, oldp: u64, oldlenp: u64, newp: u64) -> Sys {
 
 /// sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
-    let namep = a[0] as usize as *const c_int;
+    let mut mib = [0i32; 12];
     let n = a[1] as u32;
-    // SAFETY: as the C++: name is the guest's array of n ints.
-    let name = |i: usize| -> c_int { unsafe { namep.add(i).read_unaligned() } };
+    if n as usize > mib.len() {
+        return Sys::fail(d::EINVAL_);
+    }
+    if n != 0 && !copy_in(mib.as_mut_ptr().cast(), a[0], n as usize * 4) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let name = |i: usize| mib[i];
+    if n >= 3 && name(0) == 3 {
+        return crate::bsd_fs::vfs_mib(&mib[..n as usize], a[2], a[3], a[4]);
+    }
+    if n == 4 && mib[..4] == [0, 4, 1, 12] {
+        // CTL_SYSCTL, OIDFMT, CTL_KERN, KERN_CLOCKRATE
+        let mut info = [0u8; 16];
+        info[..4].copy_from_slice(&0x80000005u32.to_ne_bytes()); // CTLFLAG_RD | CTLTYPE_OPAQUE
+        info[4..].copy_from_slice(b"S,clockinfo\0");
+        return read_blob(info.as_ptr().cast(), info.len() as u64, a[2], a[3]);
+    }
     if n >= 2 && name(0) == 0 && name(1) == 3 {
         // sysctl.name2oid: newp = name, oldp = int[]
-        let nmp = a[4] as usize as *const u8;
-        let nl = a[5] as usize;
-        // SAFETY: as the C++: the guest's name of newlen bytes.
-        let nm = trim_trailing_nul(if nl == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, nl) } });
+        let mut buf = [0u8; 256];
+        let nm = match copy_name(&mut buf, a[4], a[5], d::EINVAL_) {
+            Ok(s) => s,
+            Err(e) => return e,
+        };
+        let nmp = nm.as_ptr();
         let nl = nm.len();
         let reply = |oid: &[c_int]| read_blob(oid.as_ptr().cast(), core::mem::size_of_val(oid) as u64, a[2], a[3]);
         if nm == kIfCountName {
@@ -738,9 +840,12 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
     if n == 1 && name(0) >= kDynBase && name(0) < kDynBase + *ndyn() {
         let dv = &mut dyns()[(name(0) - kDynBase) as usize];
         if a[4] != 0 {
-            dv.len = (if a[5] < dv.val.len() as u64 { a[5] } else { dv.val.len() as u64 }) as u32;
-            // SAFETY: as the C++: the guest's new value.
-            unsafe { core::ptr::copy_nonoverlapping(a[4] as usize as *const u8, dv.val.as_mut_ptr(), dv.len as usize) };
+            let (bytes, len) = match dyn_input(a) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            dv.val = bytes;
+            dv.len = len;
             dv.set = true;
             return Sys::ok(0);
         }
@@ -749,15 +854,11 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         return dyn_read(dv, a[2], a[3]);
     }
-    // SAFETY: as the C++: the guest's array of n ints (by_oid only reads it for n <= 2).
-    let oid_slice: &[c_int] =
-        if n == 0 || n > 2 { &[] } else { unsafe { core::slice::from_raw_parts(namep, n as usize) } };
+    let oid_slice = &mib[..n as usize];
     let e = if n > 2 { None } else { by_oid(oid_slice) };
     let Some(e) = e else {
         if n >= 2 && name(0) == 4 && (name(1) == 17 || name(1) == 18) {
-            // SAFETY: as above, n ints.
-            let full = unsafe { core::slice::from_raw_parts(namep, n as usize) };
-            return net_mib(full, a[2], a[3]);
+            return net_mib(oid_slice, a[2], a[3]);
         }
         if n == 3 && name(0) == 1 && name(1) == 49 {
             return kern_procargs2(name(2), a[2], a[3], a[4]);
@@ -772,9 +873,8 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         if n >= 2 && name(0) == 1 && name(1) == 14 {
             // KERN_PROC with no selection
             ilog!(kMissing, "sysctl kern.proc %d", -1);
-            if a[3] != 0 {
-                // SAFETY: as the C++.
-                unsafe { put_raw::<u64>(a[3], 0) };
+            if a[3] != 0 && !copy_out_val(a[3], &0u64) {
+                return Sys::fail(d::EFAULT_);
             }
             return Sys::ok(0);
         }
@@ -786,10 +886,12 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
 
 /// sysctlbyname(const char* name, size_t namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
 pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
-    let nmp = a[0] as usize as *const u8;
-    // SAFETY: as the C++: the guest's name of namelen bytes.
-    let nm_all: &[u8] = if a[1] == 0 { &[] } else { unsafe { core::slice::from_raw_parts(nmp, a[1] as usize) } };
-    let nm = trim_trailing_nul(nm_all);
+    let mut buf = [0u8; 256];
+    let nm = match copy_name(&mut buf, a[0], a[1], d::ENAMETOOLONG_) {
+        Ok(s) => s,
+        Err(e) => return e,
+    };
+    let nmp = nm.as_ptr();
     if nm == kIfCountName {
         return net_mib(&kIfCountOid, a[2], a[3]);
     }
@@ -802,17 +904,17 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
     let Some(e) = by_name(nm) else {
         let mut dv = dyn_find(nm);
         if a[4] != 0 && a[1] < 96 {
-            // a write: remember it
+            let (bytes, len) = match dyn_input(a) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
             if dv.is_none() {
                 dv = dyn_add(nm);
             }
             if let Some(i) = dv {
                 let dv = &mut dyns()[i];
-                dv.len = (if a[5] < dv.val.len() as u64 { a[5] } else { dv.val.len() as u64 }) as u32;
-                // SAFETY: as the C++: the guest's new value.
-                unsafe {
-                    core::ptr::copy_nonoverlapping(a[4] as usize as *const u8, dv.val.as_mut_ptr(), dv.len as usize)
-                };
+                dv.val = bytes;
+                dv.len = len;
                 dv.set = true;
             }
             ilog!(kMissing, "sysctlbyname %.*s set (kept)", a[1] as c_int, nmp);
@@ -845,6 +947,109 @@ mod tests {
     }
 
     #[test]
+    fn optional_cpu_features_match_the_host_masks() {
+        let read = |key: &[u8]| match (kEntries[by_name(key).unwrap()].get)() {
+            Value::I32(v) => v,
+            _ => panic!("expected a feature flag"),
+        };
+        assert_eq!(read(b"hw.optional.AdvSIMD"), 1);
+        assert_eq!(read(b"hw.optional.arm.FEAT_FP"), 1);
+        assert_eq!(read(b"hw.optional.arm.FEAT_RDM"), has_cap(libc::AT_HWCAP, crate::sys::HWCAP_ASIMDRDM));
+        assert_eq!(read(b"hw.optional.arm.FEAT_FHM"), read(b"hw.optional.armv8_2_fhm"));
+        assert_eq!(read(b"hw.optional.arm.FEAT_BTI"), has_cap(libc::AT_HWCAP2, crate::sys::HWCAP2_BTI));
+    }
+    #[test]
+    fn kern_clockrate_matches_darwin_clockinfo() {
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        assert_eq!(by_name(b"kern.clockrate"), by_oid(&[1, 12]));
+        let page = vm::test_guest_page();
+        unsafe {
+            let size = (page + 32) as *mut u64;
+            let values = (page + 64) as *const i32;
+            (page as *mut [i32; 4]).write([0, 4, 1, 12]);
+            let mut query = [page + 8, 2, values as u64, size as u64, 0, 0];
+            size.write(16);
+            assert_eq!(sysctl(&mut ctx, &query), Sys::fail(d::ENOMEM_));
+            size.write(20);
+            assert_eq!(sysctl(&mut ctx, &query), Sys::ok(0));
+            assert_eq!(core::slice::from_raw_parts(values, 5), &[100, 10000, 0, 100, 100]);
+            query[0] = page;
+            query[1] = 4;
+            assert_eq!(sysctl(&mut ctx, &query), Sys::ok(0));
+            assert_eq!(values.read() as u32, 0x80000005);
+            assert_eq!(CStr::from_ptr(values.add(1).cast()), c"S,clockinfo");
+            libc::munmap(page as *mut _, vm::kPage as usize);
+        }
+    }
+
+    #[test]
+    fn vfs_queries_report_mounted_types_and_darwin_layout() {
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        let page = vm::test_guest_page();
+        let len = page + 64;
+        let dst = page + 128;
+        let mut query = |oid: &[i32], new| {
+            assert!(copy_out(page, oid.as_ptr().cast(), core::mem::size_of_val(oid)));
+            assert!(copy_out_val(len, &40u64));
+            sysctl(&mut ctx, &[page, oid.len() as u64, dst, len, new, 0])
+        };
+        assert_eq!(query(&[3, 0, 1], 0), Sys::ok(0));
+        // SAFETY: len and dst point to aligned records in this test's fresh guest page.
+        unsafe {
+            assert_eq!(*(dst as *const i32), 27);
+            assert_eq!(*(len as *const u64), 4);
+            for (ty, name, flags) in [(26, c"apfs", 0x1000), (19, c"devfs", 0x4000000)] {
+                assert_eq!(query(&[3, 0, 2, ty], 0), Sys::ok(0));
+                assert_eq!(*(len as *const u64), 40);
+                assert_eq!(CStr::from_ptr((dst + 4) as *const _), name);
+                assert_eq!(*((dst + 20) as *const i32), ty);
+                assert!(*((dst + 24) as *const i32) > 0);
+                assert_eq!(*((dst + 28) as *const i32), flags);
+            }
+        }
+        assert_eq!(query(&[3, 0, 2, 0], 0), Sys::fail(d::ENOTSUP_));
+        assert_eq!(query(&[3, 0, 1], page), Sys::fail(d::EPERM_));
+    }
+
+    #[test]
+    fn checked_guest_copy_rejects_inaccessible_boundaries() {
+        let page = crate::vm::test_guest_page();
+        let mut word = 0xdeadbeef_u32;
+        assert!(copy_out(page + 1, (&raw const word).cast(), 4));
+        word = 0;
+        assert!(copy_in((&raw mut word).cast(), page + 1, 4));
+        assert_eq!(word, 0xdeadbeef);
+        // SAFETY: test_guest_page provided this private mapping.
+        unsafe {
+            assert_eq!(libc::mprotect(page as *mut c_void, vm::kPage as usize, libc::PROT_NONE), 0);
+            assert!(!copy_in((&raw mut word).cast(), page, 4));
+            assert!(!copy_out(page, (&raw const word).cast(), 4));
+            assert_eq!(libc::munmap(page as *mut c_void, vm::kPage as usize), 0);
+        }
+    }
+    #[test]
+    fn sysctl_faults_do_not_publish_partial_values() {
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        assert_eq!(sysctl(&mut ctx, &[1, 2, 0, 0, 0, 0]), Sys::fail(d::EFAULT_));
+        assert_eq!(sysctl(&mut ctx, &[1, 13, 0, 0, 0, 0]), Sys::fail(d::EINVAL_));
+        assert_eq!(sysctlbyname(&mut ctx, &[1, 4, 0, 0, 0, 0]), Sys::fail(d::EFAULT_));
+        assert_eq!(sysctlbyname(&mut ctx, &[1, 257, 0, 0, 0, 0]), Sys::fail(d::ENAMETOOLONG_));
+        let page = vm::test_guest_page();
+        let name = b"test.fault";
+        unsafe {
+            core::ptr::copy_nonoverlapping(name.as_ptr(), page as *mut u8, name.len());
+        }
+        let query = [page, name.len() as u64, 0, 0, 1, 1];
+        assert_eq!(sysctlbyname(&mut ctx, &query), Sys::fail(d::EFAULT_));
+        assert!(dyn_find(name).is_none());
+        let e = &kEntries[by_name(b"hw.machine").unwrap()];
+        assert_eq!(table_request(e, &[0, 0, page, 1, 0, 0]), Sys::fail(d::EFAULT_));
+        unsafe {
+            libc::munmap(page as *mut _, vm::kPage as usize);
+        }
+    }
+
+    #[test]
     fn sysctl_reads_the_shared_commpage_epoch_and_session_id() {
         let read = |name| (kEntries.iter().find(|e| e.name == name).unwrap().get)();
         let Value::Timeval(boot) = read("kern.boottime") else { panic!("missing boot epoch") };
@@ -852,6 +1057,50 @@ mod tests {
         assert_eq!(boot.sec as u64 * 1_000_000 + boot.usec as u64, crate::commpage::boot_wall_us());
         let Value::Str(uuid) = read("kern.bootsessionuuid") else { panic!("missing boot uuid") };
         assert_eq!(uuid, crate::commpage::boot_session_uuid());
+    }
+
+    #[test]
+    fn native_metal_preserves_corebrightness_display_selection_only_in_backboardd() {
+        // The executable name and GPU engine are process-wide. Exercise the actual sysctlbyname
+        // call made by the installed bundle without changing other tests' view of the registry.
+        if !proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        let check = |exe: &CStr, expected: &CStr| {
+            // SAFETY: this isolated process has no other guest threads.
+            unsafe { crate::global::copy_cstr(&mut *crate::g_exe_path.get(), exe.to_bytes()) };
+            let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            let name = c"kern.bootargs";
+            let page = vm::test_guest_page();
+            unsafe {
+                core::ptr::copy_nonoverlapping(name.as_ptr().cast::<u8>(), page as *mut u8, name.to_bytes().len());
+                let size = (page + 64) as *mut usize;
+                size.write(1023);
+                let query = [page, name.to_bytes().len() as u64, page + 128, size as u64, 0, 0];
+                assert_eq!(sysctlbyname(&mut ctx, &query), Sys::ok(0));
+                assert_eq!(
+                    core::slice::from_raw_parts((page + 128) as *const u8, size.read()),
+                    expected.to_bytes_with_nul(),
+                    "{exe:?}"
+                );
+                libc::munmap(page as *mut _, vm::kPage as usize);
+            }
+        };
+
+        check(c"/usr/libexec/backboardd", c"");
+        for chip in [crate::nativemetal::ADRENO740_CHIP_ID, crate::nativemetal::ADRENO750_CHIP_ID] {
+            crate::nativemetal::set_active_for_test(true, chip);
+            check(c"/usr/libexec/backboardd", c"oneios-bl-sync=1");
+            check(c"backboardd", c"oneios-bl-sync=1");
+            check(c"/System/Library/CoreServices/SpringBoard.app/SpringBoard", c"");
+            check(c"/usr/libexec/backboardd-helper", c"");
+            check(c"/Applications/Other.app/backboardd", c"");
+        }
+        loader::g_platform.store(1, Ordering::Relaxed);
+        check(c"/usr/libexec/backboardd", c"");
+        loader::g_platform.store(2, Ordering::Relaxed);
+        crate::nativemetal::set_active_for_test(false, 0);
+        check(c"/usr/libexec/backboardd", c"");
     }
 
     #[test]
@@ -882,6 +1131,17 @@ mod tests {
             assert_eq!(hv_vmm_present_for(exe, true), 0, "expected VMM hidden for {:?}", exe);
             assert_eq!(hv_vmm_present_for(exe, false), 0, "expected VMM hidden for {:?}", exe);
         }
+    }
+
+    #[test]
+    fn installer_policy_is_read_only_and_defaults_off() {
+        let e = &kEntries[by_name(b"kern.oneios_jailbreak").unwrap()];
+        assert!(matches!((e.get)(), Value::I32(0)));
+        assert_eq!(table_request(e, &[0, 0, 0, 0, 1, 4]), Sys::fail(d::EPERM_));
+        set_boot_jailbreak(true);
+        let on = (e.get)();
+        set_boot_jailbreak(false);
+        assert!(matches!(on, Value::I32(1)));
     }
 
     #[test]

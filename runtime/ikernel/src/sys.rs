@@ -126,6 +126,9 @@ pub const HWCAP_PACG: u64 = 1 << 31;
 pub const HWCAP2_DCPODP: u64 = 1 << 0;
 pub const HWCAP2_FLAGM2: u64 = 1 << 7;
 pub const HWCAP2_FRINT: u64 = 1 << 8;
+pub const HWCAP2_I8MM: u64 = 1 << 13;
+pub const HWCAP2_BF16: u64 = 1 << 14;
+pub const HWCAP2_BTI: u64 = 1 << 17;
 
 /// errno.
 pub fn errno() -> c_int {

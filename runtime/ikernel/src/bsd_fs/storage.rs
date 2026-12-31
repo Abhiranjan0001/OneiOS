@@ -132,6 +132,28 @@ pub(crate) fn capacity() -> Option<u64> {
     BUDGET.get().map(|budget| budget.total)
 }
 
+/// Use the same available-space snapshot for all APFS volume replies.
+pub(crate) fn container_space(host: &libc::statfs) -> (u64, u64) {
+    let (size, _, available) = space(DATA, host);
+    (size, available.min(size))
+}
+
+pub(crate) fn apfs_used(role: u64, size: u64, free: u64) -> u64 {
+    if BUDGET.get().is_none() {
+        return if role == 0x40 { size.saturating_sub(free) } else { 0 };
+    }
+    let mount = match role {
+        1 => ROOT,
+        0x40 => DATA,
+        0x10 => PREBOOT,
+        0xc0 => UPDATE,
+        0x100 => XARTS,
+        0x140 => HARDWARE,
+        _ => return 0,
+    };
+    used(mount, size, free)
+}
+
 pub(crate) fn has_update_volume() -> bool {
     BUDGET.get().is_some_and(|b| b.update != 0)
 }

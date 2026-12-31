@@ -44,11 +44,11 @@ extern "C" {
 #define RW_FPDEC_DEFAULT_CRED_DIR     "/private/var/oneios/fairplay"
 #define RW_FPDEC_DEFAULT_APPS_ROOT    "/private/var/containers/Bundle/Application"
 #define RW_FPDEC_DEFAULT_LDID_PATH    "/usr/lib/liboneios-ldid.dylib"
-#define RW_FPDEC_DEFAULT_KERNEL_DEV   "/dev/unixnu_fp"
+#define RW_FPDEC_DEFAULT_KERNEL_DEV   "/dev/oneios_fp"
 
 typedef enum {
-	RW_FPDEC_BACKEND_AUTO = 0,     /* Register into /dev/unixnu_fp if available, else offline decrypt */
-	RW_FPDEC_BACKEND_KERNEL = 1,   /* Require /dev/unixnu_fp (fail-closed, zero disk writes) */
+	RW_FPDEC_BACKEND_AUTO = 0,     /* Register into /dev/oneios_fp if available, else offline decrypt */
+	RW_FPDEC_BACKEND_KERNEL = 1,   /* Require /dev/oneios_fp (fail-closed, zero disk writes) */
 	RW_FPDEC_BACKEND_OFFLINE = 2,  /* Force legacy offline disk decrypt + optional ldid resign */
 } rw_fpdec_backend_t;
 
@@ -224,7 +224,7 @@ rw_fpdec_backend_t rw_fpdec_resolve_backend(const char *env_val);
 bool rw_fpdec_should_fallback_offline(rw_fpdec_backend_t backend, bool dev_open_ok,
     int ioctl_errno, size_t slice_index);
 
-/* Streaming file decryption or in-kernel /dev/unixnu_fp pager registration */
+/* Streaming file decryption or in-kernel /dev/oneios_fp pager registration */
 rw_fpdec_err_t rw_fpdec_decrypt_file_atomic_ex(const char *macho_path,
     const uint8_t *sinf_buf, size_t sinf_len,
     const uint8_t *supf_buf, size_t supf_len,

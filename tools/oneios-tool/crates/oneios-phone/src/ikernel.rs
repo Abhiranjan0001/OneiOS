@@ -7,6 +7,10 @@
 //! - `stage [DIR]`: `oneios-tool build ikernel`'s output (default `out/ikernel`) to `/data/local/tmp/oneios/ikernel`:
 //!   `bin/` (ikernel, ikernel-ref, fwprep), `guest/` (files for the iOS root, laid out as there) and `gpu/`
 //!   (gpu-host and its library). Each file is checked by SHA-256 on the phone before it is put in place.
+//! - `install-jailbreak [--archive PATH] [--replace]`: install the rootless bootstrap on a stopped guest.
+//!   Subsequent installs refresh the bundled apps and registration tools while keeping installed packages.
+//!   The Android app uses `install-jailbreak --local` as root with its bundled archive on stdin.
+//!   Both paths use the root manager's BusyBox or Android's Toybox to check and unpack the staged archive.
 //! - `prepare-root`: iDroid's firmware (iPhone14,7, iOS 27.2.1 24B156) made into a root ON THE PHONE: the three
 //!   IPSW members are downloaded there by the staged runtime's own `oneios-tool remotezip get` (no copy on this
 //!   computer), then `fwprep install` (iDroid's, Go) makes `ikernel/root`. Detached; its log is `prepare`.
@@ -21,6 +25,7 @@
 //! - `diff PROGRAM [ARGS]`: `run` with the reference, then with the port; their logs compared on this computer.
 //! - `status`: what is staged, the root, the running processes.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
+//! - `update --passcode`, `--face-id` and `--face-unlock` update the V54 kit and the stopped guest together.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
 //! - `repair-setup-seed`: restore the install seed only for a stopped, migrated sentinel-only guest.
 //! - `companion`: locate the native app, optionally pin its icon or restore a saved layout while stopped.
@@ -38,6 +43,7 @@ use crate::log;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use oneios_fwprep::data::{airplay_clock_default, replaykit_codec_default, AIRPLAY_PREFS, REPLAYKIT_PREFS};
 pub use oneios_fwprep::launchd::DNS_UDP_MARKER;
+use oneios_package::pack;
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -276,8 +282,15 @@ pub enum Command {
     /// Install a verified rootless Procursus/Sileo archive and its included apps into the staged iKernel root.
     InstallJailbreak {
         /// Built `jb.tar.gz` from `oneios-tool build ikernel jailbreak`
-        #[arg(long)]
+        #[arg(long, default_value = "out/ikernel-cache/jailbreak/jb.tar.gz")]
         archive: PathBuf,
+        /// Replace a OneiOS-managed /var/jb and keep the old tree as jb.old-<time>.
+        /// By default, refresh Sileo, OneInstaller (when bundled) and the registration tools.
+        #[arg(long)]
+        replace: bool,
+        /// Android root only. Read the app's trusted bootstrap from stdin (maximum 128 MiB).
+        #[arg(long, conflicts_with_all = ["archive", "replace"])]
+        local: bool,
     },
     /// Copy a built guest app bundle into the staged root's /var/jb/Applications (no image rebuild; the
     /// boot-time uicache job registers it on the next guest start).
@@ -433,6 +446,18 @@ pub enum Command {
         /// Replace the installed Ultra Island dylib in a stopped 24B156 root without changing settings or launchd
         #[arg(long, value_name = "PATH")]
         ultra_island: Option<PathBuf>,
+        /// Stage the signed guest VPN authentication helper.
+        #[arg(long, value_name = "FILE")]
+        vpn_auth: Option<PathBuf>,
+        /// Install the signed software passcode helper in the runtime and stopped guest.
+        #[arg(long, value_name = "FILE")]
+        passcode: Option<PathBuf>,
+        /// Install the signed Face ID UI library with the daemon and passcode helper.
+        #[arg(long, value_name = "FILE")]
+        face_id: Option<PathBuf>,
+        /// Install the signed Face ID daemon with the UI library and passcode helper.
+        #[arg(long, value_name = "FILE")]
+        face_unlock: Option<PathBuf>,
     },
     /// Live takeover-session GPU/display diagnostic: signal ikernel-gpuhost (SIGUSR1, plus SIGUSR2 with --stacks) and
     /// summarize scanout, framebuffer swaps, surfaces, clients, and delivery latency from xnuhost.log
@@ -502,7 +527,7 @@ pub enum Command {
     },
     /// Sync all hosted OneiOS iPhone18,2 (V54AP, 24B156) patches to the phone's staged ikernel-root:
     /// rebuilds V54AP registry.bin (exclaves stripped, sRGB gamut, 256-byte linear display pipe, IOMFBNumLayers dict),
-    /// writes identity, merges hosted preferences and launchd jobs (restores duetexpertd on demand and CommCenter with native-cellular=1 or s26-cellular=1),
+    /// writes identity, merges hosted preferences and launchd jobs (including CommCenter by default on a matched S25 Ultra),
     /// patches V54/AVCaptureSession.plist and com.apple.camera.plist, optionally stages
     /// iDroidAudio.driver and ISP.mediacapture, and patches 24B156 preferredScale to @3x
     SyncV54 {
@@ -777,40 +802,325 @@ fn install_guest_app(adb: &Adb, app: &Path) -> Result<()> {
     let remote = "/data/local/tmp/oneios-guest-app.tgz";
     adb.push(tarball.to_str().context("tarball path is not UTF-8")?, remote)?;
     let script = format!(
-        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
+        "set -eu\nR=/data/local/tmp/oneios/ikernel-root/private/var/jb/Applications\ncd \"$R\"\n[ -d \"$R\" ] || {{ echo 'ikernel root has no /var/jb/Applications'; exit 1; }}\nrm -rf '{name}'\n[ '{name}' = 'OneInstaller.app' ] && rm -rf TrollStoreLite.app\ntar -xzf '{remote}'\n[ -f '{name}/Info.plist' ] || {{ echo 'extraction incomplete'; exit 1; }}\nif [ '{name}' = 'OneInstaller.app' ]; then\n  [ -x \"$R/OneInstaller.app/trollstorehelper\" ] || {{ echo 'OneInstaller helper missing'; exit 1; }}\n  B=\"$R/../bin\"\n  mkdir -p \"$B\"\n  if [ -e \"$B/oneinstaller\" ] || [ -L \"$B/oneinstaller\" ]; then\n    [ \"$(readlink \"$B/oneinstaller\")\" = '../Applications/OneInstaller.app/trollstorehelper' ] || {{ echo 'refusing to replace existing oneinstaller'; exit 1; }}\n  fi\n  ln -sfn ../Applications/OneInstaller.app/trollstorehelper \"$B/oneinstaller\"\nfi\necho 'installed {name} into /var/jb/Applications (registered by the uicache job on the next boot)'\n",
     );
     print!("{}", adb.root_ok(&script, "installing guest app")?);
     Ok(())
 }
 
-fn install_jailbreak(adb: &Adb, archive: &Path) -> Result<()> {
+// Procursus uses guest-absolute links and one system timezone link. Relative links must
+// resolve below the bootstrap, including when the tar is extracted outside the guest.
+fn valid_bootstrap_link(path: &Path, target: &Path) -> bool {
+    use std::path::Component;
+    if target.is_absolute() {
+        let timezone = path == Path::new("etc/localtime") && target == Path::new("/var/db/timezone/localtime");
+        return (timezone || target.starts_with("/var/jb") || target.starts_with("/private/var/jb"))
+            && !target.components().any(|c| c == Component::ParentDir);
+    }
+    let Some(parent) = path.parent() else { return false };
+    let mut resolved = parent.to_owned();
+    for part in target.components() {
+        match part {
+            Component::Normal(name) => resolved.push(name),
+            Component::ParentDir if !resolved.pop() => return false,
+            _ => (),
+        }
+    }
+    !target.as_os_str().is_empty()
+}
+
+/// Check the archive before publishing it or asking root to unpack it. No entry may be written
+/// through a guest link. Older Sileo-only bootstraps are accepted without OneInstaller.
+pub fn validate_jailbreak_archive(archive: &Path) -> Result<()> {
+    use std::io::Read;
+    use std::path::Component;
+
+    let relative = |path: &Path| -> Result<PathBuf> {
+        ensure!(
+            path.components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir)),
+            "unsafe bootstrap path {}",
+            path.display()
+        );
+        Ok(path.strip_prefix(".").unwrap_or(path).to_owned())
+    };
+    let mut entries = std::collections::HashMap::new();
+    let mut gzip = flate2::read::GzDecoder::new(fs::File::open(archive)?);
+    for entry in tar::Archive::new(&mut gzip).entries()? {
+        let mut entry = entry?;
+        let path = relative(&entry.path()?)?;
+        let kind = entry.header().entry_type();
+        ensure!(!path.as_os_str().is_empty() || kind.is_dir(), "invalid bootstrap root");
+        if kind.is_hard_link() {
+            let target = relative(&entry.link_name()?.context("missing bootstrap hard link target")?)?;
+            ensure!(matches!(entries.get(&target), Some((tar::EntryType::Regular, _))), "unsafe bootstrap hard link");
+        } else if kind.is_symlink() {
+            let target = entry.link_name()?.context("missing bootstrap symlink target")?;
+            ensure!(valid_bootstrap_link(&path, &target), "unsafe bootstrap symlink {}", path.display());
+        } else {
+            ensure!(kind.is_file() || kind.is_dir(), "unexpected bootstrap file type");
+        }
+        let mode = entry.header().mode()?;
+        ensure!(!kind.is_file() || mode & 0o6000 == 0, "unexpected set-id bootstrap file");
+        let file_mode = (kind.is_file() && entry.size() > 0).then_some(mode);
+        if path == Path::new("Applications/OneInstaller.app/Info.plist") {
+            ensure!(kind.is_file() && entry.size() <= 1024 * 1024, "invalid OneInstaller Info.plist");
+            let mut bytes = Vec::new();
+            entry.read_to_end(&mut bytes)?;
+            let info = oneios_fwprep::plistx::unmarshal(&bytes).map_err(|e| anyhow!("OneInstaller Info.plist: {e}"))?;
+            let dict = info.as_dictionary().context("invalid OneInstaller Info.plist")?;
+            ensure!(
+                dict.get("CFBundleExecutable").and_then(|v| v.as_string()) == Some("TrollStoreLite")
+                    && dict.get("CFBundleIdentifier").and_then(|v| v.as_string()) == Some("com.opa334.TrollStoreLite"),
+                "unexpected OneInstaller Info.plist"
+            );
+        }
+        ensure!(entries.insert(path, (kind, file_mode)).is_none(), "duplicate bootstrap archive path");
+    }
+    std::io::copy(&mut gzip, &mut std::io::sink())?;
+    for path in entries.keys() {
+        ensure!(
+            path.ancestors().skip(1).all(|p| entries.get(p).is_none_or(|(kind, _)| kind.is_dir())),
+            "linked bootstrap parent of {}",
+            path.display()
+        );
+    }
+    let file_mode = |name: &str| entries.get(Path::new(name)).and_then(|(_, mode)| *mode);
+    let executable = |name: &str| file_mode(name).is_some_and(|mode| mode & 0o111 != 0);
+    for name in ["usr/bin/apt", "usr/bin/dpkg", "usr/bin/oneios-ipa", "usr/bin/uicache", "Applications/Sileo.app/Sileo"]
+    {
+        ensure!(executable(name), "missing or non-executable bootstrap tool {name}");
+    }
+    for name in ["Library/dpkg/status", "Applications/Sileo.app/Info.plist"] {
+        ensure!(file_mode(name).is_some(), "missing or empty bootstrap file {name}");
+    }
+    if entries.keys().any(|p| p.starts_with("Applications/OneInstaller.app")) {
+        ensure!(
+            file_mode("Applications/OneInstaller.app/Info.plist").is_some()
+                && executable("Applications/OneInstaller.app/TrollStoreLite")
+                && executable("Applications/OneInstaller.app/trollstorehelper"),
+            "incomplete OneInstaller.app"
+        );
+    }
+    Ok(())
+}
+
+/// Stage on the same filesystem as /var/jb. A fresh install is one rename. On an update only
+/// the bundled apps and tools move, with their originals held until every rename succeeds.
+fn install_jailbreak_script(remote: &str, digest: &str, root: &str, replace: bool) -> String {
+    let replace = u8::from(replace);
+    format!(
+        r#"set -eu
+umask 022
+archive='{remote}'; var='{root}/private/var'; replace={replace}; digest='{digest}'
+require_stopped() {{
+    if pidof xnuhost ikernel >/dev/null 2>&1; then fail 'stop iOS before installing'; fi
+    {busy}
+}}
+# Match OneOS's root manager order. Never search an inherited PATH for a root tool.
+select_tools() {{
+    for tools in {ksu} /data/adb/ap/bin/busybox /data/adb/magisk/busybox /system/bin/toybox; do
+        [ -x "$tools" ] || continue
+        case "$tools" in
+            */toybox) applets=$("$tools" 2>/dev/null) || continue ;;
+            *) applets=$("$tools" --list 2>/dev/null) || continue ;;
+        esac
+        applets=$(printf '%s' "$applets" | tr '\n' ' ')
+        for name in sha256sum tar chown; do
+            case " $applets " in *" $name "*) ;; *) continue 2 ;; esac
+        done
+        return 0
+    done
+    fail 'bootstrap needs BusyBox or Android Toybox with sha256sum, tar and chown'
+}}
+"#,
+        busy = busy_check().trim_end(),
+        ksu = crate::adb::BUSYBOX,
+    ) + r#"
+fail() { echo "$*" >&2; exit 1; }
+exists() { [ -e "$1" ] || [ -L "$1" ]; }
+directory() { [ ! -L "$1" ] && [ -d "$1" ]; }
+regular() { [ ! -L "$1" ] && [ -f "$1" ] && [ -s "$1" ]; }
+executable() { regular "$1" && [ -x "$1" ]; }
+trap 'rm -f "$archive"' EXIT
+require_stopped
+jb="$var/jb"
+[ -d "$var" ] && [ "$(realpath "$var")" = "$var" ] || fail 'missing or linked iKernel root'
+
+# Exclusive staging also protects any backups left by an interrupted install.
+work="$var/.jb-bootstrap-new"
+tmp="$work/new"; saved="$work/saved"
+old=; restoring=; installing=; created=
+cleanup() {
+    trap - EXIT HUP INT TERM
+    rm -f "$archive" || :
+    # A missing source means that rename completed, even if a signal interrupted the shell.
+    for rel in $installing; do
+        if ! exists "$tmp/$rel"; then mv "$jb/$rel" "$tmp/$rel" || fail "rollback failed, kept $work"; fi
+    done
+    for rel in $restoring; do
+        if exists "$saved/$rel"; then mv "$saved/$rel" "$jb/$rel" || fail "rollback failed, kept $work"; fi
+    done
+    for dir in $created; do rmdir "$jb/$dir" || :; done
+    if [ -n "$old" ] && ! exists "$jb"; then mv "$old" "$jb" || fail "restore /var/jb from $old"; fi
+    rm -rf "$work"
+}
+mkdir -m 0700 "$work" || fail "another or interrupted installation, check $work"
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
+if exists "$jb"; then
+    directory "$jb" && [ ! -L "$jb/.oneios_jb_enabled" ] && [ -f "$jb/.oneios_jb_enabled" ] ||
+        fail 'refusing to change an unmanaged or linked /var/jb'
+fi
+regular "$archive" || fail 'bootstrap archive missing'
+select_tools
+cp "$archive" "$work/jb.tar.gz"
+sum=$("$tools" sha256sum "$work/jb.tar.gz") || fail "$tools sha256sum failed for the bootstrap archive"
+got=${sum%% *}
+case "$got" in *[!0-9a-f]*) fail "$tools returned an invalid SHA-256 digest" ;; esac
+[ "${#got}" -eq 64 ] || fail "$tools returned an invalid SHA-256 digest"
+[ "$got" = "$digest" ] || fail 'bootstrap archive SHA-256 mismatch'
+mkdir -m 0755 "$tmp"
+# Preserve the archive's sticky tmp and mobile-writable Sileo lists inside the private staging area.
+(umask 000; "$tools" tar -xopzf "$work/jb.tar.gz" -C "$tmp")
+for dir in Applications Applications/Sileo.app usr usr/bin Library Library/dpkg; do
+    directory "$tmp/$dir" || fail "missing or linked bootstrap directory $dir"
+done
+regular "$tmp/Applications/Sileo.app/Info.plist" && executable "$tmp/Applications/Sileo.app/Sileo" ||
+    fail 'incomplete Sileo.app'
+executable "$tmp/usr/bin/oneios-ipa" && executable "$tmp/usr/bin/uicache" || fail 'bootstrap registration tools missing'
+executable "$tmp/usr/bin/dpkg" && executable "$tmp/usr/bin/apt" && regular "$tmp/Library/dpkg/status" ||
+    fail 'bootstrap package manager missing'
+apps=Sileo
+items='Applications/Sileo.app usr/bin/oneios-ipa usr/bin/uicache'
+legacy=
+app="$tmp/Applications/OneInstaller.app"
+if exists "$app"; then
+    directory "$app" && regular "$app/Info.plist" && executable "$app/TrollStoreLite" &&
+        executable "$app/trollstorehelper" || fail 'incomplete OneInstaller.app'
+    apps='Sileo and OneInstaller'
+    items="$items Applications/OneInstaller.app"
+    # Both names have the same bundle ID. Retire the legacy app only with a valid replacement.
+    legacy=Applications/TrollStoreLite.app
+    rm -rf "$tmp/$legacy"
+fi
+# Only this explicit command opts into the bootstrap. Never import an archive's tweak setting.
+rm -f "$tmp/.oneios_jb_enabled" "$tmp/.oneios_tweaks_enabled"
+printf '1\n' > "$tmp/.oneios_jb_enabled"
+"$tools" chown -hR 0:0 "$tmp"
+if directory "$tmp/var" && directory "$tmp/var/mobile"; then
+    "$tools" chown -hR 501:501 "$tmp/var/mobile"
+fi
+require_stopped
+if [ -d "$jb" ] && [ "$replace" = 0 ]; then
+    mkdir -p "$saved/Applications" "$saved/usr/bin" "$saved/usr/lib"
+    dirs='Applications usr usr/bin'
+    if [ -n "$legacy" ] && directory "$tmp/usr/lib"; then dirs="$dirs usr/lib"; fi
+    for dir in $dirs; do
+        if ! exists "$jb/$dir"; then mkdir -m 0755 "$jb/$dir"; created="$dir $created"; fi
+        directory "$jb/$dir" || fail "unsafe /var/jb/$dir"
+    done
+    # Older bootstraps can lack OneInstaller's ldid or its libraries. Leave installed packages intact.
+    if [ -n "$legacy" ] && directory "$tmp/usr/lib"; then
+        for rel in usr/bin/ldid usr/lib/libplist-2.0.3.dylib usr/lib/libiosexec.1.dylib usr/lib/libcrypto.3.dylib; do
+            if ! exists "$jb/$rel" && regular "$tmp/$rel"; then items="$items $rel"; fi
+        done
+    fi
+    restoring="$items $legacy"
+    for rel in $restoring; do
+        if exists "$jb/$rel"; then mv "$jb/$rel" "$saved/$rel"; fi
+    done
+    installing="$items"
+    for rel in $installing; do mv "$tmp/$rel" "$jb/$rel"; done
+    installing= restoring= created=
+    echo "refreshed $apps with registration tools, kept installed packages"
+else
+    if [ -d "$jb" ]; then
+        old="$jb.old-$(date +%s)"
+        if exists "$old"; then fail "backup already exists at $old"; fi
+        mv "$jb" "$old"
+    fi
+    mv "$tmp" "$jb"
+    if [ -n "$old" ]; then echo "kept the previous /var/jb at $old"; fi
+    echo "installed the bootstrap with $apps in /var/jb"
+fi
+"#
+}
+
+const MAX_BOOTSTRAP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Created exclusively in the locked, root-owned stage. Drop also covers short reads,
+/// validation failures and a failure to start the installer shell.
+struct BootstrapUpload(PathBuf);
+
+impl Drop for BootstrapUpload {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn receive_bootstrap(stage: &Path, mut input: impl std::io::Read, limit: u64) -> Result<BootstrapUpload> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let path = stage.join(format!(".jb-upload-{}.tar.gz", std::process::id()));
+    let mut file = fs::File::options().write(true).create_new(true).mode(0o600).open(&path)?;
+    let upload = BootstrapUpload(path);
+    let meta = file.metadata()?;
+    ensure!(meta.uid() == stage.metadata()?.uid() && meta.mode() & 0o077 == 0, "unsafe bootstrap upload");
+    let size = std::io::copy(&mut std::io::Read::take(&mut input, limit), &mut file)?;
+    ensure!(size > 0, "empty bootstrap on stdin");
+    ensure!(size < limit || input.read(&mut [0])? == 0, "bootstrap exceeds {limit} bytes");
+    Ok(upload)
+}
+
+fn install_jailbreak_local() -> Result<()> {
+    use prepare_v54::upgrade::{directory, stopped};
+    use std::os::unix::fs::MetadataExt;
+
+    // SAFETY: geteuid takes no arguments and has no preconditions.
+    ensure!(cfg!(target_os = "android") && unsafe { libc::geteuid() } == 0, "--local requires Android root");
+    let stage = Path::new(crate::adb::STAGE);
+    let meta = directory(stage)?;
+    ensure!(meta.uid() == 0 && meta.mode() & 0o022 == 0, "unsafe OneiOS stage");
+    let lock = fs::File::open(stage)?;
+    lock.try_lock().context("another iKernel preparation is running")?;
+    stopped(stage)?;
+    let (root, _) = prepare_v54::configured_root(stage)?;
+    ensure!(root == stage.join("ikernel-root"), "bootstrap installation requires the default iKernel root");
+    directory(&root.join("private/var")).context("prepare iKernel first")?;
+    let upload = receive_bootstrap(stage, std::io::stdin().lock(), MAX_BOOTSTRAP_BYTES)?;
+    validate_jailbreak_archive(&upload.0).context("checking the bundled bootstrap")?;
+    let digest = oneios_common::sha256_file(&upload.0)?.1;
+    stopped(stage)?;
+    let script = install_jailbreak_script(
+        upload.0.to_str().context("invalid upload path")?,
+        &digest,
+        root.to_str().context("invalid root path")?,
+        false,
+    );
+    let mut shell = std::process::Command::new("/system/bin/sh");
+    shell.env_clear().env("PATH", "/system/bin").args(["-c", &script]).stdin(std::process::Stdio::null());
+    let progress = oneios_common::progress::TaskProgress::new("Install rootless bootstrap");
+    let status = oneios_common::progress::run_command_with_progress(&mut shell, &progress, true)
+        .context("running the bootstrap installer")?;
+    if !status.success() {
+        progress.fail("bootstrap installation failed");
+        bail!("bootstrap installation failed ({status})");
+    }
+    progress.finish();
+    Ok(())
+}
+
+fn install_jailbreak(adb: &Adb, archive: &Path, replace: bool) -> Result<()> {
     adb.refuse_in_session()?;
     refuse_running(adb)?;
-    let archive = fs::canonicalize(archive).with_context(|| format!("archive {}", archive.display()))?;
+    let archive = fs::canonicalize(archive)
+        .with_context(|| format!("archive {} (run oneios-tool build ikernel jailbreak first)", archive.display()))?;
     ensure!(archive.is_file(), "{} is not a regular file", archive.display());
     let digest = oneios_common::sha256_file(&archive)?.1;
-    let remote = "/data/local/tmp/oneios-jailbreak-install.tar.gz".to_owned();
+    validate_jailbreak_archive(&archive).context("checking the rootless bootstrap")?;
+    let remote = format!("/data/local/tmp/oneios-jailbreak-{}.tar.gz", std::process::id());
     adb.push(archive.to_str().context("archive path is not UTF-8")?, &remote)?;
     let root = format!("{}/ikernel-root", crate::adb::STAGE);
-    let jb = format!("{root}/private/var/jb");
-    let temp = format!("{root}/private/var/.jb-bootstrap-new");
-    let script = format!(
-        "set -eu\narchive='{remote}'\nroot='{root}'\njb='{jb}'\ntmp='{temp}'\nbusybox='{busybox}'\n\
-         [ -d \"$root/private/var\" ] || {{ echo 'iKernel root is not prepared'; exit 1; }}\n\
-         [ ! -e \"$jb\" ] || [ -f \"$jb/.oneios_jb_enabled\" ] || {{ echo 'refusing to overwrite an existing /var/jb without its OneiOS marker'; exit 1; }}\n\
-         got=\"$($busybox sha256sum \"$archive\" | cut -d' ' -f1)\"\n\
-         [ \"$got\" = '{digest}' ] || {{ echo 'bootstrap archive SHA-256 mismatch'; exit 1; }}\n\
-         rm -rf \"$tmp\"; mkdir -p \"$tmp\"\n\
-         $busybox tar -xzf \"$archive\" -C \"$tmp\"\n\
-         [ -d \"$tmp/Applications/Sileo.app\" ] || {{ echo 'bootstrap app payload incomplete'; exit 1; }}\n\
-         [ -x \"$tmp/usr/bin/oneios-ipa\" ] && [ -x \"$tmp/usr/bin/uicache\" ] || {{ echo 'bootstrap registration tools missing'; exit 1; }}\n\
-         [ -x \"$tmp/usr/bin/dpkg\" ] && [ -x \"$tmp/usr/bin/apt\" ] || {{ echo 'bootstrap package tools missing: rebuild with oneios-tool build ikernel jailbreak'; exit 1; }}\n\
-         if [ -d \"$jb\" ]; then for keep in Library/dpkg etc/apt/sources.list etc/apt/sources.list.d etc/apt/sileo.list.d etc/apt/trusted.gpg.d var/lib/apt; do if [ -e \"$jb/$keep\" ]; then rm -rf \"$tmp/$keep\"; fi; done; $busybox cp -a \"$tmp/.\" \"$jb/\"; rm -rf \"$tmp\"; else mv \"$tmp\" \"$jb\"; fi\n\
-         printf '1\\n' > \"$jb/.oneios_jb_enabled\"\n\
-         rm -rf \"$tmp\" \"$archive\"\n\
-         echo \"installed the Procursus bootstrap and Sileo under /var/jb ($($busybox du -sh \"$jb\" | cut -f1))\"\n",
-        busybox = crate::adb::BUSYBOX,
-    );
+    let script = install_jailbreak_script(&remote, &digest, &root, replace);
     print!("{}", adb.root_ok(&script, "installing rootless bootstrap and apps")?);
     Ok(())
 }
@@ -1019,11 +1329,11 @@ pub fn stop_lines() -> String {
     s += "if [ -d \"$CG\" ]; then\n";
     s += "  n=$(grep -c . \"$CG/cgroup.procs\" 2>/dev/null || true); [ -n \"$n\" ] || n=0\n";
     s += "  [ ! -e \"$CG/cgroup.kill\" ] || echo 1 > \"$CG/cgroup.kill\" 2>/dev/null || true\n";
-    s += "  t=0; while [ -s \"$CG/cgroup.procs\" ] && [ $t -lt 50 ]; do\n";
+    s += "  t=0; while grep -q . \"$CG/cgroup.procs\" 2>/dev/null && [ $t -lt 50 ]; do\n";
     s += "    for p in $(cat \"$CG/cgroup.procs\" 2>/dev/null); do kill -9 \"$p\" 2>/dev/null || true; done\n";
     s += "    sleep 0.1; t=$((t + 1))\n";
     s += "  done\n";
-    s += "  [ -s \"$CG/cgroup.procs\" ] && echo \"@@LEFT $(cat \"$CG/cgroup.procs\" | tr '\\n' ' ')\"\n";
+    s += "  grep -q . \"$CG/cgroup.procs\" 2>/dev/null && echo \"@@LEFT $(cat \"$CG/cgroup.procs\" | tr '\\n' ' ')\"\n";
     s += "  rmdir \"$CG\" 2>/dev/null || true\n";
     s += "fi\n";
     s += "echo \"@@ENDED $n\"\n";
@@ -1040,15 +1350,18 @@ fn cgroup_lines() -> String {
 
 /// The command that starts PROGRAM inside the cgroup at OOM score 0: `sh -c` puts itself in, then execs it.
 fn in_cgroup(command: &str) -> String {
+    // Expand the checked paths and quoted arguments in the calling shell. IK and G are
+    // local variables there. sh -c takes a label for $0, then the exact argv for exec.
     format!(
-        "sh -c 'echo $$ > {CGROUP}/cgroup.procs || exit 125; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec {command}'"
+        "sh -c 'echo $$ > {CGROUP}/cgroup.procs || exit 125; echo 0 > /proc/self/oom_score_adj 2>/dev/null; exec \"$@\"' oneios-cgroup {command}"
     )
 }
 
 /// The lines that refuse when the cgroup has processes (a boot or a run is going).
 fn busy_check() -> String {
+    // cgroupfs can report st_size 0 even with live processes in the group.
     format!(
-        "if [ -s {CGROUP}/cgroup.procs ]; then echo \"@@REFUSED ikernel is running ($(grep -c . {CGROUP}/cgroup.procs) processes): phone ikernel stop first\"; exit 3; fi\n"
+        "if grep -q . {CGROUP}/cgroup.procs 2>/dev/null; then echo \"@@REFUSED ikernel is running ($(grep -c . {CGROUP}/cgroup.procs) processes): phone ikernel stop first\"; exit 3; fi\n"
     )
 }
 
@@ -1166,7 +1479,7 @@ pub fn boot_script(opts: &RunOpts, gpu: bool, extra: &[String]) -> Result<String
         s += "[ -x \"$G/bin/gpu-host\" ] || { echo '@@REFUSED no gpu/bin/gpu-host: stage a build with the GPU host (build ikernel gpu)'; exit 3; }\n";
         s += "mkdir -p \"$G/tmp\"; rm -f \"$G/host.log\"\n";
         let host = in_cgroup(&format!(
-            "{BB} setsid env HOME=$G TMPDIR=$G/tmp $G/bin/gpu-host -v {GPU_SOCKET}",
+            "{BB} setsid env HOME=\"$G\" TMPDIR=\"$G/tmp\" \"$G/bin/gpu-host\" -v {GPU_SOCKET}",
             BB = crate::adb::BUSYBOX
         ));
         s += &format!("(cd \"$G\" && {host} > \"$G/host.log\" 2>&1 < /dev/null &)\n");
@@ -1679,6 +1992,8 @@ fn valid_rel_path(rel: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
+const AUTH_HELPERS: [&str; 3] = [pack::IKERNEL_PASSCODE, pack::IKERNEL_FACE_ID, pack::IKERNEL_FACE_UNLOCK];
+
 pub fn collect_update_items(
     gpuhost: Option<&Path>,
     ikernel: Option<&Path>,
@@ -1687,13 +2002,47 @@ pub fn collect_update_items(
     registry: Option<&Path>,
     bundle: Option<&Path>,
     ultra_island: Option<&Path>,
+    vpn_auth: Option<&Path>,
 ) -> Result<Vec<UpdateItem>> {
-    let mut items = Vec::new();
+    let mut items: Vec<UpdateItem> = Vec::new();
     let mut push_rt = |rel: &str, local: &Path| -> Result<()> {
         valid_rel_path(rel, "runtime file")?;
-        use oneios_package::pack;
+        // The dedicated flags and --runtime-file share one path. prepare-v54
+        // reconciles the root from the runtime, so a root-only copy would vanish.
+        if let Some(guest) =
+            rel.strip_prefix(pack::IKERNEL_GUEST).and_then(|p| p.strip_prefix('/')).filter(|p| AUTH_HELPERS.contains(p))
+        {
+            let bytes = fs::read(local).with_context(|| local.display().to_string())?;
+            let (option, identifier) = match guest {
+                pack::IKERNEL_PASSCODE => ("--passcode", "org.oneios.Passcode"),
+                pack::IKERNEL_FACE_ID => ("--face-id", "org.oneios.FaceID"),
+                _ => ("--face-unlock", "org.oneios.FaceUnlock"),
+            };
+            if guest == pack::IKERNEL_FACE_UNLOCK {
+                validate_oneios_app_header(&bytes).context("--face-unlock requires an arm64e Mach-O executable")?;
+            } else {
+                validate_island_header(&bytes).with_context(|| format!("{option} requires an arm64e Mach-O dylib"))?;
+            }
+            let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("{option} signature: {e}"))?;
+            ensure!(
+                matches!(slices.as_slice(), [s] if s.identifier == identifier),
+                "{option} requires the signed helper {identifier}"
+            );
+            let sha256 = format!("{:x}", Sha256::digest(&bytes));
+            if let Some(existing) = items.iter().find(|i| !i.in_root && i.rel == rel) {
+                ensure!(existing.sha256 == sha256, "conflicting updates for {rel}");
+                return Ok(());
+            }
+            let runtime = UpdateItem { local: local.to_owned(), rel: rel.into(), sha256, mode: "0755", in_root: false };
+            items.push(UpdateItem { rel: guest.into(), in_root: true, ..runtime.clone() });
+            items.push(runtime);
+            return Ok(());
+        }
         let guest_executable = Path::new(rel).strip_prefix(pack::IKERNEL_GUEST).is_ok_and(|path| {
             path == Path::new(pack::IKERNEL_ISLAND)
+                || path == Path::new(pack::IKERNEL_BOOT_GUARD)
+                || path == Path::new(pack::IKERNEL_VPN_AUTH)
+                || path == Path::new(pack::IKERNEL_INSTALLER)
                 || path == Path::new(pack::IKERNEL_CAMERA_ZOOM)
                 || pack::ikernel_guest_files()
                     .chain(pack::IKERNEL_APP_FILES)
@@ -1705,7 +2054,12 @@ pub fn collect_update_items(
             rel,
             "lib/guest/reims-graphics.bundle/reims-graphics" | "lib/libreims_vgpu.so" | "lib/libvulkan_freedreno.so"
         );
-        let mode = if rel.starts_with("bin/") || gpu_executable || guest_executable { "0755" } else { "0644" };
+        let switch_script = matches!(rel, "scripts/oneios_switch.sh" | "scripts/oneios_return.sh");
+        let mode = if rel.starts_with("bin/") || gpu_executable || guest_executable || switch_script {
+            "0755"
+        } else {
+            "0644"
+        };
         items.push(UpdateItem {
             local: local.to_path_buf(),
             rel: rel.to_string(),
@@ -1758,9 +2112,24 @@ pub fn collect_update_items(
             in_root: true,
         });
     }
+    if let Some(path) = vpn_auth {
+        let bytes = fs::read(path).with_context(|| path.display().to_string())?;
+        validate_island_header(&bytes).context("--vpn-auth requires an arm64e Mach-O dylib")?;
+        let slices = oneios_tweaks::macho::describe(&bytes).map_err(|e| anyhow!("--vpn-auth signature: {e}"))?;
+        if !matches!(slices.as_slice(), [s] if s.identifier == "org.oneios.VPNAuth") {
+            bail!("--vpn-auth requires the signed OneiOS VPN authentication helper");
+        }
+        items.push(UpdateItem {
+            local: path.to_owned(),
+            rel: "usr/local/lib/liboneios-vpn-auth.dylib".into(),
+            sha256: format!("{:x}", Sha256::digest(&bytes)),
+            mode: "0755",
+            in_root: true,
+        });
+    }
     if items.is_empty() {
         bail!(
-            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle or --ultra-island"
+            "nothing to update: pass --gpuhost, --ikernel, --xnuhost, --runtime-file REL=PATH, --registry, --bundle, --ultra-island, --vpn-auth, --passcode, --face-id or --face-unlock"
         );
     }
     Ok(items)
@@ -1817,6 +2186,23 @@ fn update_script(items: &[UpdateItem], original_files: &[(String, String)]) -> S
     }
     if items.iter().any(|i| !i.in_root) {
         s += "[ -d runtime ] && [ -f runtime.sha256 ] && [ -f runtime.ids ] || { echo '@@REFUSED no staged runtime in /data/local/tmp/oneios'; exit 1; }\n";
+    }
+    // A first Face ID install needs all three helpers. For a partial update
+    // validate the untouched members against the staged manifest before copying.
+    let replacing = |path: &str| items.iter().any(|item| item.in_root && item.rel == path);
+    if replacing(pack::IKERNEL_FACE_ID) || replacing(pack::IKERNEL_FACE_UNLOCK) {
+        for path in AUTH_HELPERS {
+            if replacing(path) {
+                continue;
+            }
+            let rel = format!("{}/{path}", pack::IKERNEL_GUEST);
+            s += &format!(
+                r#"f="$S/runtime/{rel}"
+expected=$(awk -v p='{rel}' '$2 == p {{print $1}}' runtime.sha256)
+[ -f "$f" ] && [ ! -L "$f" ] && [ -n "$expected" ] && [ "$(sha256sum "$f" | cut -d' ' -f1)" = "$expected" ] || {{ echo '@@REFUSED supply --passcode, --face-id and --face-unlock together for a complete Face ID kit'; exit 1; }}
+"#
+            );
+        }
     }
     for (idx, item) in items.iter().enumerate() {
         let src = format!("$P/f{idx}");
@@ -2484,7 +2870,48 @@ pub fn bench(adb: &Adb, seconds: u64, hz: u32, step: i32, save: Option<&Path>, u
 
 // ---------------------------------------------------------------- the command
 
+fn planned_update(command: &Command) -> Result<Vec<UpdateItem>> {
+    let Command::Update {
+        gpuhost,
+        ikernel,
+        xnuhost,
+        runtime_files,
+        registry,
+        bundle,
+        ultra_island,
+        vpn_auth,
+        passcode,
+        face_id,
+        face_unlock,
+    } = command
+    else {
+        return Ok(Vec::new());
+    };
+    let mut files = runtime_files.clone();
+    for (path, rel) in
+        [(passcode, pack::IKERNEL_PASSCODE), (face_id, pack::IKERNEL_FACE_ID), (face_unlock, pack::IKERNEL_FACE_UNLOCK)]
+    {
+        if let Some(path) = path {
+            let path = path.to_str().context("guest helper path is not UTF-8")?;
+            files.push(format!("{}/{rel}={path}", pack::IKERNEL_GUEST));
+        }
+    }
+    collect_update_items(
+        gpuhost.as_deref(),
+        ikernel.as_deref(),
+        xnuhost.as_deref(),
+        &files,
+        registry.as_deref(),
+        bundle.as_deref(),
+        ultra_island.as_deref(),
+        vpn_auth.as_deref(),
+    )
+}
 pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
+    if let Command::InstallJailbreak { local: true, .. } = &command {
+        ensure!(serial.is_none(), "choose --local or --serial");
+        return install_jailbreak_local().map(|_| 0);
+    }
     if let Command::UpdateV54 { local, check } = &command {
         if serial.is_some() {
             bail!("choose --local or --serial");
@@ -2561,28 +2988,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         // the files are read before the phone is asked anything
         stage_files(dir)?;
     }
-    let update_items = if let Command::Update {
-        gpuhost,
-        ikernel,
-        xnuhost,
-        runtime_files,
-        registry,
-        bundle,
-        ultra_island,
-    } = &command
-    {
-        Some(collect_update_items(
-            gpuhost.as_deref(),
-            ikernel.as_deref(),
-            xnuhost.as_deref(),
-            runtime_files,
-            registry.as_deref(),
-            bundle.as_deref(),
-            ultra_island.as_deref(),
-        )?)
-    } else {
-        None
-    };
+    let update_items = planned_update(&command)?;
     let allow_treble = matches!(
         &command,
         Command::Stage { allow_treble: true, .. }
@@ -2596,7 +3002,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
         Command::UpdateV54 { .. } => unreachable!("on-device update handled before connecting to adb"),
         Command::OldV54 { .. } => unreachable!("on-device cleanup handled before connecting to adb"),
         Command::Stage { dir, .. } => stage(&adb, &dir).map(|_| 0),
-        Command::InstallJailbreak { archive } => install_jailbreak(&adb, &archive).map(|_| 0),
+        Command::InstallJailbreak { archive, replace, .. } => install_jailbreak(&adb, &archive, replace).map(|_| 0),
         Command::InstallGuestApp { app } => install_guest_app(&adb, &app).map(|_| 0),
         Command::Clockcheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Clock).map(|_| 0),
         Command::Aiocheck { from } => clockcheck::run(&adb, &from, clockcheck::Check::Aio).map(|_| 0),
@@ -2692,7 +3098,7 @@ pub fn main(serial: Option<&str>, command: Command) -> Result<i32> {
                 island_model(&adb)?;
                 originals.push((ISLAND_LIB.trim_start_matches('/').to_owned(), island_sha(&adb)?));
             }
-            update_staged(&adb, update_items.as_deref().unwrap(), &originals).map(|_| 0)
+            update_staged(&adb, &update_items, &originals).map(|_| 0)
         }
         Command::Diag { stacks, save } => diag(&adb, stacks, save.as_deref()).map(|_| 0),
         Command::Transitions(opts) => transitions::run(&adb, opts).map(|_| 0),
@@ -2820,31 +3226,71 @@ pub fn sync_v54_cleanup_script() -> &'static str {
      done\n"
 }
 
-/// Resolve native cellular for guest preparation with the same opt-in
-/// precedence as xnuhost. The S26 opt-in applies only to the matched host.
-pub(super) fn sync_native_cellular_for_host(conf: &str, s26_ultra_host: bool) -> Result<bool> {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CellularHost {
+    S25Ultra,
+    S26Ultra,
+    Other,
+}
+
+/// Keep the physical checks in sync with xnuhost's session::native_cellular_host.
+/// A forced profile, vendor model fallback or SoC alone cannot select a radio default.
+fn cellular_host(model: &str, device: &str, soc_model: &str) -> CellularHost {
+    if model.as_bytes().get(..7).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"SM-S938"))
+        && device == "pa3q"
+        && soc_model.eq_ignore_ascii_case("SM8750")
+    {
+        CellularHost::S25Ultra
+    } else if model.eq_ignore_ascii_case("SM-S948B") && device == "m3q" && soc_model.eq_ignore_ascii_case("SM8850") {
+        CellularHost::S26Ultra
+    } else {
+        CellularHost::Other
+    }
+}
+
+fn sync_native_cellular_for_host(conf: &str, host: CellularHost) -> Result<bool> {
     let native = session_flag_opt(conf, "native-cellular")?;
     let s26 = session_flag_opt(conf, "s26-cellular")?.unwrap_or(false);
-    Ok(if s26_ultra_host { s26 && native != Some(false) } else { native == Some(true) })
-}
-
-pub(super) fn s26_ultra_host_match(model: &str, device: &str, soc_model: &str) -> bool {
-    model.eq_ignore_ascii_case("SM-S948B") && device == "m3q" && soc_model.eq_ignore_ascii_case("SM8850")
-}
-
-fn s26_ultra_adb_host_match(adb: &Adb) -> Result<bool> {
-    let props = adb.root_ok(
-        "getprop ro.product.model; getprop ro.product.device; getprop ro.soc.model",
-        "reading cellular host identity",
-    )?;
-    let mut lines = props.lines();
-    Ok(match (lines.next(), lines.next(), lines.next(), lines.next()) {
-        (Some(model), Some(device), Some(soc), None) => s26_ultra_host_match(model.trim(), device.trim(), soc.trim()),
-        _ => false,
+    Ok(match host {
+        CellularHost::S25Ultra => native.unwrap_or(true),
+        CellularHost::S26Ultra => s26 && native != Some(false),
+        CellularHost::Other => native.unwrap_or(false),
     })
 }
 
-pub(super) fn current_s26_ultra_host_match() -> bool {
+// Use the existing sync snapshot. Collect only the image's radio setting, in the
+// same order as configured_root, without importing image identity preferences.
+const CELLULAR_SNAPSHOT: &str = r#"
+printf '@@V54_CELLULAR\t%s\t%s\t%s\n' "$(getprop ro.product.model)" "$(getprop ro.product.device)" "$(getprop ro.soc.model)"
+I=/data/local/tmp/oneios/image
+for F in "$I/xnuhost.conf" "$I/overlay/userland/xnuhost.conf"; do
+    if [ -f "$F" ] && [ ! -L "$F" ]; then
+        sed -n 's/^[[:space:]]*native-cellular=/@@V54_IMAGE native-cellular=/p' "$F"
+        echo
+    fi
+done
+"#;
+
+fn sync_native_cellular_from_snapshot(snapshot: &str, conf: &str) -> Result<bool> {
+    let props = snapshot.lines().find_map(|line| line.strip_prefix("@@V54_CELLULAR\t")).unwrap_or_default();
+    let mut fields = props.split('\t');
+    let host = match (fields.next(), fields.next(), fields.next(), fields.next()) {
+        (Some(model), Some(device), Some(soc), None) => cellular_host(model.trim(), device.trim(), soc.trim()),
+        _ => CellularHost::Other,
+    };
+    if host == CellularHost::S25Ultra {
+        let mut settings = String::new();
+        for line in snapshot.lines().filter_map(|line| line.strip_prefix("@@V54_IMAGE ")) {
+            settings.push_str(line);
+            settings.push('\n');
+        }
+        settings.push_str(conf);
+        return sync_native_cellular_for_host(&settings, host);
+    }
+    sync_native_cellular_for_host(conf, host)
+}
+
+fn current_cellular_host() -> CellularHost {
     let property = |name: &str| {
         std::process::Command::new("/system/bin/getprop")
             .arg(name)
@@ -2855,8 +3301,8 @@ pub(super) fn current_s26_ultra_host_match() -> bool {
             .map(|value| value.trim().to_owned())
     };
     match (property("ro.product.model"), property("ro.product.device"), property("ro.soc.model")) {
-        (Some(model), Some(device), Some(soc_model)) => s26_ultra_host_match(&model, &device, &soc_model),
-        _ => false,
+        (Some(model), Some(device), Some(soc_model)) => cellular_host(&model, &device, &soc_model),
+        _ => CellularHost::Other,
     }
 }
 
@@ -3220,8 +3666,8 @@ fn configure_island(bytes: &[u8], install: IslandInstall<'_>) -> Result<Option<V
 /// 2. Pulls existing preferences, `disabled.plist`, and `System/Library/xpc/launchd.plist`, merges hosted
 ///    `prefs.toml` (including Always-On Display + `Preferences` watchdog exemptions + clearing `SBDontLockEver`) +
 ///    `launchd.rs` disables + `ensure_own_jobs()` (`dev.idroid.dns` & `dev.idroid.installd`), and stages them back
-///    atomically with SHA-256 verification. CommCenter and its mobile helper are enabled when the session
-///    configuration sets `native-cellular=1` or `s26-cellular=1` (explicit `native-cellular=0` wins). Re-run this command after changing that setting.
+///    atomically with SHA-256 verification. CommCenter defaults on for the matched S25 Ultra. The matched
+///    S26 Ultra requires `s26-cellular=1`. Elsewhere use `native-cellular=1`. Explicit `native-cellular=0` wins.
 /// 3. Rebuilds the V54 rear groups and front camera from the saved original for HAL video, MultiCam and microphone input
 ///    and 12 MP stills. Seeds JPEG only if Camera has no saved format.
 /// 4. Optionally stages `Library/Audio/Plug-Ins/HAL/iDroidAudio.driver/{iDroidAudio,Info.plist}` and
@@ -3481,6 +3927,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
          else echo '@@V54_CAMERA_ABSENT'\n\
          fi\n"
     );
+    pull_script += CELLULAR_SNAPSHOT;
     pull_script += &replaykit_snapshot();
     if devicetree.is_none() {
         pull_script += "cp \"$R/System/Library/Caches/idroid/DeviceTree\" \"$P/DeviceTree\"\n";
@@ -3514,7 +3961,7 @@ fn sync_v54(adb: &Adb, input: V54Input<'_>) -> Result<()> {
     let conf_local = work.join("xnuhost.conf");
     adb.pull(&format!("{pull_dir}/xnuhost.conf"), &conf_local.display().to_string())?;
     let conf_text = fs::read_to_string(&conf_local).with_context(|| conf_local.display().to_string())?;
-    let native_cellular = sync_native_cellular_for_host(&conf_text, s26_ultra_adb_host_match(adb)?)?;
+    let native_cellular = sync_native_cellular_from_snapshot(&r.out, &conf_text)?;
     let bb_local = work.join("baseband_version");
     let host_baseband = adb
         .pull(&format!("{pull_dir}/baseband_version"), &bb_local.display().to_string())
@@ -3904,6 +4351,409 @@ echo "@@CACHE_OK patched-3x"
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn jailbreak_install_defaults_to_the_built_archive_and_keeps_existing_packages() {
+        use clap::{FromArgMatches, Subcommand};
+        let parse = |args: &[&str]| {
+            let cmd = Command::augment_subcommands(clap::Command::new("ikernel"));
+            let Command::InstallJailbreak { archive, replace, local: false } =
+                Command::from_arg_matches(&cmd.try_get_matches_from(args).unwrap()).unwrap()
+            else {
+                panic!("wrong subcommand")
+            };
+            (archive, replace)
+        };
+        assert_eq!(
+            parse(&["ikernel", "install-jailbreak"]),
+            (PathBuf::from("out/ikernel-cache/jailbreak/jb.tar.gz"), false)
+        );
+        assert_eq!(
+            parse(&["ikernel", "install-jailbreak", "--archive", "other.tgz", "--replace"]),
+            (PathBuf::from("other.tgz"), true)
+        );
+    }
+
+    #[test]
+    fn jailbreak_local_accepts_only_stdin_on_rooted_android() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let args = ["ikernel", "install-jailbreak", "--local"];
+        for extra in [&["--archive", "file"][..], &["--replace"], &["/tmp/stage"]] {
+            assert!(Cli::try_parse_from(args.iter().chain(extra)).is_err());
+        }
+        let parse = || Cli::try_parse_from(args).unwrap().cmd;
+        assert!(matches!(parse(), Command::InstallJailbreak { local: true, replace: false, .. }));
+        assert!(main(Some("SERIAL"), parse()).unwrap_err().to_string().contains("--serial"));
+        #[cfg(not(target_os = "android"))]
+        assert!(main(None, parse()).unwrap_err().to_string().contains("Android root"));
+    }
+
+    #[cfg(unix)]
+    mod jailbreak {
+        use super::*;
+        use oneios_fwprep::plistx::{dict, marshal_binary, s};
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        const INSTALLER: &str = "Applications/OneInstaller.app";
+        const LEGACY: &str = "Applications/TrollStoreLite.app";
+        const STATUS: &str = "Library/dpkg/status";
+        const TWEAKS: &str = ".oneios_tweaks_enabled";
+        const KSU: &str = "data/adb/ksu/bin/busybox";
+
+        struct Fixture {
+            top: PathBuf,
+            src: PathBuf,
+            jb: PathBuf,
+        }
+
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.top);
+            }
+        }
+
+        impl Fixture {
+            fn new(name: &str) -> Self {
+                let top = std::env::temp_dir()
+                    .canonicalize()
+                    .unwrap()
+                    .join(format!("oneios-jb-{name}-{}", std::process::id()));
+                fs::create_dir(&top).unwrap();
+                let src = top.join("src");
+                let jb = top.join("root/private/var/jb");
+                fs::create_dir_all(jb.parent().unwrap()).unwrap();
+                for rel in [
+                    "Applications/Sileo.app/Info.plist",
+                    "Applications/Sileo.app/Sileo",
+                    "Applications/OneInstaller.app/TrollStoreLite",
+                    "Applications/OneInstaller.app/trollstorehelper",
+                    "usr/bin/oneios-ipa",
+                    "usr/bin/uicache",
+                    "usr/bin/dpkg",
+                    "usr/bin/apt",
+                    "usr/bin/ldid",
+                    "usr/lib/libplist-2.0.3.dylib",
+                    "etc/apt/sources.list",
+                    "var/mobile/profile",
+                    STATUS,
+                    TWEAKS,
+                ] {
+                    let f = src.join(rel);
+                    fs::create_dir_all(f.parent().unwrap()).unwrap();
+                    fs::write(&f, "new").unwrap();
+                    fs::set_permissions(&f, fs::Permissions::from_mode(0o755)).unwrap();
+                }
+                let info = dict([
+                    ("CFBundleIdentifier", s("com.opa334.TrollStoreLite")),
+                    ("CFBundleExecutable", s("TrollStoreLite")),
+                ]);
+                fs::write(src.join(INSTALLER).join("Info.plist"), marshal_binary(&info).unwrap()).unwrap();
+                // Exercise the actual shell script and tar. Only chown requires a root stand-in.
+                let busybox = top.join(KSU);
+                fs::create_dir_all(busybox.parent().unwrap()).unwrap();
+                fs::write(
+                    &busybox,
+                    r#"#!/bin/sh
+case "$1" in
+    --list) printf '%s\n' sha256sum tar chown ;;
+    '') echo 'chown sha256sum tar' ;;
+    chown) echo "$@" >> "$0.log" ;;
+    *) exec "$@" ;;
+esac
+"#,
+                )
+                .unwrap();
+                fs::set_permissions(&busybox, fs::Permissions::from_mode(0o755)).unwrap();
+                Self { top, src, jb }
+            }
+
+            fn run(&self, replace: bool, preamble: &str) -> Result<String> {
+                let archive = self.top.join("jb.tar.gz");
+                let status = std::process::Command::new("tar")
+                    .current_dir(&self.top)
+                    .env("COPYFILE_DISABLE", "1")
+                    .args(["-czf", "jb.tar.gz", "-C", "src", "."])
+                    .status()?;
+                ensure!(status.success(), "fixture tar failed");
+                validate_jailbreak_archive(&archive)?;
+                let script = install_jailbreak_script(
+                    archive.to_str().unwrap(),
+                    &oneios_common::sha256_file(&archive)?.1,
+                    self.top.join("root").to_str().unwrap(),
+                    replace,
+                )
+                .replace("/data/adb/", "./data/adb/")
+                .replace("/system/bin/toybox", "./system/bin/toybox");
+                let output = std::process::Command::new("sh")
+                    .current_dir(&self.top)
+                    .arg("-c")
+                    .arg(format!("pidof() {{ return 1; }}\n{preamble}\n{script}"))
+                    .output()?;
+                assert!(!archive.exists());
+                ensure!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+                Ok(String::from_utf8(output.stdout)?)
+            }
+
+            fn read(&self, rel: &str) -> String {
+                fs::read_to_string(self.jb.join(rel)).unwrap()
+            }
+        }
+
+        #[test]
+        fn installs_without_kernelsu_using_the_other_root_managers_or_android() {
+            for (name, path) in [
+                ("apatch", "data/adb/ap/bin/busybox"),
+                ("magisk", "data/adb/magisk/busybox"),
+                ("android", "system/bin/toybox"),
+            ] {
+                let f = Fixture::new(name);
+                let tool = f.top.join(path);
+                fs::create_dir_all(tool.parent().unwrap()).unwrap();
+                fs::rename(f.top.join(KSU), &tool).unwrap();
+                assert!(f.run(false, "").unwrap().contains("Sileo and OneInstaller"));
+                assert_eq!(f.read(STATUS), "new");
+                assert!(fs::read_to_string(tool.with_extension("log")).unwrap().contains("chown -hR 501:501"));
+            }
+        }
+
+        #[test]
+        fn incomplete_busybox_falls_back_or_reports_missing_tools() {
+            let f = Fixture::new("incomplete");
+            let ksu = f.top.join(KSU);
+            let toybox = f.top.join("system/bin/toybox");
+            fs::create_dir_all(toybox.parent().unwrap()).unwrap();
+            fs::rename(&ksu, &toybox).unwrap();
+            fs::write(&ksu, "#!/bin/sh\nprintf '%s\\n' sha256sum start chown\n").unwrap();
+            fs::set_permissions(&ksu, fs::Permissions::from_mode(0o755)).unwrap();
+            // 'start' is not 'tar'. Skip this BusyBox before trying to unpack anything.
+            f.run(false, "").unwrap();
+            fs::remove_file(toybox).unwrap();
+            fs::write(f.jb.join(STATUS), "old").unwrap();
+            let error = f.run(true, "").unwrap_err().to_string();
+            assert!(error.contains("needs BusyBox or Android Toybox"), "{error}");
+            assert_eq!(f.read(STATUS), "old");
+            assert!(!f.jb.parent().unwrap().join(".jb-bootstrap-new").exists());
+        }
+
+        #[test]
+        fn failed_sha256sum_stops_extraction_even_with_a_matching_digest() {
+            let f = Fixture::new("failed-hash");
+            fs::write(
+                f.top.join(KSU),
+                r#"#!/bin/sh
+case "$1" in
+    --list) printf '%s\n' sha256sum tar chown ;;
+    sha256sum) sha256sum "$2"; exit 1 ;;
+    *) touch unexpected; exit 1 ;;
+esac
+"#,
+            )
+            .unwrap();
+            let error = f.run(false, "").unwrap_err().to_string();
+            assert!(error.contains("sha256sum failed"), "{error}");
+            assert!(!f.top.join("unexpected").exists());
+            assert!(!f.jb.exists());
+            assert!(!f.jb.parent().unwrap().join(".jb-bootstrap-new").exists());
+        }
+
+        #[test]
+        fn local_upload_is_bounded_private_exclusive_and_cleaned_up() {
+            use std::os::unix::fs::MetadataExt;
+            let f = Fixture::new("stdin");
+            let receive = |bytes: &[u8]| receive_bootstrap(&f.top, bytes, 4);
+            assert!(receive(b"").is_err());
+            assert!(receive(b"12345").is_err());
+            let upload = receive(b"1234").unwrap();
+            let meta = upload.0.metadata().unwrap();
+            assert_eq!(meta.mode() & 0o777, 0o600);
+            assert_eq!(meta.uid(), f.top.metadata().unwrap().uid());
+            assert!(receive(b"new").is_err());
+            assert_eq!(fs::read(&upload.0).unwrap(), b"1234");
+            let path = upload.0.clone();
+            drop(upload);
+            assert!(!path.exists());
+            symlink(f.src.join(STATUS), &path).unwrap();
+            assert!(receive(b"bad").is_err());
+            assert_eq!(fs::read(&path).unwrap(), b"new");
+        }
+
+        #[test]
+        fn fresh_install_sets_ownership_and_never_opts_into_tweaks() {
+            use std::os::unix::fs::MetadataExt;
+            let f = Fixture::new("fresh");
+            for (dir, mode) in [("tmp", 0o1777), ("var/lib/apt/sileolists", 0o777)] {
+                fs::create_dir_all(f.src.join(dir)).unwrap();
+                fs::set_permissions(f.src.join(dir), fs::Permissions::from_mode(mode)).unwrap();
+            }
+            assert!(f.run(false, "echo corrupt >> jb.tar.gz").unwrap_err().to_string().contains("SHA-256 mismatch"));
+            assert!(!f.jb.exists());
+            assert!(f.run(false, "pidof() { return 0; }").unwrap_err().to_string().contains("stop iOS"));
+            assert!(!f.jb.exists());
+            assert!(f.run(false, "").unwrap().contains("Sileo and OneInstaller"));
+            for rel in [
+                "usr/bin/dpkg",
+                "usr/bin/apt",
+                STATUS,
+                "var/mobile/profile",
+                "Applications/OneInstaller.app/trollstorehelper",
+            ] {
+                assert_eq!(f.read(rel), "new");
+            }
+            assert_eq!(f.read(".oneios_jb_enabled"), "1\n");
+            assert!(!f.jb.join(TWEAKS).exists());
+            assert_eq!(f.jb.join("tmp").metadata().unwrap().mode() & 0o7777, 0o1777);
+            assert_eq!(f.jb.join("var/lib/apt/sileolists").metadata().unwrap().mode() & 0o7777, 0o777);
+            let work = f.jb.parent().unwrap().join(".jb-bootstrap-new");
+            assert!(!work.exists());
+            let staging = work.join("new");
+            assert_eq!(
+                fs::read_to_string(f.top.join(KSU).with_extension("log")).unwrap(),
+                format!("chown -hR 0:0 {0}\nchown -hR 501:501 {0}/var/mobile\n", staging.display())
+            );
+        }
+
+        #[test]
+        fn preflight_accepts_guest_links_and_rejects_escaping_links() {
+            let f = Fixture::new("links");
+            symlink("/var/db/timezone/localtime", f.src.join("etc/localtime")).unwrap();
+            symlink("/var/jb/usr/bin/dpkg", f.src.join("usr/bin/absolute")).unwrap();
+            symlink("../bin/dpkg", f.src.join("usr/bin/relative")).unwrap();
+            f.run(false, "").unwrap();
+            assert_eq!(fs::read_link(f.jb.join("usr/bin/relative")).unwrap(), Path::new("../bin/dpkg"));
+            let link = f.src.join("usr/bin/escape");
+            for target in ["/data/local/tmp", "/var/jb/../other", "../../../outside"] {
+                symlink(target, &link).unwrap();
+                assert!(f.run(false, "").unwrap_err().to_string().contains("unsafe bootstrap symlink"));
+                fs::remove_file(&link).unwrap();
+            }
+        }
+
+        #[test]
+        fn managed_refresh_keeps_packages_sources_settings_and_optional_apps() {
+            let f = Fixture::new("managed");
+            fs::rename(f.src.join(INSTALLER), f.top.join("app")).unwrap();
+            assert!(!f.run(false, "").unwrap().contains("OneInstaller"));
+            fs::create_dir(f.jb.join(LEGACY)).unwrap();
+            fs::remove_file(f.jb.join("usr/bin/ldid")).unwrap();
+            let keep =
+                [STATUS, "etc/apt/sources.list", "usr/bin/local-package", "usr/lib/libplist-2.0.3.dylib", TWEAKS];
+            let renew = ["Applications/Sileo.app/Sileo", "usr/bin/uicache", "usr/bin/oneios-ipa"];
+            for rel in keep.into_iter().chain(renew) {
+                fs::write(f.jb.join(rel), "old").unwrap();
+            }
+            fs::rename(f.top.join("app"), f.src.join(INSTALLER)).unwrap();
+            assert!(f.run(false, "").unwrap().contains("kept installed packages"));
+            assert!(!f.jb.join(LEGACY).exists());
+            assert_eq!(f.read("usr/bin/ldid"), "new");
+            for rel in keep {
+                assert_eq!(f.read(rel), "old");
+            }
+            for rel in renew {
+                assert_eq!(f.read(rel), "new");
+            }
+            let binary = "Applications/OneInstaller.app/TrollStoreLite";
+            assert_eq!(f.read(binary), "new");
+            fs::remove_dir_all(f.src.join(INSTALLER)).unwrap();
+            fs::write(f.jb.join(binary), "user").unwrap();
+            f.run(false, "").unwrap();
+            assert_eq!(f.read(binary), "user");
+        }
+
+        #[test]
+        fn malformed_installer_cannot_replace_a_working_install() {
+            let f = Fixture::new("bad-app");
+            f.run(false, "").unwrap();
+            fs::write(f.jb.join(STATUS), "old").unwrap();
+            let app = f.src.join(INSTALLER);
+            for name in ["TrollStoreLite", "trollstorehelper"] {
+                let binary = app.join(name);
+                fs::set_permissions(&binary, fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(f.run(true, "").unwrap_err().to_string().contains("incomplete OneInstaller"));
+                fs::set_permissions(binary, fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let info = app.join("Info.plist");
+            fs::write(&info, "invalid").unwrap();
+            assert!(f.run(false, "").unwrap_err().to_string().contains("OneInstaller Info.plist"));
+            fs::remove_file(&info).unwrap();
+            assert!(f.run(false, "").unwrap_err().to_string().contains("incomplete OneInstaller"));
+            assert_eq!(f.read(STATUS), "old");
+        }
+
+        #[test]
+        fn unmanaged_linked_and_interrupted_installs_are_protected() {
+            let f = Fixture::new("unmanaged");
+            fs::create_dir(&f.jb).unwrap();
+            fs::write(f.jb.join("user"), "old").unwrap();
+            assert!(f.run(false, "").is_err());
+            assert!(f.run(true, "").is_err());
+            let marker = f.jb.join(".oneios_jb_enabled");
+            symlink("user", &marker).unwrap();
+            assert!(f.run(false, "").is_err());
+            fs::remove_file(&marker).unwrap();
+            fs::write(marker, "1").unwrap();
+            let outside = f.top.join("outside");
+            fs::create_dir(&outside).unwrap();
+            symlink(&outside, f.jb.join("usr")).unwrap();
+            assert!(f.run(false, "").unwrap_err().to_string().contains("unsafe /var/jb/usr"));
+            assert!(!outside.join("bin").exists());
+            assert_eq!(f.read("user"), "old");
+            fs::rename(&f.jb, f.top.join("previous")).unwrap();
+            symlink(f.top.join("previous"), &f.jb).unwrap();
+            assert!(f.run(true, "").is_err());
+            fs::remove_file(&f.jb).unwrap();
+            let work = f.jb.parent().unwrap().join(".jb-bootstrap-new");
+            fs::create_dir(&work).unwrap();
+            fs::write(work.join("backup"), "saved").unwrap();
+            assert!(f.run(false, "").is_err());
+            assert_eq!(fs::read_to_string(work.join("backup")).unwrap(), "saved");
+        }
+
+        #[test]
+        fn failed_moves_restore_apps_helpers_and_the_complete_previous_tree() {
+            let f = Fixture::new("rollback");
+            f.run(false, "").unwrap();
+            let previous = [
+                STATUS,
+                "Applications/Sileo.app/Sileo",
+                "usr/bin/oneios-ipa",
+                "usr/bin/uicache",
+                "Applications/OneInstaller.app/TrollStoreLite",
+            ];
+            for rel in previous {
+                fs::write(f.jb.join(rel), "old").unwrap();
+            }
+            fs::create_dir(f.jb.join(LEGACY)).unwrap();
+            let fail_last =
+                r#"mv() { case "$1" in */new/Applications/OneInstaller.app) return 1;; esac; command mv "$@"; }"#;
+            assert!(f.run(false, fail_last).is_err());
+            for rel in previous {
+                assert_eq!(f.read(rel), "old");
+            }
+            assert!(f.jb.join(LEGACY).is_dir());
+            let fail_tree = r#"mv() { case "$1" in */.jb-bootstrap-new/new) return 1;; esac; command mv "$@"; }"#;
+            assert!(f.run(true, fail_tree).is_err());
+            assert_eq!(f.read(STATUS), "old");
+            let fixed_time = "date() { echo 123; }";
+            f.run(true, fixed_time).unwrap();
+            assert_eq!(f.read(STATUS), "new");
+            assert!(f.run(true, fixed_time).unwrap_err().to_string().contains("backup already exists"));
+            let previous = f.jb.parent().unwrap().join("jb.old-123");
+            assert_eq!(fs::read_to_string(previous.join(STATUS)).unwrap(), "old");
+        }
+    }
+
+    #[test]
+    fn relative_paths_reject_tildes() {
+        assert!(super::valid_rel_path("assets/icon@3x.png", "file").is_ok());
+        for path in ["~/file", "assets/icon~ipad.png", "assets/~user"] {
+            assert!(super::valid_rel_path(path, "file").is_err(), "{path}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn cold_gpu_cache_preserves_both_runs_and_refuses_double_parking() {
@@ -4253,6 +5103,27 @@ mod tests {
     }
 
     #[test]
+    fn vpn_auth_update_rejects_unsigned_or_invalid_helpers() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let dir = std::env::temp_dir().join(format!("oneios-test-vpn-auth-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let payload = dir.join("helper.dylib");
+        let parsed = Cli::try_parse_from(["ikernel", "update", "--vpn-auth", payload.to_str().unwrap()]).unwrap();
+        assert!(matches!(parsed.cmd, Command::Update { vpn_auth: Some(ref path), .. } if path == &payload));
+        fs::write(&payload, b"invalid").unwrap();
+        assert!(collect_update_items(None, None, None, &[], None, None, None, Some(&payload)).is_err());
+        let unsigned = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
+        fs::write(&payload, unsigned).unwrap();
+        assert!(collect_update_items(None, None, None, &[], None, None, None, Some(&payload)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn update_existing_island_is_scoped_and_checks_original() {
         use clap::Parser;
         #[derive(Parser)]
@@ -4263,10 +5134,11 @@ mod tests {
         assert!(matches!(Cli::try_parse_from(["ikernel", "island"]).unwrap().cmd, Command::Island));
         let dir = std::env::temp_dir().join(format!("oneios-test-island-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
+        let dir = fs::canonicalize(dir).unwrap();
         let payload = dir.join("new.dylib");
         let parsed = Cli::try_parse_from(["ikernel", "update", "--ultra-island", payload.to_str().unwrap()]).unwrap();
         assert!(matches!(parsed.cmd,Command::Update{ultra_island:Some(ref path),..} if path==&payload));
-        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload));
+        let collect = || collect_update_items(None, None, None, &[], None, None, Some(&payload), None);
         fs::write(&payload, b"invalid").unwrap();
         assert!(collect().is_err());
         let header = [0xfeedfacfu32, 0x0100000c, 0x80000002, 6, 0, 0, 0, 0].map(u32::to_le_bytes).concat();
@@ -4458,6 +5330,25 @@ mod tests {
     }
 
     #[test]
+    fn cgroup_launch_preserves_local_paths_and_arguments() {
+        let launch = in_cgroup("\"$IK\" '%s\\n' \"$G/gpu host\" 'two words'");
+        // Exercise both shells using an ordinary stdout sink, without touching a cgroup.
+        let launch = launch
+            .replace(&format!("{CGROUP}/cgroup.procs"), "/dev/null")
+            .replace("/proc/self/oom_score_adj", "/dev/null");
+        let result = std::process::Command::new("sh")
+            .env_remove("IK")
+            .env_remove("G")
+            .args(["-c", &format!("IK=printf; G='a directory'; {launch}")])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result.stderr);
+        assert_eq!(result.stdout, b"a directory/gpu host\ntwo words\n");
+        assert!(busy_check().contains("grep -q ."));
+        assert_eq!(stop_lines().matches("grep -q .").count(), 2);
+    }
+
+    #[test]
     fn run_script_quotes_and_cleans_up() {
         let opts = RunOpts { reference: true, log: Some("trap,missing".into()) };
         let s = run_script(&opts, &["/usr/local/bin/hello".into(), "a=1".into()], 30, "run-ref.log").unwrap();
@@ -4486,7 +5377,7 @@ mod tests {
         }
         let g = boot_script(&RunOpts { reference: true, log: None }, true, &[]).unwrap();
         assert!(g.contains("--gpu @oneios-ikernel-gpu --gpu-not cameracaptured"));
-        assert!(g.contains("gpu-host -v @oneios-ikernel-gpu"));
+        assert!(g.contains("\"$G/bin/gpu-host\" -v @oneios-ikernel-gpu"));
         assert!(boot_script(&RunOpts::default(), false, &["a;b".into()]).is_err());
     }
 
@@ -4628,6 +5519,83 @@ mod tests {
     }
 
     #[test]
+    fn auth_helpers_update_both_copies_and_reject_incomplete_first_installs() {
+        use clap::Parser;
+        use oneios_testkit::fixture::signed_macho;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: Command,
+        }
+        let dir = std::env::temp_dir().join(format!("oneios-guest-auth-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let _cleanup = oneios_common::job::temp(&dir);
+        let mut args = vec!["ikernel".to_owned(), "update".to_owned()];
+        for (flag, id, kind) in [
+            ("--passcode", "org.oneios.Passcode", 6),
+            ("--face-id", "org.oneios.FaceID", 6),
+            ("--face-unlock", "org.oneios.FaceUnlock", 2),
+        ] {
+            let src = dir.join(id);
+            fs::write(&src, signed_macho(id, kind, true, b"fixture").0).unwrap();
+            args.extend([flag.to_owned(), src.display().to_string()]);
+        }
+        let plan = |args: &[String]| planned_update(&Cli::try_parse_from(args).unwrap().cmd);
+        let passcode = plan(&args[..4]).unwrap();
+        assert_eq!(passcode.len(), 2);
+        let partial = plan(&[&args[..2], &args[4..6]].concat()).unwrap();
+        let rel = format!("{}/{}", pack::IKERNEL_GUEST, pack::IKERNEL_PASSCODE);
+        args.extend(["--runtime-file".into(), format!("{rel}={}", args[3])]);
+        let items = plan(&args).unwrap();
+        assert_eq!(items.len(), 6);
+        for name in AUTH_HELPERS {
+            let root = items.iter().find(|i| i.in_root && i.rel == name).unwrap();
+            let kit = items.iter().find(|i| !i.in_root && i.rel == format!("{}/{name}", pack::IKERNEL_GUEST)).unwrap();
+            assert_eq!((&root.sha256, root.mode), (&kit.sha256, "0755"));
+            assert_eq!(kit.mode, "0755");
+        }
+        let other = dir.join("other");
+        fs::write(&other, signed_macho("org.oneios.Passcode", 6, true, b"other").0).unwrap();
+        *args.last_mut().unwrap() = format!("{rel}={}", other.display());
+        assert!(plan(&args).unwrap_err().to_string().contains("conflicting updates"));
+
+        // The on-device script uses Android/Linux stat -c.
+        if cfg!(target_os = "linux") {
+            fs::create_dir(dir.join("runtime")).unwrap();
+            fs::create_dir(dir.join("ikernel-root")).unwrap();
+            fs::write(dir.join("runtime.sha256"), "").unwrap();
+            fs::write(dir.join("runtime.ids"), "").unwrap();
+            let run = |entries: &[UpdateItem]| {
+                let stage = dir.join("staged");
+                fs::create_dir_all(&stage).unwrap();
+                for (idx, item) in entries.iter().enumerate() {
+                    fs::copy(&item.local, stage.join(format!("f{idx}"))).unwrap();
+                }
+                let script = update_script(entries, &[])
+                    .replace("S=/data/local/tmp/oneios\n", &format!("S={}\n", dir.display()))
+                    .replace(&format!("P={PUSH}-upd\n"), &format!("P={}\n", stage.display()));
+                std::process::Command::new("sh")
+                    .args(["-c", &format!("pidof() {{ return 1; }}\nchown() {{ :; }}\nsync() {{ :; }}\n{script}")])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            };
+            assert!(!run(&partial));
+            assert!(!dir.join("ikernel-root").join(pack::IKERNEL_FACE_ID).exists());
+            assert!(run(&items));
+            assert!(run(&partial));
+            let sums = fs::read_to_string(dir.join("runtime.sha256")).unwrap();
+            let ids = fs::read_to_string(dir.join("runtime.ids")).unwrap();
+            for item in items.iter().filter(|i| !i.in_root) {
+                assert!(sums.contains(&format!("{}  {}\n", item.sha256, item.rel)));
+                assert!(ids.contains(&format!(" {}\n", item.rel)));
+            }
+        }
+    }
+
+    #[test]
     fn update_items_and_script_refresh_sha_and_ids() {
         let dir = std::env::temp_dir().join(format!("oneios-ikernel-upd-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -4636,7 +5604,7 @@ mod tests {
         let reg = dir.join("registry.bin");
         fs::write(&gh, b"fake-gpuhost").unwrap();
         fs::write(&reg, b"fake-reg").unwrap();
-        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None).unwrap();
+        let items = collect_update_items(Some(&gh), None, None, &[], Some(&reg), None, None, None).unwrap();
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].rel, "bin/ikernel-gpuhost");
         assert_eq!(items[0].mode, "0755");
@@ -4649,7 +5617,11 @@ mod tests {
         let root_only = update_script(&items[1..], &[]);
         assert!(root_only.find("pidof xnuhost ikernel").unwrap() < root_only.find("cp ").unwrap());
         assert!(!root_only.contains("runtime.sha256"));
-        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None).is_err());
+        assert!(collect_update_items(None, None, None, &["../bad=x".into()], None, None, None, None).is_err());
+        let files = ["scripts/oneios_switch.sh", "scripts/oneios_return.sh", "runtime.json"]
+            .map(|rel| format!("{rel}={}", gh.display()));
+        let update = collect_update_items(None, None, None, &files, None, None, None, None).unwrap();
+        assert_eq!(update.iter().map(|item| item.mode).collect::<Vec<_>>(), ["0755", "0755", "0644"]);
         let bundle = collect_update_items(
             None,
             None,
@@ -4667,7 +5639,10 @@ mod tests {
                 ),
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/OneiOS={}", gh.display()),
                 format!("lib/guest/ikernel/24B156/Applications/OneiOS.app/AppIcon60x60-3x.png={}", reg.display()),
+                format!("lib/guest/ikernel/24B156/usr/local/lib/liboneios-boot-guard.dylib={}", gh.display()),
+                format!("lib/guest/ikernel/24B156/usr/local/lib/liboneios-vpn-auth.dylib={}", gh.display()),
             ],
+            None,
             None,
             None,
             None,
@@ -4682,6 +5657,8 @@ mod tests {
         assert_eq!(bundle[6].mode, "0644");
         assert_eq!(bundle[7].mode, "0755");
         assert_eq!(bundle[8].mode, "0644");
+        assert_eq!(bundle[9].mode, "0755");
+        assert_eq!(bundle[10].mode, "0755");
         assert!(dns_payload(&gh).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -4770,18 +5747,39 @@ mod tests {
     }
 
     #[test]
-    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s26() {
-        assert!(!sync_native_cellular_for_host("", true).unwrap());
-        assert!(!sync_native_cellular_for_host("", false).unwrap());
-        assert!(sync_native_cellular_for_host("s26-cellular=1", true).unwrap());
-        assert!(!sync_native_cellular_for_host("s26-cellular=1", false).unwrap());
-        assert!(!sync_native_cellular_for_host("s26-cellular=0", true).unwrap());
-        assert!(!sync_native_cellular_for_host("native-cellular=0", true).unwrap());
-        assert!(!sync_native_cellular_for_host("native-cellular=1", true).unwrap());
-        assert!(sync_native_cellular_for_host("native-cellular=1", false).unwrap());
-        assert!(s26_ultra_host_match("SM-S948B", "m3q", "SM8850"));
-        assert!(!s26_ultra_host_match("SM-S948U", "m3q", "SM8850"));
-        assert!(!s26_ultra_host_match("SM-S948B", "m3q", "SM8850\n"));
+    fn sync_v54_native_cellular_defaults_only_on_physically_matched_s25_ultra() {
+        use CellularHost::*;
+        for model in ["SM-S938B", "SM-S938U1", "sm-s938n"] {
+            let host = cellular_host(model, "pa3q", "sm8750");
+            assert_eq!(host, S25Ultra);
+            assert!(sync_native_cellular_for_host("", host).unwrap());
+            assert!(sync_native_cellular_for_host("native-cellular=1\ns26-cellular=0", host).unwrap());
+            assert!(!sync_native_cellular_for_host("native-cellular=0\ns26-cellular=1", host).unwrap());
+        }
+        for (model, device, soc) in [
+            ("SM-S931B", "pa1q", "SM8750"),
+            ("SM-S936B", "pa3q", "SM8750"),
+            ("SM-S938U", "pa2q", "SM8750"),
+            ("SM-S938U", "PA3Q", "SM8750"),
+            ("SM-S938U", "pa3q", "SM8650"),
+            ("SM-S938U", "pa3q", ""),
+            ("", "pa3q", "SM8750"),
+            ("SM-S928B", "e3q", "SM8650"),
+            ("SM-S948U", "m3q", "SM8850"),
+            ("SM-S948B", "m3q", "SM8850\n"),
+        ] {
+            let host = cellular_host(model, device, soc);
+            assert_eq!(host, Other, "{model}/{device}/{soc}");
+            assert!(!sync_native_cellular_for_host("host-device=galaxy-s25-ultra\ns26-cellular=1", host).unwrap());
+            assert!(sync_native_cellular_for_host("native-cellular=1", host).unwrap());
+        }
+        let s26 = cellular_host("SM-S948B", "m3q", "SM8850");
+        assert_eq!(s26, S26Ultra);
+        assert!(!sync_native_cellular_for_host("", s26).unwrap());
+        assert!(sync_native_cellular_for_host("s26-cellular=1", s26).unwrap());
+        assert!(!sync_native_cellular_for_host("s26-cellular=0", s26).unwrap());
+        assert!(!sync_native_cellular_for_host("native-cellular=0", s26).unwrap());
+        assert!(!sync_native_cellular_for_host("native-cellular=1", s26).unwrap());
     }
 
     #[test]
@@ -4807,32 +5805,50 @@ mod tests {
     }
 
     #[test]
+    fn sync_v54_s25_cellular_respects_image_then_overlay_then_user_settings() {
+        let props = "@@V54_CELLULAR\tSM-S938U1\tpa3q\tSM8750\r\n";
+        assert!(sync_native_cellular_from_snapshot(props, "").unwrap());
+        let image = format!("{props}@@V54_IMAGE native-cellular=0\n");
+        assert!(!sync_native_cellular_from_snapshot(&image, "").unwrap());
+        assert!(sync_native_cellular_from_snapshot(&image, "native-cellular=1").unwrap());
+        let overlay = format!("{image}@@V54_IMAGE native-cellular=1\n");
+        assert!(sync_native_cellular_from_snapshot(&overlay, "").unwrap());
+        assert!(!sync_native_cellular_from_snapshot(&overlay, "native-cellular=0").unwrap());
+        for incomplete in ["", "@@V54_CELLULAR\tSM-S938B\tpa3q", "@@V54_CELLULAR\tSM-S938B\tpa3q\tSM8750\textra"] {
+            assert!(!sync_native_cellular_from_snapshot(incomplete, "").unwrap());
+        }
+    }
+
+    #[test]
     fn sync_v54_reads_native_cellular_from_session_config() {
-        assert!(!sync_native_cellular_for_host("", false).unwrap());
+        use CellularHost::*;
+        assert!(!sync_native_cellular_for_host("", Other).unwrap());
         assert!(!sync_native_cellular_for_host(
             "# native-cellular=1\n# s26-cellular=1\nother-native-cellular=1\n",
-            true
+            S26Ultra
         )
         .unwrap());
         for value in ["1", "yes", "true"] {
-            assert!(sync_native_cellular_for_host(&format!("  native-cellular={value}\r\n"), false).unwrap());
-            assert!(sync_native_cellular_for_host(&format!("  s26-cellular={value}\r\n"), true).unwrap());
+            assert!(sync_native_cellular_for_host(&format!("  native-cellular={value}\r\n"), Other).unwrap());
+            assert!(sync_native_cellular_for_host(&format!("  s26-cellular={value}\r\n"), S26Ultra).unwrap());
         }
         for value in ["0", "no", "false"] {
-            assert!(!sync_native_cellular_for_host(&format!("native-cellular=1\nnative-cellular={value}\n"), false)
+            for host in [S25Ultra, Other] {
+                assert!(!sync_native_cellular_for_host(&format!("native-cellular=1\nnative-cellular={value}\n"), host)
+                    .unwrap());
+            }
+            assert!(
+                !sync_native_cellular_for_host(&format!("s26-cellular=1\ns26-cellular={value}\n"), S26Ultra).unwrap()
+            );
+            assert!(!sync_native_cellular_for_host(&format!("s26-cellular=1\nnative-cellular={value}\n"), S26Ultra)
                 .unwrap());
-            assert!(!sync_native_cellular_for_host(&format!("s26-cellular=1\ns26-cellular={value}\n"), true).unwrap());
-            assert!(
-                !sync_native_cellular_for_host(&format!("s26-cellular=1\nnative-cellular={value}\n"), true).unwrap()
-            );
-            assert!(
-                !sync_native_cellular_for_host(&format!("native-cellular={value}\ns26-cellular=1\n"), true).unwrap()
-            );
+            assert!(!sync_native_cellular_for_host(&format!("native-cellular={value}\ns26-cellular=1\n"), S26Ultra)
+                .unwrap());
         }
-        assert!(sync_native_cellular_for_host("s26-cellular=1\nnative-cellular=1\n", true).unwrap());
-        assert!(sync_native_cellular_for_host("native-cellular= 1", false).is_err());
-        assert!(sync_native_cellular_for_host("native-cellular=auto\nnative-cellular=1", false).is_err());
-        assert!(sync_native_cellular_for_host("s26-cellular=maybe", true).is_err());
+        assert!(sync_native_cellular_for_host("s26-cellular=1\nnative-cellular=1\n", S26Ultra).unwrap());
+        assert!(sync_native_cellular_for_host("native-cellular= 1", Other).is_err());
+        assert!(sync_native_cellular_for_host("native-cellular=auto\nnative-cellular=1", Other).is_err());
+        assert!(sync_native_cellular_for_host("s26-cellular=maybe", S26Ultra).is_err());
     }
 
     #[test]

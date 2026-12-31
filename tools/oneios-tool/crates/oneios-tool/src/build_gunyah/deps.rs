@@ -1,6 +1,6 @@
 //! Host dependency preflight for Arch and its derivatives. No package-manager
 //! invocation from build workers, CI, or unattended invocations.
-use super::{firmware, modules, Component, Result};
+use super::{firmware, modules, Component, ModuleBuilder, Result};
 use oneios_ios::is_executable;
 use std::env;
 use std::ffi::OsStr;
@@ -41,19 +41,18 @@ fn on_path(path: &[PathBuf], name: &str) -> bool {
     path.iter().any(|dir| is_executable(&dir.join(name)))
 }
 
-fn needs_docker(components: &[Component]) -> bool {
+fn needs_modules(components: &[Component]) -> bool {
     components.iter().any(|c| matches!(c, Component::HostMods | Component::Hugepage))
 }
 
 fn check_docker() -> Result<()> {
-    let output = modules::docker()
-        .args(["info", "--format", "{{.ServerVersion}}"])
-        .output()
-        .map_err(|e| format!("Gunyah host modules: cannot start Docker: {e}; check DOCKER and PATH"))?;
+    let output = modules::docker().args(["info", "--format", "{{.ServerVersion}}"]).output().map_err(|e| {
+        format!("Gunyah host modules: cannot start Docker: {e}; check DOCKER and PATH or use --no-docker")
+    })?;
     if !output.status.success() {
         let error = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
-            "Gunyah host modules need Docker access as your current user: {}. Start/configure your Docker daemon and verify with docker info. For the default system service: sudo systemctl start docker. If it fails to start: sudo journalctl -u docker.service -u containerd.service -b -n 60 --no-pager",
+            "Gunyah host modules need Docker access as your current user: {}. Use --no-docker for a native build or start/configure your Docker daemon and verify with docker info. For the default system service: sudo systemctl start docker. If it fails to start: sudo journalctl -u docker.service -u containerd.service -b -n 60 --no-pager",
             error.trim()
         ));
     }
@@ -62,14 +61,33 @@ fn check_docker() -> Result<()> {
 
 fn missing_tools(
     components: &[Component],
+    builder: ModuleBuilder,
     has: impl Fn(&str) -> bool,
     has_pdb: bool,
     custom_pdb: bool,
     system_has: impl Fn(&str) -> bool,
 ) -> Result<Vec<Tool>> {
     let mut missing = Vec::new();
-    if needs_docker(components) && !has("docker") {
-        missing.push(("docker", "docker"));
+    if needs_modules(components) {
+        let mut required = vec![];
+        match builder {
+            ModuleBuilder::Docker => required.push(("docker", "docker")),
+            ModuleBuilder::Native => {
+                required.push(("make", "make"));
+                if components.contains(&Component::Hugepage) {
+                    required.push(("awk", "gawk"));
+                    if has("aarch64-linux-gnu-gcc") || (cfg!(target_arch = "aarch64") && (has("gcc") || has("cc"))) {
+                        required.extend([("tar", "tar"), ("xz", "xz")]);
+                        if !has("llvm-ar") {
+                            required.push(("ar", "binutils"));
+                        }
+                    } else {
+                        required.push(("unzip", "unzip"));
+                    }
+                }
+            }
+        }
+        missing.extend(required.into_iter().filter(|(tool, _)| !has(tool)));
     }
     if components.contains(&Component::Crosvm) {
         missing.extend(CROSVM.iter().copied().filter(|(tool, _)| !has(tool)));
@@ -104,9 +122,15 @@ fn approved(answer: &str) -> bool {
 
 // Recheck the binaries, not just pacman's exit status: an installed package
 // still cannot fix a customized PATH, a broken executable, or CLANG_BIN.
-pub(super) fn ensure(components: &[Component]) -> Result<()> {
+pub(super) fn ensure(components: &[Component], builder: ModuleBuilder) -> Result<()> {
+    if needs_modules(components)
+        && builder == ModuleBuilder::Native
+        && !cfg!(any(target_os = "linux", target_os = "android"))
+    {
+        return Err("Gunyah --no-docker requires a Linux or Android build host".into());
+    }
     if !cfg!(target_os = "linux")
-        || !(needs_docker(components)
+        || !(needs_modules(components)
             || components
                 .iter()
                 .any(|c| matches!(c, Component::Crosvm | Component::Edk2 | Component::Loaders | Component::KernelSeed)))
@@ -118,10 +142,11 @@ pub(super) fn ensure(components: &[Component]) -> Result<()> {
     }
     let path: Vec<_> = env::split_paths(&env::var_os("PATH").unwrap_or_default()).collect();
     let docker_override = env::var_os("DOCKER").filter(|value| value != OsStr::new("docker"));
-    let ready = || if needs_docker(components) { check_docker() } else { Ok(()) };
+    let ready = || if needs_modules(components) && builder == ModuleBuilder::Docker { check_docker() } else { Ok(()) };
     let missing_now = || {
         missing_tools(
             components,
+            builder,
             |name| (name == "docker" && docker_override.is_some()) || on_path(&path, name),
             !components.contains(&Component::Loaders) || firmware::clang_dir().is_ok(),
             env::var_os("CLANG_BIN").is_some(),
@@ -176,15 +201,54 @@ mod tests {
 
     #[test]
     fn host_preflight_batches_only_missing_packages() {
-        let missing = missing_tools(&[Component::Edk2], |tool| tool == "nasm", false, false, |_| false).unwrap();
+        let missing =
+            missing_tools(&[Component::Edk2], ModuleBuilder::Docker, |tool| tool == "nasm", false, false, |_| false)
+                .unwrap();
         assert_eq!(packages(&missing), ["aarch64-linux-gnu-gcc", "acpica"]);
         let modules = [Component::HostMods, Component::Hugepage];
-        assert_eq!(packages(&missing_tools(&modules, |_| false, false, false, |_| false).unwrap()), ["docker"]);
         assert_eq!(
-            packages(&missing_tools(&[Component::Crosvm], |_| false, false, false, |_| false).unwrap()),
+            packages(&missing_tools(&modules, ModuleBuilder::Docker, |_| false, false, false, |_| false).unwrap()),
+            ["docker"]
+        );
+        let native = |parts| {
+            packages(
+                &missing_tools(
+                    parts,
+                    ModuleBuilder::Native,
+                    |tool| {
+                        assert_ne!(tool, "docker");
+                        false
+                    },
+                    false,
+                    false,
+                    |_| false,
+                )
+                .unwrap(),
+            )
+        };
+        assert_eq!(native(&modules), ["gawk", "make", "unzip"]);
+        let cross = missing_tools(
+            &modules,
+            ModuleBuilder::Native,
+            |tool| tool == "aarch64-linux-gnu-gcc",
+            false,
+            false,
+            |_| false,
+        )
+        .unwrap();
+        assert_eq!(packages(&cross), ["binutils", "gawk", "make", "tar", "xz"]);
+        assert_eq!(native(&[Component::HostMods]), ["make"]);
+        assert!(native(&[Component::Stage]).is_empty());
+        assert_eq!(
+            packages(
+                &missing_tools(&[Component::Crosvm], ModuleBuilder::Docker, |_| false, false, false, |_| false)
+                    .unwrap()
+            ),
             ["meson", "ninja", "pkgconf"]
         );
-        assert!(missing_tools(&[Component::Stage], |_| false, false, false, |_| false).unwrap().is_empty());
+        assert!(missing_tools(&[Component::Stage], ModuleBuilder::Docker, |_| false, false, false, |_| false)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -192,6 +256,7 @@ mod tests {
         let guest = [Component::Loaders, Component::KernelSeed];
         let missing = missing_tools(
             &guest,
+            ModuleBuilder::Docker,
             |tool| tool != "dsymutil" && tool != "llvm-dsymutil",
             false,
             false,
@@ -199,8 +264,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(packages(&missing), ["lld", "llvm"]);
-        assert!(missing_tools(&[Component::Loaders], |_| false, true, true, |_| false).unwrap().is_empty());
-        assert!(missing_tools(&[Component::Loaders], |_| false, false, true, |_| false).is_err());
+        assert!(missing_tools(&[Component::Loaders], ModuleBuilder::Docker, |_| false, true, true, |_| false)
+            .unwrap()
+            .is_empty());
+        assert!(missing_tools(&[Component::Loaders], ModuleBuilder::Docker, |_| false, false, true, |_| false).is_err());
     }
 
     #[test]
