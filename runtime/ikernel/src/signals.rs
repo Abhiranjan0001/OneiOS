@@ -1813,12 +1813,14 @@ static g_crash_cmds: Global<[u8; 1 << 16]> = Global::new([0; 1 << 16]);
 /// a message, a signature, a backtrace and a second message), where abort(), assertions,
 /// the Swift runtime, libdispatch and others put the reason before they stop the process.
 /// On a phone the reason is in the crash log; here it is logged with the fault.
-pub fn log_crash_messages() {
+/// True when a message says the process ends itself on a timeout (a watchdog).
+pub fn log_crash_messages() -> bool {
+    let mut watchdog = false;
     // SAFETY: g_cache is set once the cache is mapped and only read here.
     let base = unsafe { (*loader::g_cache.get()).base };
     let mut images = [0u32; 2]; // imagesOffset, imagesCount
     if base == 0 || !read_guest(base + 0x1c0, images.as_mut_ptr().cast(), 8) || images[1] > 20000 {
-        return;
+        return false;
     }
     #[repr(C)]
     #[derive(Default)]
@@ -1839,7 +1841,7 @@ pub fn log_crash_messages() {
             (&raw mut info).cast(),
             size_of::<Info>(),
         ) {
-            return;
+            return watchdog;
         }
         let mut mh = [0u32; 8]; // mach_header_64: magic, cputype, cpusubtype, filetype, ncmds, sizeofcmds
         if !read_guest(info.address, mh.as_mut_ptr().cast(), 32) || mh[0] != 0xfeedfacf || mh[5] > (1 << 20) {
@@ -1887,6 +1889,7 @@ pub fn log_crash_messages() {
                             None => &path[..],
                         };
                         if text[0] != 0 {
+                            watchdog |= is_watchdog_message(cbuf(&text).to_bytes());
                             logf!(
                                 "  %s's %s: %s",
                                 name.as_ptr() as *const c_char,
@@ -1901,6 +1904,13 @@ pub fn log_crash_messages() {
             k += 1;
         }
     }
+    watchdog
+}
+
+/// A crash message of a process that ends itself because something it waited on took too long,
+/// such as CoreMedia's "Self-terminating due to XPC timeout": the stuck thread is another one.
+fn is_watchdog_message(text: &[u8]) -> bool {
+    text.windows(7).any(|w| w.eq_ignore_ascii_case(b"timeout"))
 }
 
 /// --probe: debugging breakpoints in guest code. A probe logs the registers when its
@@ -2120,7 +2130,16 @@ fn crash_report(sig: c_int, si: *mut libc::siginfo_t, uc: *mut ucontext_t, why: 
         i += 4;
     }
     log_guest_frames(m.regs[29]);
-    log_crash_messages();
+    if log_crash_messages() {
+        // A watchdog stopped the process (CoreMedia's XPC timeout, Tab S9 2026-12-31): the thread
+        // that hung is another one, so log every thread's stack before the process goes.
+        logf!(
+            "ikernel: %s pid %d ended itself on a timeout: every thread's stack follows",
+            exe_path(),
+            proc::self_pid()
+        );
+        dump_other_threads(gettid_());
+    }
 }
 
 /// Apple implementation-defined system registers some cache code touches; emulated
@@ -2164,34 +2183,9 @@ fn emulate_sysreg(uc: *mut ucontext_t) -> bool {
 fn dump_guest_threads(si: *mut libc::siginfo_t, uc: *mut ucontext_t) {
     let saved = errno();
     let self_ = gettid_();
-    // SAFETY: si and uc are the live signal's; the directory read stays within buf.
-    unsafe {
-        if (*si).si_code == libc::SI_USER {
-            let fd = libc::open(c"/proc/self/task".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
-            let mut buf = [0u8; 4096];
-            if fd >= 0 {
-                loop {
-                    let n = libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len());
-                    if n <= 0 {
-                        break;
-                    }
-                    let mut at = 0usize;
-                    while at < n as usize {
-                        let Some((len, name)) = crate::bsd_fd::linux_dirent(&buf[at..n as usize]) else { break };
-                        at += len;
-                        let Some(tid) = crate::bsd_proc::proc_number(name) else { continue };
-                        if tid <= 0 || tid == self_ {
-                            continue;
-                        }
-                        if libc::syscall(libc::SYS_tgkill, libc::syscall(libc::SYS_getpid), tid, kDumpSignal) == 0 {
-                            let ts = libc::timespec { tv_sec: 0, tv_nsec: 20 * 1000 * 1000 };
-                            libc::nanosleep(&ts, null_mut());
-                        }
-                    }
-                }
-                libc::close(fd);
-            }
-        }
+    // SAFETY: si is the live signal's.
+    if unsafe { (*si).si_code } == libc::SI_USER {
+        dump_other_threads(self_);
     }
     let th = current_thread();
     // SAFETY: uc is the live signal frame; th is this thread's live block if non-null.
@@ -2226,6 +2220,39 @@ fn dump_guest_threads(si: *mut libc::siginfo_t, uc: *mut ucontext_t) {
     }
     proc::stack_logged();
     set_errno(saved);
+}
+
+/// Sends kDumpSignal to each thread of this process but `self_`, one at a time (20 ms apart) so
+/// that their lines do not mix. A thread it reaches by tgkill (SI_TKILL) dumps only itself.
+fn dump_other_threads(self_: c_int) {
+    // SAFETY: the directory read stays within buf; tgkill names this process's own threads.
+    unsafe {
+        let fd = libc::open(c"/proc/self/task".as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC);
+        if fd < 0 {
+            return;
+        }
+        let mut buf = [0u8; 4096];
+        loop {
+            let n = libc::syscall(libc::SYS_getdents64, fd, buf.as_mut_ptr(), buf.len());
+            if n <= 0 {
+                break;
+            }
+            let mut at = 0usize;
+            while at < n as usize {
+                let Some((len, name)) = crate::bsd_fd::linux_dirent(&buf[at..n as usize]) else { break };
+                at += len;
+                let Some(tid) = crate::bsd_proc::proc_number(name) else { continue };
+                if tid <= 0 || tid == self_ {
+                    continue;
+                }
+                if libc::syscall(libc::SYS_tgkill, libc::syscall(libc::SYS_getpid), tid, kDumpSignal) == 0 {
+                    let ts = libc::timespec { tv_sec: 0, tv_nsec: 20 * 1000 * 1000 };
+                    libc::nanosleep(&ts, null_mut());
+                }
+            }
+        }
+        libc::close(fd);
+    }
 }
 
 /// --probe ADDR[:HITS[:REG:OFF[:OFF2]]] (hex address and offsets): log the registers when guest code reaches ADDR (in
@@ -3231,6 +3258,17 @@ pub unsafe extern "C" fn idroid_guest_cas32(addr: *mut u32, expected: *mut u32, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_self_termination_on_a_timeout_is_a_watchdog_message() {
+        assert!(is_watchdog_message(
+            b"****** Self-terminating due to XPC timeout Server com.apple.coremedia.mediaplaybackd.player.xpc"
+        ));
+        assert!(is_watchdog_message(b"dispatch watchdog TIMEOUT"));
+        assert!(!is_watchdog_message(b"Fatal error: Unexpectedly found nil while unwrapping an Optional value"));
+        assert!(!is_watchdog_message(b"BUG IN CLIENT OF LIBDISPATCH: Release of a suspended object"));
+        assert!(!is_watchdog_message(b""));
+    }
 
     #[test]
     fn signal_handler_puts_back_errno_after_waiting_for_a_held_write() {

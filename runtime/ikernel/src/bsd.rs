@@ -3942,7 +3942,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 reason.as_ptr()
             );
             signals::log_guest_frames(*c.x().add(29));
-            signals::log_crash_messages();
+            let _ = signals::log_crash_messages();
             proc::on_exit(6);
             _exit(134)
         },

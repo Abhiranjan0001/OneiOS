@@ -904,6 +904,22 @@ at most 200 ms. Other kills are unchanged. The addresses are those of the shared
 Host-tested only, not booted. Proof lines: `ikernel: pid N (PATH) hangs, iOS's watchdog ends it: REASON`, then
 `ikernel: thread N (PATH pid N): in a call pc ...` and its `frame` lines.
 
+### A daemon that ends itself on a timeout
+
+Some daemons stop themselves when a request takes too long. CoreMedia's `mediaplaybackd` does this with
+`Self-terminating due to XPC timeout` and a `brk`. The crash report then holds only the thread that gave up, not the
+one that hung. When a crash message of a `brk` or fault contains "timeout", iKernel now also logs every other thread's
+stack before the process goes. It sends `kDumpSignal` to each thread in turn, 20 ms apart, the same way
+`oneios-tool phone media-waits --stacks` does it from outside. Look up the frames' images in the process's
+`/proc/PID/maps`: guest addresses are host addresses. Map them with `oneios-tool sym --slide 0` for the shared cache,
+and with `oneios-tool sym macho dis` for a bundle outside it, such as `reims-graphics`.
+
+Host tests: `signals::tests::a_self_termination_on_a_timeout_is_a_watchdog_message` and the other `signals::` tests
+(18 of 18). Booted on the Tab S9 (SM-X710, iPadOS 27.3 `24C69`, 2027-01-01) with the new `ikernel`. The daemon did not
+time out in that session, so the dump has not run there yet. Proof line:
+`ikernel: PATH pid N ended itself on a timeout: every thread's stack follows`, then one `ikernel: thread N (PATH pid N)`
+line and its `frame` lines per thread.
+
 ### Bounded diagnostic formatting
 
 [iDroid #4160](https://github.com/tiann/iDroid/commit/0f67e7b4) also applies to the native trap
