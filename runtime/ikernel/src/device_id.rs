@@ -644,7 +644,9 @@ pub fn init_with(mut created: Option<&mut bool>) {
 /// Raised when iKernel changes an input MobileGestalt caches its answers from (a sysctl, a registry
 /// property), so an existing install drops the cache once and iOS works the answers out again.
 /// 2: hw.memsize_physical (DeviceMemorySize, then MetalPerfLevelCapability and the gaming tier).
-const MOBILEGESTALT_ANSWERS_REVISION: u32 = 2;
+/// Both cache syncs record it: this marker for a boot without --scratch, and
+/// baseband::sync_mobilegestalt_cache_in_root's fingerprint, which runs on every boot.
+pub(crate) const MOBILEGESTALT_ANSWERS_REVISION: u32 = 2;
 
 /// Invalidates MobileGestalt's on-disk cache when the active persisted identity differs from
 /// the last identity applied to a normal boot, or MOBILEGESTALT_ANSWERS_REVISION changed (tracked

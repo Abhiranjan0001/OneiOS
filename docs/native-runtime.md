@@ -925,9 +925,15 @@ firmware's carve-outs, so it rounds up to the next GiB: the Tab S9's `MemTotal` 
 
 MobileGestalt keeps these answers in
 `private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist`.
-The marker beside the root, `device-identity.applied`, now also records `MOBILEGESTALT_ANSWERS_REVISION` (2). An
-install whose marker predates it drops the cache once at the next boot, and iOS works the answers out again. Raise
-the revision whenever iKernel changes an input MobileGestalt caches.
+Both of iKernel's cache checks now record `MOBILEGESTALT_ANSWERS_REVISION` (2):
+
+- the baseband fingerprint in `private/var/oneios/mobilegestalt-baseband-identity`, checked on every boot;
+- `device-identity.applied` beside the root, checked only on a boot without `--scratch`.
+
+An install whose marker predates the revision drops the cache once at the next boot, and iOS works the answers out
+again. The Tab S9 boots with `--scratch`, so there only the baseband fingerprint applies. The first build of this fix
+changed `device-identity.applied` alone, and on the tablet the cache from before the fix stayed. Raise the revision
+whenever iKernel changes an input MobileGestalt caches.
 
 The chain was traced with `oneios-tool sym cstr`, `ptrs` and `dis` on `out/dsc-24C69-ipad`:
 

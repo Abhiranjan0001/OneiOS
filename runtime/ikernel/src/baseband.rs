@@ -874,8 +874,12 @@ pub fn sync_mobilegestalt_cache_in_root(
     } else {
         String::from("v1")
     };
+    // The answers revision drops the cache once when iKernel changes an input MobileGestalt
+    // caches (2: hw.memsize_physical), also on a boot with --scratch, where device_id's own
+    // marker is not used.
     let fp = format!(
-        "{profile};bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}\n",
+        "{profile};answers={};bb={};chipset={};chipid={:#x};compat={};class={};reg={}:{};id={}:{}\n",
+        crate::device_id::MOBILEGESTALT_ANSWERS_REVISION,
         u8::from(baseband_available),
         props.chipset,
         props.chip_id,
@@ -4019,6 +4023,18 @@ mod tests {
         assert!(root.join(MOBILEGESTALT_MARKER_REL).exists());
 
         // Subsequent boot with unchanged baseband state/identity keeps the newly built cache.
+        std::fs::write(&fixed_cache, b"fresh-cellular").unwrap();
+        assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, false));
+        assert!(fixed_cache.exists());
+
+        // A marker from before the answers revision (hw.memsize_physical) drops the cache once.
+        let marker = root.join(MOBILEGESTALT_MARKER_REL);
+        let current = std::fs::read_to_string(&marker).unwrap();
+        let tag = format!(";answers={};", crate::device_id::MOBILEGESTALT_ANSWERS_REVISION);
+        assert!(current.contains(&tag));
+        std::fs::write(&marker, current.replacen(&tag, ";", 1)).unwrap();
+        assert!(sync_mobilegestalt_cache_in_root(&root, true, &props, false));
+        assert!(!fixed_cache.exists());
         std::fs::write(&fixed_cache, b"fresh-cellular").unwrap();
         assert!(!sync_mobilegestalt_cache_in_root(&root, true, &props, false));
         assert!(fixed_cache.exists());
