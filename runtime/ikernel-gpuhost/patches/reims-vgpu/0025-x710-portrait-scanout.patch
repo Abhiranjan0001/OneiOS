@@ -1,0 +1,31 @@
+From: OneiOS maintainers <oneios@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 14:50:00 +0000
+Subject: [PATCH] Turn the X710 portrait guest at the final Android
+ presentation pass
+
+Keep the KMS framebuffer landscape and the digitizers in native coordinates. With ONEIOS_X710_PORTRAIT=1 the guest is sampled (1-y, x) once; otherwise upstream's panel turn applies.
+---
+ crates/reims-vgpu/src/graphics/sink.rs | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
+index 6d8330b..a5f75c1 100644
+--- a/crates/reims-vgpu/src/graphics/sink.rs
++++ b/crates/reims-vgpu/src/graphics/sink.rs
+@@ -2265,7 +2265,15 @@ impl<P: ApiPlatform> ScanoutDraw<P> {
+                 };
+                 Some(Converter {
+                     positions: buffer(&STRIP_POSITIONS)?,
+-                    coordinates: buffer(&strip_coordinates(panel_turn()))?,
++                    // The X710 digitizer and UIKit use a portrait surface. The physical
++                    // KMS strip is BL, TL, BR, TR. Sample guest (1-y, x) exactly once.
++                    coordinates: if cfg!(target_os = "android")
++                        && std::env::var("ONEIOS_X710_PORTRAIT").as_deref() == Ok("1")
++                    {
++                        buffer(&[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0])?
++                    } else {
++                        buffer(&strip_coordinates(panel_turn()))?
++                    },
+                     pipelines,
+                 })
+             },
