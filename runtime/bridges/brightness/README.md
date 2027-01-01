@@ -1,273 +1,145 @@
-# runtime/bridges/brightness: the panel's backlight and the light sensor
+# Panel brightness and ambient light
 
-Owner: fable-brightness. The iOS side: `drivers/brightness/`. The phone's facts: `docs/hardware.md` section 7a.
+[Guest driver](../../../drivers/brightness/README.md) ·
+[Input diagnostics](../../../docs/hardware-input.md) ·
+[Display power evidence](../../../docs/hardware-power.md#oled-lock-fades-and-always-on-display)
 
-iOS's brightness (Control Center, Settings, the dim before the display sleeps, auto-brightness) arrives as one
-message on the bridge channel (`OB_CH_BRIGHTNESS`, `drivers/bridge/oneios_bridge_proto.h`); this bridge writes the
-panel. The phone's light sensor goes the other way.
+[Bright](session.rs) writes a backlight class node as root. A direct `pwrite`
+works without `system_server`, SurfaceFlinger, the composer, binder or hidden
+display APIs. The session namespace needs access to the panel, sensor
+`enable` and applicable touch nodes. The bridge grabs no devices, starts
+no external process and leaves `/sys/power` alone.
 
-**Never run on the phone.** Host tests pass; the first run is `brightctl` below.
+## Check the panel
 
-`brightctl inspect` is a *passive*, read-only sysfs probe and may run while One UI is up (it opens nodes
-`O_RDONLY`, never calls the bridge, and touches neither the touch IC nor ALS). The historical `brightctl info`
-**is not passive**: it calls `Bright::open`, which can write an initial brightness when sysfs reads zero.
-A zero reading on a lit panel is unverified and unsafe for active testing. The fake-sysfs regression test
-`test_inspect.rs` (`cargo test -p onebridges --test brightness_inspect`) checks node selection, the zero-brightness
-warning, and that no file changes.
+1. On an authorized S24 Ultra use `oneios-tool phone backlight status`.
+   It reads `panel0-backlight` and the switch's saved value. For passive
+   discovery from the installed runtime directory in a root Android shell,
+   run `bin/brightctl inspect`. It checks five common names read-only.
+   Other Treble paths can still exist.
+2. **Stop if a lit panel reads zero or its path is uncertain.** Only `inspect`
+   avoids opening the bridge. `info`, `levels` and `als` can change panel
+   state. Treble can unblank `bl_power` even with nonzero brightness.
+   Use active tests only with explicit authorization, a verified lit panel,
+   recovery access and One UI running. Record brightness and adaptive settings.
+3. If testing the slider, temporarily turn off One UI adaptive brightness
+   to avoid competing writes. Run `bin/brightctl levels` for 5/25/50/75/100/10%
+   (2 s each, 300 ms fades) or `bin/brightctl levels --ms 1000 1 50 100`.
+   Compare requested and actual values. For rear light readings run
+   `bin/brightctl als 15` and vary the light.
+4. Verify restoration after exit or Ctrl-C, then restore adaptive brightness.
+   If interrupted abnormally, restore brightness in One UI. Panel response
+   in the session's SELinux context requires a separate guest test.
 
-```sh
-cd runtime
-cargo test -p onebridges brightness::   # 7 tests (the C's 81 checks): the curve, the fade, the sensor's events, a
-                                        # session and the touch IC on a fake sysfs, the guest's header numbers
-cargo test -p onebridges --test brightness_inspect   # inspect is read only
-./build.sh STAGE                        # STAGE/bin/brightctl for the phone, static (with every other runtime binary)
-```
+From `runtime/` on Linux run `cargo test -p onebridges brightness::` for mapping,
+wake, AOD and fake sysfs tests. `cargo test -p onebridges --test brightness_inspect`
+checks passive discovery, the warning and unchanged files.
 
-The bridge is Rust (`mod.rs`, `session.rs`, `brightctl.rs`, `tests.rs`, `test_inspect.rs`), a port of the C
-`brightness.c`, `brightctl.c`, `test_brightness.c` and `test_inspect.sh` (2026-11-23).
+## Backend and range
 
-## The route to the panel, and why
+Check `hw: backlight: backend`. `hw-backend-backlight` overrides `hw-backend`.
+Tests can set `brightness::Options.backend`.
 
-**The backlight class device, written as root**: `/sys/class/backlight/panel/brightness` (Samsung's name for the
-panel's device; `panel0-backlight`, Qualcomm's name, is tried next, then any device there).
+| Selection | Discovery and behavior |
+| --- | --- |
+| Samsung | Under `/sys/class/backlight` try `panel`, `panel0-backlight`, then enumerate. Halve doubled maxima 510 and 51000 to avoid the high-brightness range. |
+| Treble | Check `panel0-backlight`, `panel1-backlight`, `backlight`, `lcd-backlight`, `panel`, [additional SoC names](../hw/treble.rs) and `/sys/class/leds/lcd-backlight` without listing directories. Use the full range and leave Samsung touch nodes alone. |
+| Treble device missing | Stay off unless `hw-backend-fallback=1` allows Samsung discovery. |
 
-| Route | Verdict |
-|---|---|
-| Backlight sysfs node as root | **Chosen.** It is the kernel's own interface to the panel driver, under every other route. It needs no process: not system_server (gone in a session), not surfaceflinger or the composer (the return restarts both), no binder. A write is one `pwrite` from xnuhost, so nothing lives outside the session's cgroup and SIGKILL leaves nothing behind but the last level. |
-| `SurfaceControl.setDisplayBrightness` from the display helper's dex | Not used. It ends in the composer HAL's `setDisplayBrightness`, which is the path AOSP's display manager uses; on One UI the level is written by system_server through Samsung's lights HAL, so the composer path is unproven on this phone [I]. It would also put brightness in another process (the helper runs outside xnuhost's namespace) with a socket between, and tie it to hidden framework methods on Android 17. |
-| Lights HAL (`ILights`, binder) | Not used. A binder client without Android's libraries is what `bt/` had to write for one HAL; the HAL only writes the same sysfs node. |
-
-What is not known until `brightctl info` runs on the phone: the device's name and `max_brightness`. Nothing is
-assumed: the node is found and its range is read at open.
-
-## The two backends (hw-backend-backlight, 2026-11-15)
-
-`hw-backend=samsung|treble` or `hw-backend-backlight=...` (`hw/hw_backend.rs`, `docs/hardware.md` 7e) picks the
-form; `brightness::Options.backend` forces one (the tests). The open logs `hw: backlight: backend X (why)`.
-
-| | samsung (the default, unchanged) | treble |
-|---|---|---|
-| Panel | `panel`, then `panel0-backlight`, then the class folder listed | the first of `panel0-backlight`, `panel1-backlight`, `backlight`, `lcd-backlight`, `panel`, then extra standard Treble/SoC names (`mt6370_pmu_bled`, `sprd_backlight`, `qcom-wled`, `soc:qcom,dsi-display-primary`, `amdgpu_bl0`), then AOSP's `/sys/class/leds/lcd-backlight` (`docs/treble.md`): named files only, no folder listed |
-| Range | Samsung's doubled ranges (510, 51000) end at the manual maximum | `max_brightness` whole (`ONEIOS_BRIGHT_MAX` caps it) |
-| Touch IC power | `sec_touchscreen`'s `tsp*/enabled`, asleep with iOS's display | left alone: no vendor-neutral node (`brightness: touch: treble: no vendor-neutral power node ...`) |
-| Light sensor | evdev `als_rear` | not yet: the vendor-neutral one is the sensors HAL (an FMQ). One line; with `hw-backend-fallback=1` the samsung lookup |
-
-No treble name there: one line, `hw: backlight: treble: missing: no backlight class device ... under DIR; the bridge
-stays off (hw-backend-fallback=0)` and `Bright::open` returns `None` (iOS gets no backlight service's level from us),
-or with `hw-backend-fallback=1` the whole samsung form. Both write the same node the same way, restore One UI's value
-at the close and grab nothing. Tests: `tests.rs`'s `treble` (both backends on one fake sysfs, a phone
-with another name, the fallback, the process's setting), and the stand-in phone (`tools/oneios-tool/tests/phone/
-hw-backend.sh`: `brightctl info` and `levels` with `ONEIOS_HW_BACKEND=treble`).
+Treble opens a writable panel, clears nonzero `bl_power` and nudges a nonzero
+target by one step before reapplying it. On msm-4.14 SDE after `SETCRTC`, DCS
+`0x51` can reset while the cached sysfs value still looks correct. The bridge
+restores brightness on close but does not save and restore `bl_power` separately.
 
 ## The curve
 
-- The channel's level is 0..65535. A level from iOS's `brightness` property is the slider's position (perceived):
-  it is **squared**, as on the Mi A3 (`laurel_level_for`: half the slider is a quarter of the light). A level
-  from `brightness-nits` is a fraction of the light and is taken as it is.
-- The result is spread over `floor..ceiling` of the node. Floor 1: level 0 is the dimmest setting, **never 0**. iOS
-  may send 0 with its display on (the phone, 2026-11-13: brightness-nits 0; `drivers/brightness` no longer passes
-  nits of 0 or less on) and sets the floor at a display off; an OLED panel is dark then, and a killed session cannot
-  leave the panel off for the return's screen.
-- Ceiling: `max_brightness`, except that 510 and 51000 are halved. Samsung's node carries the high-brightness
-  levels above the manual range on some panels (2 x 255, 2 x 25500); those stay One UI's [I: the rule is from
-  Samsung's older trees, not read on this phone]. `ONEIOS_BRIGHT_MAX` sets the ceiling by hand; on a
-  Galaxy S26 Ultra the host table (`docs/hardware.md` 7h) sets it to 2300, One UI's manual top there, unless it is set
-  (xnuhost and `brightctl` alike; `ONEIOS_HOST_DEVICE=none` turns that off).
-- Fades (`FadePeriod`): the worker walks the level in 16 ms steps. `Bright::set` never waits for the panel.
-- iOS is told the top is 500 nits (`ONEIOS_BRIGHT_NITS`) [I]; it uses the number for its own model only.
+[map](mod.rs) takes 0–65535. Square slider positions (Mi A3 `laurel_level_for`)
+and use linear nits fractions directly. Map onto `ONEIOS_BRIGHT_MIN` (default 1)
+through `ONEIOS_BRIGHT_MAX` (at most `max_brightness`). The Snapdragon S26
+and S26 Ultra rows use 2300, the S26 Ultra manual maximum. `ONEIOS_BRIGHT_NITS`
+defaults to a nominal 500 nits for iOS. Neither endpoint measures emitted light.
+
+- Hosted `OB_CH_BRIGHTNESS` carries `OB_BRIGHT_QUERY` → `OB_BRIGHT_STATE`,
+  `OB_BRIGHT_SET`, `OB_BRIGHT_POWER` and `OB_BRIGHT_ALS`.
+  `Bright::set` schedules fades in 16 ms steps without blocking.
+- `Bright::set_native` batches nonzero instantaneous linear updates while an
+  AOD-capable panel is on. Replace the target within 8 ms of the first update
+  without extending that deadline. Zero, fades, power and cap changes bypass it.
+- A failed write leaves `written` unchanged for retry. Log the first failure
+  and each 64th until success. With `ONEIOS_BRIGHTNESS_HOLD_OFF=1`, retain a
+  new level set during Off until wake and discard a following zero. The S24
+  Ultra default writes through. Both behaviors have host coverage
+  ([S25+ source](https://github.com/Clysmic590/OneIOS-s25plus/commit/ddb13693)).
 
 ## Start and restore
 
-`Bright::open` reads One UI's value; `Bright::shutdown` (xnuhost's SIGTERM path) writes it back and takes at
-most 300 ms. It always writes it, even when the bridge's own last write was that value: the node may have been set
-outside the bridge during the session (`oneios-tool phone backlight set N`); until 2026-11-14 the close skipped it
-then, and only the fork's return (`control/base/backlight`) put One UI's value back. After a SIGKILL the panel keeps iOS's last level, at least the floor; One UI's system_server sets
-its own level when it starts again.
-
-**One UI's value 0** (seen on the phone, 2026-11-11: the switch leaves the panel blank, `One UI left 0`). iOS
-takes the level it finds as its own, so it started at the dimmest setting. Now the bridge lights the panel at
-open to the middle of the slider (`ONEIOS_BRIGHT_START` percent, default 50: a quarter of the light) and tells
-iOS that level. The close then writes that value, not 0, so the return's screen has a lit panel.
+Open saves the original brightness. If the switch left zero, light the panel
+at `ONEIOS_BRIGHT_START` (default 50% slider, 25% light). Report that level
+and restore it instead of zero. `Bright::shutdown` on SIGTERM joins workers,
+always rewrites the saved start level in case another writer intervened, wakes
+the controllers and disables any sensor it enabled. The normal close budget
+is 300 ms. SIGKILL skips cleanup. Check the switch's `control/base/backlight`,
+One UI restoration and input after return. An asleep IC may need the framework
+to wake it.
 
 ## The touch IC follows the display
 
-Found on the phone (2026-11-11): when iOS's level goes to 0 (the lock screen's idle timeout) Samsung's touch IC
-is off (`/sys/class/sec/tsp/enabled` 0) and stays off when the level rises: touch is dead for the rest of the
-session, the keys work. One UI's input HAL tells the IC about every panel power change; nothing in a session
-did. A plain `1` does nothing. What works (the parent, on the phone; the fork's `guest_start.sh` and
-`oneos_switch.sh` write the same): `<display state>,<event>` with state 2 on / 1 off and event 0 early / 1 late.
+On the S24 Ultra, sleeping the touch IC on a zero nits report disabled touch
+even after brightness rose. The bridge uses framebuffer power changes or a
+power-key press. A level of zero only reaches the panel floor.
 
-**Since 2026-11-14 (fix-brightness-touch) the IC follows iOS's display power, not the level.** Before, a level of 0
-put the IC to sleep; on the phone (2026-11-13 +4805) iOS sent `brightness-nits` 0 right after 27496 with its
-display on, the IC slept, and touch stayed dead (the last touch at +4804) until it was woken by hand. Now the
-display's power comes from iOS's framebuffer: backboardd's `IOMobileFramebufferRequestPowerChange` (hosted `0069`,
-`drivers/brightness` `oneios_display_power_request`, the channel's `OB_BRIGHT_POWER`), and a power-key press from
-xnuhost's evdev reader. The panel's worker writes:
+| Event | Order |
+| --- | --- |
+| Open or On, including repeats | Apply the lit target, then `2,0` and `2,1`. |
+| Off | Send `1,0` and `1,1`, then apply the floor. Preserve the wake target. |
+| AOD on OLED | Keep or wake touch and dim. On a blocked request use Off and ignore late clock updates. |
+| Power key | Wake regardless of cached state. A subsequent Off can put the IC to sleep again. |
+| Close | Restore the panel, then wake touch. |
 
-| When | Writes, in order |
-|---|---|
-| the bridge opens | (the backlight, only if One UI left 0), `2,0`, `2,1` |
-| a level of 0 (any source), the display on | the backlight's floor only: the IC stays awake |
-| iOS's display off (`Bright::display(false, _)` / `DisplayPower::Off`) | `1,0`, `1,1`, then the backlight's floor; the level is kept (DT2W `aot_enable,1` stays armed) |
-| iOS's Always-On Display (`Bright::display_aod` / `DisplayPower::Aod`) | OLED/LTPO panels: dim ceiling (`ONEIOS_AOD_DIM_LEVEL`, default `4096`), touch IC stays awake (or wakes from `Off`); non-OLED LCD panels fall back to `Off` |
-| iOS's display on (every time, also a repeat) | the level from before the off/AOD (when nothing set another), then `2,0`, `2,1` |
-| a power-key press (`Bright::key`) | `2,0`, `2,1`, whatever the IC is believed to be (an off that follows sleeps it again) |
-| the bridge closes (SIGTERM) | One UI's value, `2,0`, `2,1` |
+Samsung requires `state,event` (early 0, late 1). A bare `1` does nothing.
+Only `/sys/class/sec/tsp*/enabled` for `sec_touchscreen` qualifies. The wake
+gesture setting `ONEIOS_TOUCH_WAKE_GESTURE` defaults on (`aot_enable,1` on
+the sibling `cmd`). `touch-sleep=0` / `ONEIOS_TSP_OFF=0` suppresses sleep,
+as does an absent framebuffer Off event. Log the first three controller
+write failures. `brightctl` leaves the touch directory disabled by default.
 
-Host-tested (`cargo test -p onebridges brightness::`: 7 tests, the C's 81 checks): nits 0 with the display on (no sleep), a fade to 0 (no sleep), a display off
-and on (sleep, then the level back and the wake), a repeated on (wake again), a power-key press after an off (wake),
-a level set while off, the close after an off (One UI's value and the IC on). `runtime/bridges/tests` checks the
-channel's `OB_BRIGHT_POWER`. Not run on the phone; whether backboardd calls `RequestPowerChange` at the lock in
-this guest is what the next boot's `ONEIOS BACKLIGHT: display off: backboardd[N] asked its framebuffer` says.
+For a selected S Pen, `ONEIOS_PEN_IC=1` adds `sec_epen/enabled` only if its
+optional input link names `sec_e-pen`. Wacom `2,1` enables positions and
+`1,0` enters screen-off survey. A missing node leaves the panel functional.
+Touchpads and unrelated devices never qualify.
 
-- Which nodes: every `/sys/class/sec/tsp*/enabled` whose `input/name` is `sec_touchscreen`. Never the touchpad's,
-  whatever the folder is called; nothing under `/sys/power`. The pen's only as below.
-- **The S Pen's IC (2026-11-22).** With `ONEIOS_PEN_IC=1` (xnuhost sets it when it gives iOS the host's pen, `pen=auto`;
-  options `pen_ic`) the bridge also takes `/sys/class/sec/sec_epen/enabled`, Samsung's Wacom driver's node of the same
-  sec input class (its device tree sets `sec,enable_sysinput_enabled`, so it takes the same `<state>,<event>`: `2,1` runs
-  `wacom_enable`, `1,0` `wacom_disable`, which leaves the IC in its screen-off survey mode with no positions;
-  `docs/hardware.md` 7f). Taken only when the folder is `sec_epen` and, if it has an `input/` link, that names
-  `sec_e-pen`. It gets the touch IC's writes, in the same order and at the same times (open, display off and on,
-  power key, close). Log: `brightness: pen: the S Pen's IC (PATH) woken (2,0 then 2,1); it sleeps and wakes with the touch
-  IC`, or `brightness: pen: no writable .../sec_epen/enabled of sec_e-pen: ... left alone`. Without `ONEIOS_PEN_IC=1` the
-  pen's node is never written (pen=off is no change for One UI's pen). Host-tested (`tests.rs` `touch`); not run on the phone
-  yet. No such node: one log line, the panel
-  works as before. A write that fails is logged (the first three) and nothing else changes.
-- The backlight itself is still never 0 (level 0 is the lowest setting, also for a display off), so "after the
-  backlight is not 0" holds for every wake.
-- If iOS never asks its framebuffer for an off (the hook sees no request), the IC is simply never put to sleep: an
-  awake IC with the panel at its floor costs a little power and nothing else.
-- **After a SIGKILL of xnuhost nothing here runs.** The IC keeps its last state, asleep if iOS's display slept.
-  It is woken by One UI's side: the return restarts the framework, and its input HAL writes `2,0`, `2,1` when
-  the display comes on [I: that is the sequence this copies; not checked after a killed session]. The fork's
-  return scripts do not write the node themselves.
-- `ONEIOS_TSP_OFF=0` (or `touch-sleep=0` in the image's `xnuhost.conf`, which sets it): the IC is never put to sleep
-  (only the wakes are written), not even for iOS's display off.
-- `ONEIOS_BRIGHTNESS_HOLD_OFF=1` (opt-in, 2026-11-29; off by default and on the S24 Ultra): a level iOS sets while its
-  display is off is held for the display on instead of written (a 0 after it dropped). From Clysmic590/OneIOS-s25plus
-  `ddb13693`. Tests: `tests.rs` `hold_off`, `hold_off_env`; the default's behaviour stays in `touch`.
-- A failed panel write is logged, always: `brightness: panel write NODE <- VALUE: WHY`, at the first failure and every
-  64th after it (a fade writes every 16 ms); a write that works ends the run (`session.rs` `panel_write_tests`).
-- `brightctl` does not touch the IC.
+### Always On Display
+
+`ONEIOS_AOD` overrides automatic OLED/LTPO detection. Unknown panels need
+evidence such as `vrr_lfd` or an `AMS`/`AMB` family code. Skip incomplete UTF-8
+prefixes. The word `SAMSUNG` alone cannot identify OLED.
+
+IDPW and `brightness.sock` can request AOD in either order. Dim on first
+entry only. Recover the last lit target under `ONEIOS_AOD_DIM_LEVEL` (slider
+4096 by default). If the default rounds to Off, use the next step only when
+it costs ≤1% of range. Explicit nonzero settings take precedence. Ignore
+fade values that round to Off, accept dimmer lit values and retain separate
+output caps. Compare linear targets and squared slider caps in panel units
+on wake. No panel refresh rate is selected here.
 
 ## The light sensor
 
-Native sessions can feed the sensor hub's front `ambient_light` readings through
-`Bright::als_feed` instead of opening the rear evdev sensor. Sensor 6 on the panel
-link carries CIE XYZ with Y in lux. At zero lux all three components are zero, which
-previously produced 0 K for True Tone on the [Galaxy S24 Ultra](https://github.com/akshaynexus/OneiOS/issues/467).
-The iKernel HID event now supplies a D65 white point at one millilux in its colour
-fields only. Its illuminance, auto-brightness input and cached reading stay zero.
-Any nonzero colour sample passes through unchanged. Host-tested only.
+Prefer sensor-hub `ambient_light` through `Bright::als_feed`. Native panel
+sensor 6 reports XYZ with Y in lux. For all-zero input the iKernel HID event
+uses D65 at one millilux in color fields alone. Cached lux and automatic
+brightness stay zero. See [#467](https://github.com/akshaynexus/OneiOS/issues/467).
 
 ### Rear sensor fallback
 
-`als_rear`, an evdev device (`/dev/input/event9` on the owner's phone; found by name). It is a Sensortek STK6D2x
-on I2C, Samsung's rear flicker sensor (`drivers/optics/stk6d2x_sec.c`). Opened read-only and never grabbed.
+Samsung can read `als_rear` (STK6D2x, I²C 0x47) by evdev name without grabbing.
+Treble needs an external source or `hw-backend-fallback=1` for this lookup.
+Enable via `/sys/class/input/eventN/device/enable` if necessary and retry
+after 3 s without reports because the camera HAL shares the switch.
 
-- It sends nothing until it is turned on: `1` to `/sys/class/input/eventN/device/enable`. The bridge does that
-  if it was off and writes `0` at close. The camera HAL uses the same file; if the reports stop for 3 s the
-  bridge turns it on again.
-- A report: `REL_RY` clear, `REL_X` infrared, `REL_RX` UV, each the channel's average divided by its gain, + 1;
-  then the gains on `EV_ABS`; `EV_SYN`.
-- Lux = clear counts x `ONEIOS_ALS_SCALE` millilux (default 1000). **Not calibrated**: the driver has no lux for
-  this mode. To calibrate: `brightctl als` in two known lights (a lux meter app on another phone beside it),
-  divide.
-- Sent to the guest when it changes by a tenth (or 1 lux), at most 5 a second, and every 2 s.
-- **It looks out of the back of the phone.** Face up on a table it reads darkness and iOS's auto-brightness
-  would dim the screen. Check for `brightness: light sensor on: the sensor hub's front ambient_light`
-  to confirm that the front sensor is in use.
-
-## Into xnuhost
-
-Done in `runtime/xnuhost/src/session/bridges.rs`: `Bright::open(&brightness::Options::from_env())` beside the haptic's open,
-`brightness` in `BridgeConfig`, `Bright::shutdown` at the stop. `devices/bridge_dev.rs` serves the channel: the hello's bit,
-`OB_BRIGHT_QUERY` -> `OB_BRIGHT_STATE`, `OB_BRIGHT_SET`, and `OB_BRIGHT_ALS` to the guest.
-
-It grabs no input device, has no realtime thread, writes nothing under `/sys/power`, starts no process.
-
-Needed in the session's namespace (oneos): `/sys/class/sec/tsp*/enabled` writable, `/sys/class/backlight/` writable, `/sys/class/input/` writable for the
-sensor's `enable`, `/dev/input/event*` as today.
-
-## The phone test: `brightctl`
-
-As root, One UI running. Nothing is installed; the panel's value is restored at the end and on Ctrl-C.
-
-```sh
-runtime/build.sh STAGE        # or the one tool: runtime/bridges/README.md
-adb -s R5CX315X6FT push STAGE/bin/brightctl /data/local/tmp/brightctl
-adb -s R5CX315X6FT shell su -c 'chmod 0755 /data/local/tmp/brightctl'
-
-# 1. What is there: the node, its range, One UI's value, the light sensor
-adb -s R5CX315X6FT shell su -c '/data/local/tmp/brightctl info'
-
-# 2. The panel: slider 5, 25, 50, 75, 100, 10 percent, 2 s each, then One UI's value again
-adb -s R5CX315X6FT shell su -c '/data/local/tmp/brightctl levels'
-
-# 3. The light sensor, live for 15 s: cover the back of the phone, then point it at a lamp
-adb -s R5CX315X6FT shell su -c '/data/local/tmp/brightctl als 15'
-
-# the raw facts, for docs/hardware.md
-adb -s R5CX315X6FT shell su -c 'ls -l /sys/class/backlight/; for d in /sys/class/backlight/*; do echo $d $(cat $d/max_brightness) $(cat $d/brightness); done; getevent -pl /dev/input/event9; ls /sys/class/input/event9/device/'
-
-# clean up
-adb -s R5CX315X6FT shell su -c 'rm /data/local/tmp/brightctl'
-```
-
-What to see: in `levels` the screen steps from very dim to full and back to dim, each with a short fade, and
-ends where it was. In `als` a line whenever the light changes (and every 2 s), `clear` near 0 with the back
-covered and rising under a lamp. Send back the whole output of each.
-
-Variants: `brightctl levels --ms 1000 1 50 100`; `ONEIOS_BRIGHT_MAX=N` (the ceiling, if full is not as bright as
-One UI's slider at its top, or brighter); `ONEIOS_ALS_SCALE=N`.
-
-Turn One UI's adaptive brightness off for the `levels` test, or system_server may write the node between steps.
-
-## Only a session can show
-
-- That CoreBrightness takes the service, and what iOS 27 sends (`drivers/brightness/README.md`).
-- That the node is writable in the session's namespace and for xnuhost's SELinux context.
-- Whether the squared curve feels right against iOS's slider, and the fades look smooth at 16 ms steps.
-- That nothing else writes the node while system_server is gone (the composer, a vendor service).
-
-The native brightness socket uses `Bright::set_native` on the panel worker.
-While an AOD-capable panel is on, nonzero instantaneous linear targets share
-an 8 ms deadline from the first request. Later requests replace the target
-without extending that deadline. Zero, fades, power transitions and output
-cap changes bypass batching. Hosted callers still use `Bright::set`.
-
-IDPW and the native brightness socket can deliver the same OLED AOD entry
-in either order. The first request schedules dimming. Repeats leave the
-pending work intact. On wake the bridge compares the latest target and
-the squared AOD slider ceiling in panel units. A new linear target above
-that ceiling survives wake, even if its numeric level is below 4096.
-The separate output cap remains in force until cleared. Repeated On requests
-still wake the touch controller. This bridge controls brightness only and
-does not select a physical panel refresh rate.
-
-The OLED panel can receive the last step of a lock fade before or after
-the AOD power request. Zero and tiny positive values can both round to
-the same hardware value used for Off. On AOD entry the bridge recovers
-the last lit target under the existing dim ceiling, using that ceiling
-when there is no previous lit level. During AOD it ignores fade targets
-that would land on the off step. A dimmer level above that step still
-works. Explicit output limits and true Off still reach the floor.
-The `ONEIOS_AOD=0` override and the LCD fallback keep AOD disabled.
-While the guest is still in AOD, a rejected request keeps the panel at
-its floor. Late clock brightness messages cannot light the backlight
-or replace the saved wake level. Ordinary display Off retains the
-existing `ONEIOS_BRIGHTNESS_HOLD_OFF` behavior.
-
-On a short backlight range such as 1–127, the default 4096 slider
-ceiling itself rounds to Off. If the first distinct step is at most 1%
-of the configured range the bridge uses it for the default ceiling.
-This leaves the S23 and S24 Ultra ranges unchanged. An explicit
-`ONEIOS_AOD_DIM_LEVEL` still wins, even if it rounds to the floor.
-
-The known-model check accepts UTF-8 device names. If a prefix would
-end inside a character, the bridge skips that prefix and continues
-checking the panel. A model name outside the list still needs OLED or
-LTPO evidence such as a `vrr_lfd` node to enable AOD automatically.
-When reading panel names, `AMS` and `AMB` must identify a panel family
-(for example `AMS643YE01`). A vendor name such as `SAMSUNG` alone
-does not establish OLED support.
+`REL_RY` clear, `REL_X` infrared and `REL_RX` UV carry gain-normalized averages
+plus one, then `ABS_Y/Z/RX` gains and `EV_SYN`. Samsung also exposes
+`als_ir`, `als_clear`, `als_uv` and `als_raw_data` under `/sys/class/sensors/als_rear`.
+Multiply clear counts by `ONEIOS_ALS_SCALE` millilux (default 1000, uncalibrated).
+Compare with two known illuminances. A phone lying face up can read darkness.
+Send changes of at least 10% or 1 lux, whichever is larger, at most five per
+second and at least once per 2 s while readings continue.

@@ -1,59 +1,69 @@
 # GPU and CPU frame handoff
 
-This work applies ideas from [iDroid](https://github.com/tiann/iDroid) to OneiOS's existing XNU and
-DRM path. It does not use iDroid's kernel substitute, change rendering resolution, alter clock or
-thermal policy, or replace the GPU backend. The optional blur experiment requires rebuilding the Metal RT plug-in.
+OneiOS adapts [iDroid](https://github.com/tiann/iDroid) scheduling ideas to
+hosted XNU. The changes preserve the kernel, resolution, clocks, thermal
+policy and renderer. [Pacing](gpu-pacing.md) distinguishes guest flushes
+from confirmed panel flips.
 
 ## Takeover: skip redundant CPU work
 
-- Notify the copy worker when the mailbox gains work, not on every replacement of a job already
-  waiting. Notification remains immediate on the first post; no wait is introduced to batch frames.
-- Keep small disjoint damage separate as pending frames are replaced or scanout buffers become
-  stale. Copy each retained region before one flip. If damage exceeds the bounded region set, use its
-  bounding rectangle. The asynchronous DRM copy path takes its damage from 64x64 tile hashes of the
-  guest's scanout against the frame on the panel, not from the guest's flush rectangle: an unchanged
-  frame is neither copied nor flipped, and only changed tiles are copied. A sync (2D/Camera) frame and
-  a fallback to `DIRTYFB` invalidate that baseline so the next frame is copied whole. The `DIRTYFB`
-  path copies the disjoint rectangles; only the synchronous `scanout_write`/`flush` writers keep one
-  bounding region.
-- Virtio-GPU publishes fences that retired together under one device-lock acquisition and signals
-  the used queue once after returning the batch. Single completions are not delayed; the existing
-  queue-reset generation check still runs under the device lock.
+- [The mailbox](../runtime/xnuhost/src/display.rs) wakes the copy worker on
+  the first pending job. Replacement retains damage without another wake
+  or batching delay. Each stale buffer accumulates changes since its last
+  write. Copy them before one flip.
+- [DamageSet](../runtime/xnuhost/src/display/damage.rs) keeps eight rectangles.
+  Merge exact neighbours first. On overflow merge the pair adding the fewest
+  clean pixels. Two distant 64×64 tiles can cost 8,192 pixels against a
+  full 4,492,800-pixel bounding box. Full-screen changes save nothing.
+- [virtio-gpu](../runtime/xnuhost/src/virtio_gpu.rs) returns simultaneously
+  retired chains under one device lock with a reset-generation check and
+  one used-queue signal attempt. Singles return immediately. Level-triggered
+  IRQs may already coalesce. GPU execution time is unchanged.
+
+### DRM tile tracking
+
+Async `display=drm` hashes 64×64 scanout tiles excluding row padding, using
+four copy workers for eligible frames. Compare with the last valid frame.
+The guest flush rectangle is a hint. Unchanged frames skip copy and KMS
+commit. Inspect `damage: N% copied, M frames skipped`.
+
+At <40 ms between frames and ≥50% changed pixels, bypass hashing for up
+to 24 frames and copy whole, even on identical frames. A ≥40 ms gap resumes
+hashing. Bypass, failed hash/copy, synchronous console/2D/Camera frames and
+`DIRTYFB` fallback invalidate the baseline. Rebuild with a whole-frame copy.
+`DIRTYFB` can copy disjoint regions. Synchronous `scanout_write` and `flush`
+use one bounding rectangle.
+
+The [historical single-core M4 release comparison](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/idroid-frame-handoff.md#what-to-measure)
+measured ~0.4 ms at 720×1560 and ~1.5 ms at 1440×3120 per hash pass.
+The hash is noncryptographic. [Vulkan copies and scanout ownership](gpu-pacing.md#native-drm-takeover-experimental-vulkan-damage-copy)
+require compatible formats/modifiers, proven import and real completion.
+Keep CPU fallback. A timeout cannot release a GPU-owned buffer.
 
 ## Hosted: wait on the release fences
 
-When all AHardwareBuffers are busy, the display helper waits for a release fence or completion
-notification rather than waking on a 4 ms timer to recheck. This requires no GPU backend swap and
-does not affect DRM Takeover.
+When every AHardwareBuffer is busy, the [display helper](../runtime/display/README.md)
+waits on release fences or completion. This removes the old 0–4 ms recheck
+delay. Compositor release latency remains. DRM takeover uses separate fences.
 
 ## Metal RT: render-pass blur experiment
 
-On a rebuilt guest bundle, `boot-args-add=oneios-blur-render-pass=1` asks QuartzCore in backboardd
-to use its alternate blur implementation. The default stays unchanged until native-phone visual
-and performance validation. An explicit process environment setting still wins; the log distinguishes
-a live QuartzCore option from an environment-only request. Check App Library edge flings, widgets,
-and translucent overlays against stock for visual parity. [iDroid's reference](https://github.com/tiann/iDroid/blob/main/scripts/boot-gpu.sh#L33-L47)
-reports about 4.5 ms for an emulated compute pass on its hardware, not a OneiOS saving.
+Only a rebuilt [RT plug-in](../userland/metal/rt/RtSwitches.inc) with
+`boot-args-add=oneios-blur-render-pass=1` requests alternate QuartzCore blur
+in backboardd. An existing `CA_DISABLE_COMPUTE_BLUR` wins. Distinguish
+`render-pass blur option set` from `requested in environment only`.
+[iDroid's ~4.5 ms](https://github.com/tiann/iDroid/blob/main/scripts/boot-gpu.sh#L33-L47)
+measured its own emulated compute pass. OneiOS visual and performance
+validation remains open. Compare App Library edge flings, widgets and
+translucent overlays against stock. Expect no gain on frames without blur.
 
 ## What to measure
 
-Compare stock and candidate at native 1440x3120 and 120 Hz on the same S24 Ultra, at the same
-brightness, guest/runtime settings, power source and starting case temperature. Exercise repeated
-launches/returns, scrolling, partial redraws, and settled idle. Use confirmed KMS flips and retain
-long gaps. Compare p95 frame intervals, copied bytes, copy duration, CPU time, GPU busy time and the
-same case and SoC sensor IDs. Test fast handback and repeat with the camera/display path in use.
+For an authorized fix comparison use the same S24 Ultra at 1440×3120,
+120 Hz, matching brightness, guest/runtime, power source and starting case
+temperature. Compare repeated launches and returns, scrolling, partial
+redraws and settled idle. Include fast handback and camera/display use.
 
-| Change | Expected impact before hardware testing |
-| --- | --- |
-| Coalesced mailbox wakes | At most one notification per nonempty interval rather than one per post. Only replaced pending frames benefit. |
-| Disjoint damage | In an illustrative diagonal pair of 64x64 updates, paint 8,192 pixels instead of a 4,492,800-pixel bounding box. This is a work bound, not a workload forecast. No pixel saving for full-screen damage. |
-| Tile-hash damage (`display=drm`) | Skips a frame that changes no tile (no copy, no KMS commit) and copies only changed 64x64 tiles for a local change. Hashing costs one pass over the scanout (about 0.4 ms at 720x1560 and 1.5 ms at 1440x3120 on an M4, release, one core). The hash is not cryptographic; a sync frame or a `DIRTYFB` fallback costs one whole-frame copy. |
-| Completion batching | For N chains that retire together: one used-queue notification attempt instead of N; the existing level-triggered IRQ could already suppress repeated electrical assertions. No change in GPU execution throughput. |
-| Hosted AHB fences | Removes the 0–4 ms polling delay when an existing release fence becomes ready between retries, not the time needed for the compositor to release it. |
-| Render-pass blur (opt-in) | May reduce GPU time for blur-heavy frames; no expected change for work without those effects. |
-| Thermals | Less CPU work where the paths above are busy, but no verified degrees or sustained FPS estimate. |
-
-GPU-written scanout is a separate prototype. Require compatible DRM formats/modifiers and real
-release fences or confirmed page flips; a guessed retirement timeout must not release a GPU-owned
-buffer. Keep the CPU-copy path when import or fencing cannot be proven. iDroid's host driver and
-buffer APIs are not drop-in replacements for the OneiOS takeover stack.
+Retain long gaps in confirmed KMS flip intervals. Compare p95, copied bytes,
+copy time, CPU time, GPU busy time and identical case/SoC sensor IDs.
+No sustained FPS or thermal gain has been established.

@@ -1,63 +1,60 @@
 # Pull the iKernel unified log
 
-Run this during the native takeover. Choose a fresh directory on a volume with room for the decoded text.
-The example uses the matching 24B156 cache outside this worktree.
-
-```sh
-T=tools/oneios-tool/target/debug/oneios-tool
-$T phone pull-log out/native-capture --native --dyld-cache ../../out/dsc-24B156/dyld_shared_cache_arm64e --keep
-```
-
-Omit `--dyld-cache MAIN` to use only the phone's string tables. Some messages may lack format strings.
-The main cache and its siblings stay on the host. The command writes `ioslog.txt`, `ioslog-health.txt`,
-`ioslog-keyboard.txt` and `ioslog-haptics.txt` with mode 0600. Only counts and progress go to the console.
-Keep the files private, including the reports. They can contain identifiers, addresses and message text.
-
-By default the host deletes the raw capture after decoding. With `--keep`, a complete transfer remains in
-`out/native-capture/native/db/` even if decoding fails. To decode it again, use a private destination.
+Use a fresh directory with space for decoded text. During an authorized
+native takeover select the phone and set `MAIN` to the matching local
+`dyld_shared_cache_arm64e` with its siblings. Omit `--dyld-cache` if
+unavailable. Phone string tables alone may leave missing formats.
 
 ```sh
 umask 077
-$T ioslog show out/native-capture/native --boot last \
-    --dyld-cache ../../out/dsc-24B156/dyld_shared_cache_arm64e -o out/native-capture/redecoded.txt
+oneios-tool phone pull-log out/native-capture --native --dyld-cache "$MAIN" --keep
+```
+
+After exit add `--stopped` before another switch replaces the evidence.
+`--native` conflicts with `--live` and `--boot`. The cache stays local.
+Keep the entire capture private. It can include identifiers, addresses
+and message text. Mode-0600 output includes `ioslog.txt`, health,
+keyboard, haptics and Apple ID reports (text and JSON). For an account-only
+decode add `--apple-account` and optionally `--since UTC`.
+
+By default the host deletes raw traces after processing. `--keep` retains
+a complete transfer in `native/db/` even if decoding fails. To retry
+locally with the matching cache, use a fresh private output file.
+
+```sh
+umask 077
+oneios-tool ioslog show out/native-capture/native --boot last \
+  --dyld-cache "$MAIN" -o out/native-capture/redecoded.txt
 ```
 
 ## Session and file selection
 
-The hosted Data image can belong to a different run. The native takeover writes its unified log under
-`/data/local/tmp/oneios/ikernel-root/private/var/db`. The command checks that
-`/data/local/tmp/oneios/session/xnuhost.pid` identifies a live `xnuhost --mode ikernel` process and
-rechecks the PID before and after streaming. It never falls back to the hosted image or a saved text log.
-`--live` and `--boot` conflict with `--native`.
+The [reader](../../tools/oneios-tool/crates/oneios-phone/src/pulllog/native.rs)
+uses `/data/local/tmp/oneios/ikernel-root/private/var/db`. It validates
+`session/xnuhost.pid` before and after streaming. Live takeover requires
+`xnuhost --mode ikernel`. After takeover the PID must be absent, the
+newer regular session log must show native startup and its final 16
+lines must include the matching exit. PID reuse or missing evidence
+stops collection. Standalone GSIs use separate init and rotation checks.
 
-For a takeover that ended before collection, add `--stopped` to `--native`.
-Run it before switching again. The PID must be absent from procfs, and the newer
-regular session log must show native startup and a matching exit in its last 16 lines.
-The same checks run before and after streaming. A reused PID or missing exit record
-fails closed. On 2026-12-16 the S24 Ultra returned six traces (88,303,578 bytes
-including metadata) after an unexpected exit on 24C69. The decoded AirPlay session
-matched the two H.264 opens in the runtime log.
-
-- From `diagnostics/Persist` and `diagnostics/Special`, only 16-hex-digit `.tracev3` files strictly newer
-  than the PID file qualify. The shell tests each file with `-nt`. A missing session or no current
-  traces is an error. Logd may still be buffering the latest events.
-- Time mappings and string tables can predate the session. The reader admits 16-hex-digit `.timesync`
-  files in `diagnostics/timesync`, two plus thirty hex digits in `uuidtext/XX/...`, and 32 hex digits in
-  `uuidtext/dsc`. The host selects the last boot during decoding.
-- The phone streams named files through `toybox tar` without a temporary copy. The host accepts up to
-  8,192 regular files and 512 MiB of payload in a new mode-0700 directory under the requested destination.
-  Links, path overrides, duplicate names, invalid checksums and incomplete transfers fail validation.
+- Takeover uses Persist and Special `.tracev3` files with 16 hex digits
+  strictly newer than the PID marker. No traces is an error. Logd may
+  still have buffered events. No hosted image or saved-text fallback.
+- Older metadata is valid for 16-hex `.timesync` files, `uuidtext/XX/`
+  plus 30 hex digits, and `uuidtext/dsc/` plus 32 hex digits.
+- Stream named files via `toybox tar` without a phone copy. Accept at
+  most 8,192 regular files and 512 MiB in a new 0700 host directory.
+  Reject links, overrides, duplicate names, bad checksums and partial transfers.
 
 ## Verification
 
-Host-tested with synthetic files and fake adb using the saved boot39 early capture from the S24 Ultra.
-With the matching cache, two traces plus metadata (15,426,514 bytes) decoded to 100,913,681 bytes of text.
-On S24 Ultra Boot 40 the first live pull decoded two traces (10,053,638 bytes with metadata).
-A later pull decoded five (31,664,086 bytes with metadata) and showed the Wi-Fi routability
-timeouts. Both wrote the three private reports. Verify the
-expected event locally in the report or decoded file before attributing it to that switch.
+Check the expected event locally before attributing it to this boot.
+[SM-S928B captures](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/native-pull-log.md#verification) distinguish host replay
+(two Boot 39 traces, 15,426,514 bytes to 100,913,681 decoded bytes)
+from live Boot 40 (two then five traces, 10,053,638 and 31,664,086 bytes
+including metadata, showing Wi-Fi timeouts). After a 24C69 exit six
+traces (88,303,578 bytes) matched two runtime H.264 opens.
 
 ```sh
-cd tools/oneios-tool
-cargo test --locked -p oneios-phone --lib -- pull_log pulllog
+cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone --lib -- pull_log pulllog
 ```

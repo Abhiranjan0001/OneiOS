@@ -1,16 +1,19 @@
-# Metal2Vulkan overlays for iKernel
+# Metal2Vulkan rendering overlays for iKernel
 
-These mail patches apply in filename order after the pinned iDroid series
-and the iKernel runtime overlays. The builder keeps each patch as a separate
-commit. The GPU source stamp includes the patch contents.
+<a id="metal2vulkan-overlays-for-ikernel"></a>
 
-For iDroid 1a7bdada and Metal2Vulkan 2d78d33a, 0002 and 0003 were rebased onto
-the current barrier implementation, 0004 uses the renamed `OverCopy.layout`
-field in its test, and 0005 registers its test module alongside the newer
-modules. The remaining overlays apply unchanged.
+The [GPU builder](../../../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
+applies these mail patches in filename order after the
+[iDroid manifest and runtime overlays](../../../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md).
+Each patch contributes to the source stamp and stays a separate commit.
 
-The combined source passed `cargo check --offline -p metal2vulkan-runtime`
-and `cargo test --offline -p metal2vulkan-runtime --lib texture_barrier`
-on macOS, with all three barrier tests passing. These are host checks.
-The full runtime library test run passed 438 tests and ignored 2. See
-[GPU documentation](../../../../docs/gpu.md) for phone validation status.
+At iDroid 1a7bdada / Metal2Vulkan 2d78d33a, 0002–0003 follow the new barrier
+implementation, 0004 tests `OverCopy.layout` and 0005 registers beside newer
+modules. 0006 preserves GENERAL through clears until a feedback read.
+Upstream replaced 0007. 0008 resets submission history on Vulkan device handle
+reuse. Later patches 0009–0013 address XR channel order, unused texture checks,
+repeated inputs, ordered subpasses and linear BGRA copies.
+
+The [macOS replay](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/userland/metal/ikernel-patches/metal2vulkan/README.md) passed offline `metal2vulkan-runtime` checks,
+all three `texture_barrier` tests and 438 library tests (2 ignored).
+Compare [device results](../../../../docs/gpu-measurements.md) separately.

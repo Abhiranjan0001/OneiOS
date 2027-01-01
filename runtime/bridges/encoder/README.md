@@ -1,806 +1,353 @@
-# runtime/bridges/encoder: the host video encoder and decoder
+# Host video codecs
 
-**Port status.** The device results below come from [PR #291](https://github.com/akshaynexus/OneiOS/pull/291).
-The [S25 Ultra AV1 fix](../../../docs/hardware.md#galaxy-s25-ultra-av1-playback) is host-tested only.
-xnuhost configures sequence header filtering. Async open, adding temporal delimiters and rewriting
-OBU sizes remain off by default.
+[VideoToolbox and CMPhoto](../../../docs/hardware-video.md) use `oneencoder` for
+H.264/HEVC encode and H.264/HEVC/VP9/AV1 decode. xnuhost links the device
+statically. Only the Android executables `bin/oneios-encoder` and `bin/encctl`
+link `libmediandk`. Both Samsung and Treble use the same backend.
+[PR #291](https://github.com/akshaynexus/OneiOS/pull/291) records the original
+device results.
 
-Owner: the encoder agent. The iOS/guest side: `kernel/patches/oneios-hosted/codec`. The whole path and the route:
-`docs/hardware.md` section 7g ("Video encoder"). This is the host end of iOS's paravirtualized VideoToolbox
-encoder, so CMPhoto writes HEIC: chronod's widget snapshots, screenshots, the photo library (then video later).
+<a id="switches-2026-11-23-docsswitchesmd"></a>
 
-The native iKernel VideoToolbox bridge converts packed BGRA compositor frames to NV12 before
-submitting 8-bit streaming input to this helper. The conversion respects the IOSurface's crop,
-stride, and visible offset and uses parallel strips. See [native runtime](../../../docs/native-runtime.md).
-An AirPlay report of missing slices now sends a sync request through the same
-codec socket and MediaCodec session. The [guest test](../../../docs/port-handoff/airplay-codec.md#receiver-reports-of-missing-slices)
-checks HEVC recovery after a missed request, including the response metadata
-and the packed contents of both NV12 planes. Host-tested only, phone not booted.
-The guest adds the [negotiated AirPlay flags](../../../docs/port-handoff/airplay-codec.md#negotiated-hevc-frames)
-when returning HEVC to AVConference. The helper sends the original Annex B
-stream for all clients. The guest reads the sequence parameter set to
-[report the actual format](../../../docs/port-handoff/airplay-codec.md#hevc-format-descriptions)
-to VideoToolbox, including whether a P010 request yielded 8 or 10 bits.
+## Configure a session
 
-For [AVConference screen video](../../../docs/port-handoff/airplay-codec.md#screen-rate-and-keyframes)
-the OCDC and helper OPEN messages reserve `u32::MAX - 1` in the GOP word.
-The guest schedules refreshes in frames. The helper requests HEVC at the
-sender's bitrate, BT.709 limited-range SDR, zero B frames and no extra
-periodic keyframes. If CBR fails, VBR gets the same settings before
-retrying the old streaming parameters. The default GOP word remains
-`u32::MAX`. Host tests passed, phone not booted.
+Check `oneios-tool phone conf show`, the [device profile](../hw/host_device.rs)
+and the [xnuhost parser](../../xnuhost/src/config.rs). For an authorized
+hosted override, stop iOS, record the previous setting and use
+`oneios-tool phone conf set encoder=auto`. Restore the previous value after
+testing or run `oneios-tool phone conf unset encoder` if it was absent.
+Configuration changes require no image, kernel or manifest update.
 
-For iPhone `/usr/libexec/airplayd` H.264 display streams ([iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c),
-[iDroid #4735](https://github.com/tiann/iDroid/commit/0406b499)),
-the native iKernel VideoToolbox link registers `ftvc` over `OCDC` v1 whenever
-the host advertises AVC encode (without requiring `ikernel-carplay`), packs
-`420f`/`420v` NV12 frames across parallel strips, injects missing VUI timing
-into outbound SPS, and emits `avc1` format descriptions. The OCDC and helper
-OPEN messages reserve `AIRPLAY_DISPLAY_AVC_GOP` (`u32::MAX - 2`) alongside
-`AIRPLAY_SCREEN_GOP` (`u32::MAX - 1`) for a dedicated low-latency H.264 profile:
-BT.709 limited-range SDR, CBR bounded to 2.5–5.5 Mbps (falling back to VBR
-while keeping 5 s fallback IDR, 30 fps `operating-rate`, BT.709, and zero
-B-frames), real-time `[1 ms, 250 ms]` microsecond MediaCodec PTS while
-preserving guest `CMTime`, and session close metrics (`avgFps`, `avgKbps`,
-`idr`). HEVC stills, camera recordings, AirPlay HEVC screen mirroring, and
-ordinary H.264 sessions are unchanged. Host tests passed, phone not booted.
-
-On Android 16 and later, the helper checks NV12 video streams against
-the hardware encoder's advertised input, coded size, frame rate and bitrate
-at open. An existing matching hardware choice wins. If the first vendor
-encoder lacks that support, the helper tries an advertised hardware encoder
-by canonical name and retains the original open path if configuration fails.
-No new check runs on each frame. P010, still pictures, missing codec-store
-symbols and pre-16 Android keep their previous paths. See the
-[upstream selection](https://github.com/tiann/iDroid/commit/2ec513e1).
-
-On an output format change the Android helper reads [AVC](https://github.com/tiann/iDroid/commit/89f12b6e)
-parameter sets from separate `csd-0` and `csd-1` buffers or from a packed `csd-0`.
-[HEVC](https://github.com/tiann/iDroid/commit/2ec513e1) uses the three sets in
-`csd-0`. The helper copies only complete, bounded Annex-B sets before the
-format is released. A codec that sends an in-band configuration packet
-keeps that path. Otherwise the first picture gets the missing prefix in
-its existing output copy. There is no extra coded packet, key frame or
-timestamp. This covers the native VideoToolbox and hosted device links.
-
-**State (2026-11-15, hevc-guest):** host and guest are built, and proven together on the PC as far as a PC boot goes
-(the kernel's codec archive brings the device up and publishes the service; `codec/README.md` has the boot's lines).
-The Android build (`encctl`, the helper, the device library) builds on the Linux PC with NDK r28c and is in the
-runtime package. **2026-11-22, on main (0081, 0082) on the Mac:** `runtime/host-tests.sh` passes (`test_standin`
-173/173, `test_encoder` 214/214), ffmpeg 9.0.2 on the Mac decodes all 16 stand-in streams to exactly the picture
-given, `runtime/build.sh` stages `bin/oneios-encoder` (28,184 bytes) and `bin/encctl` (32,840 bytes) with NDK
-28.2 and its ELF check passes, `runtime/package.sh` packs both (its Apple-file and ELF checks pass), and the image
-set's `encoder=auto` now applies (it was dropped before). **Not yet
-run on the phone** ("On the phone", below): that is the next step.
-
-The crate `oneencoder` (Rust, in the runtime's workspace; `runtime/RUST.md`): since 2026-11-23 a port of the C
-encoder bridge, one module per C file, log lines byte for byte. The test counts and sizes quoted above and below
-(173, 214 checks; 28,184 and 32,840 bytes) are of the C build; the Rust tests have the same cases.
-
-```sh
-cd runtime
-cargo test -p oneencoder    # the stand-in's 16 streams (tests/standin.rs, and tests/decode.sh: ffmpeg decodes all 16 to
-                            # the picture given; skipped with a line without ffmpeg), the device through the helper
-                            # process and in-process (tests/encoder.rs), MediaCodec's session logic against a fake codec,
-                            # the NDK's numbers (tests/headers.rs)
-./build.sh STAGE            # STAGE/bin/oneios-encoder and STAGE/bin/encctl (dynamic), with the rest of the runtime
-cargo build --release --target aarch64-linux-android -p oneencoder --bins   # the two alone
-```
-
-## The parts
-
-| Module | What |
+| Setting | Behavior |
 |---|---|
-| `proto.rs` | the wire layout of the `droidvm,virtio-media` device: the commandq (OPEN/CLOSE/IOCTL/MMAP), the eventq (DQBUF/EVENT), and the V4L2 structs (`v4l2_buffer`, `v4l2_format`) as UniXNU-droidvm's `DroidVMVirtioMedia.c`/`DroidVMVTHost.cpp` read them (the C's `media_proto.h`; no C side any more: checked by `tests/encoder.rs`'s round trips) |
-| `media_device.rs` | xnuhost's stateful V4L2 **encoder** device (and decoder, 2026-11-24: "The decoder") on `xh_core::virtio` (`create`, `stats`): OUTPUT = tightly packed NV12 or P010 (2026-11-23), CAPTURE = HEVC/H.264 Annex-B. Each guest session gets a slice of the media pool (`media-host-pool`); a worker thread turns coded access units into CAPTURE DQBUF events. Linked statically into xnuhost |
-| `backend.rs` | the backend interface (`open`/`feed`/`drain`/`poll`/`close`) as the `Backend` and `Session` traits (the C's `encoder.h`); since 2026-11-23 `open` takes the input format (NV12 or P010), a session says its `Coding` (8-bit, Main10, 10-bit as 8-bit), and `prepare` (a guest's virtio-media OPEN) lets the helper backend start its helper early |
-| `backend_helper.rs` | the device-side backend that runs the real encoder in the **oneios-encoder helper process** (`HelperBackend::new`; xnuhost is static; MediaCodec is a shared library, as for the camera and audio helpers). Spawns the helper, multiplexes sessions over a UNIX socket (`link.rs`, the C's `encoder_link.h`), buffers coded AUs for `poll()`. **Never waits for the helper without a limit** (a vCPU calls it): the HELLO and each write 1 s, an open's reply `OPEN_MS` (2.5 s; `HelperBackend::with_open_ms` for another); a helper that misses one is killed (`encoder: the helper (pid N) did not answer an open in 2500 ms (state S, waiting in W): killed (1 of 2); the next open starts a new one`), the next open starts a new one, twice a session at most (then `encoder: the helper hung 2 times: no more helpers this session ...`, once); `backend_helper::stop()` (xnuhost's stop; `HelperBackend::stop` for one backend) kills it without waiting. Session ids are never reused. `ONEIOS_ENCODER_STUB_HANG_OPEN=1` in the helper's environment makes the stand-in's open hang (`tests/hung_helper.rs`). Since issue #551 `open_checked` says why an open was refused (`Refusal::Config` answered no, `Hung` hung or died in it, `Busy` a killed helper not gone yet or no free slot, `Off` after the give-up, at once), and `refusal_note()` names the Android media services the last helper found not registered (its HELLO's b and c, `link::MEDIA_SERVICES`); xnuhost's iKernel codec link remembers the lasting ones and answers the same open at once |
-| `helper.rs` → `bin/oneios-encoder.rs` → `oneios-encoder` | the helper: reads the device's messages, runs the backend, streams the bitstream back. Dynamic. Since 2026-11-23 it starts its binder threads, warms MediaCodec up, and names a slow open's MediaCodec call ("10-bit pictures and the helper's open", below). Since 2026-11-28 `spawn_with_fd3` clears xnuhost's blocked `SIGRTMIN..=SIGRTMIN+3` mask before exec, `warm_up()` isolates its thread from the main thread's global `OPEN_STEP` watchdog state, `register_missing_binder_stubs()` registers lightweight `libbinder_ndk` stubs for `package_native` and `vendor.samsung.frameworks.codecsolution.ISehCodecSolution/default` ONLY when absent (`system_server` stopped in `session-mode=takeover`, preventing 149 s `ServiceManagerCppClient` waits in `AMediaCodec_configure`/`AMediaCodec_start`; live One UI services are never touched and stubs vanish when the helper exits), `backend_ndk::format()` omits zero `width`/`height` so `encctl caps` finds vendor codecs, and `encctl`/`oneios-encoder` flush and exit via `libc::_exit()` on Android to bypass Samsung Android 16 `libmediandk.so`'s Scudo heap corruption inside `std::vector<AMediaCodecInfo>::~vector()` during `__cxa_finalize` |
-| `backend_ndk.rs` | the real backend: the NDK's `AMediaCodec` (`video/hevc` → Codec2 `c2.qti.hevc.encoder`, `video/avc`) behind a `Codec` trait, NV12 ByteBuffer input (P010 with HEVC Main10, 2026-11-23), placed by the codec's own stride and slice height, Annex-B output. Keeps still-image HEIC settings (one keyframe, CQ 90) for default HEVC, and switches to VBR/CBR + inter-frame GOP + `"prepend-sps-pps-to-idr-frames" = 1` + `"low-latency" = 1` + `"max-bframes" = 0` for streaming video (H.264 or explicit V4L2 bitrate/GOP/fps controls), plus `AMediaCodec_setParameters` for `force_key` (`"request-sync" = 1`) and dynamic `"video-bitrate"`. With Android 16's codec store (API 36, dlsym): the vendor encoder by name, its smallest size and alignment (`caps`). Both the `samsung` and `treble` hardware backends use this same path |
-| `backend_stub.rs` | the **stand-in encoder** (`StubBackend`) for a host with no MediaCodec (below). In the library too: xnuhost runs it in its own process on the PC |
-| `encctl.rs` → `bin/encctl.rs` → `encctl` | the phone test: the whole host path in one process (direct MediaCodec, no helper), encoding a test pattern as root (`hevc10`: a P010 one), and `encctl caps` (the encoders' sizes and Main10); on a host the same path with the stand-in; and the in-process guest `Guest` the device test drives |
-| `tests/standin.rs`, `tests/standin_reader/`, `tests/decode.sh` | the stand-in's tests (below; the C's `test_standin.c`, `standin_reader.h`) |
-| `tests/encoder.rs` | the device's test (below; the C's `test_encoder.c`) |
-| `tests/hung_helper.rs` | a helper that hangs in its open: bounded, killed, a new one, none after two hangs, a stop not a hang; the refusals say `Hung`, `Busy` and `Off`, and the media services of the HELLO reach `refusal_note()` (the C's `test_hung_helper` in `test_encoder.c`; a test binary of its own, since it sets the hang switch in its process's environment) |
-| `tests/headers.rs` | MediaCodec's numbers and `AMediaCodecBufferInfo`'s layout against the NDK's headers (a probe built with the NDK's clang, run under qemu-aarch64; skipped with a line without them) |
-| `decoder.rs` | the **decoder** (2026-11-24, "The decoder" below): the `Decoder` and `DecodeBackend` traits, `DecEvent` (a picture's layout, a picture placed, a drain's end) to a `DecodeSink`, `PoolMem` (the pool as this process maps it), `OutLayout` (MediaCodec's output format, the picture's copy into a CAPTURE buffer: two copies for NV12, row by row when cropped or P010), `stream_headers` (the parameter sets or AV1 sequence header kept for after a drain), `Core` (the logic every backend shares), and the stand-in decoder (`StubDecodeBackend`) |
-| `decode_ndk.rs` | the real decoder (Android): `AMediaCodec` in asynchronous mode over `Core`, in the helper (and in `encctl decode`) |
-| `encctl_decode.rs` | `encctl decode FILE`: the decoder's phone test (an IVF or Annex-B file through the device and MediaCodec) |
-| `tests/decoder.rs` | the decoder's test (below) |
+| `encoder=off` | Base hosted default. Omits the media pool, device and decoder. |
+| `encoder=auto` | Selected on the S24 Ultra, S25, S25+, S25 Ultra, S26 and S26 Ultra profiles. Hosted phone sessions require `bin/oneios-encoder` (0755) and a device slot. With bridges disabled the host uses the stand-in. |
+| `encoder=sim` | Use the stand-in even on Android. A successful open then says nothing about MediaCodec. |
+| `encoder-10bit=main10` | Prefer Main10 for P010 HEVC. `8bit` accepts P010 and codes the high bytes. `nv12` removes P010 from hosted enumeration and rejects it at S_FMT. |
+| `encoder-warmup=1` | Prepare the helper on the first hosted virtio OPEN and warm HEVC on a separate thread. `0` delays startup and skips warm-up. Binder threads still start. |
+| `decoder=auto` | Advertise the allowed `decoder-codecs=h264,hevc,vp9,av1`. `off` disables decode. |
+| `decoder-av1-seq=1` | [S25 Ultra only by default](../../../docs/hardware-video.md#galaxy-s25-ultra-av1-playback), both engines. An explicit override wins. |
 
-## The stand-in encoder (`backend_stub.rs`)
+**iKernel** starts `codec.sock` separately when the runtime bin and socket
+paths are set. Hosted `encoder=off` does not disable that server.
+`encoder=sim` or `ONEIOS_IKERNEL_CODEC_SIM=1` selects the stand-in.
 
-The PC has no MediaCodec, and the Android helper cannot run there. The stand-in compresses nothing, and what it
-writes is a real stream that a decoder decodes to the frame it was given:
+## Hosted V4L2 device
 
-- **HEVC**: VPS, SPS, PPS and one IDR slice (Main profile, 16x16 coding tree blocks) whose every coding unit is
-  **I_PCM**: the frame's own samples, raw. The only arithmetic-coded bins are `part_mode` and the terminating bins
-  (`pcm_flag`, `end_of_slice_segment_flag`), so the file carries the standard's CABAC encoder whole (the two tables,
-  40 lines).
-- **H.264**: SPS, PPS and one IDR slice (Constrained Baseline, CAVLC): I_PCM macroblocks when they fit the buffer,
-  else Intra 16x16 DC macroblocks with no residual (one byte each): a grey picture of the frame's size.
-- The guest's coded buffer is width x height / 2 + 64 KiB (`DroidVMVTHost.cpp`'s S_FMT), a third of the raw frame.
-  So the HEVC samples are written at the largest PCM bit depths that fit (`pcm_sample_bit_depth_luma/chroma`: 8+8,
-  4+4, 3+2, 2+2, 2+1 or 1+1 bits a sample), with an ordered dither, and the decoder shifts them back up: the picture
-  is the frame with fewer levels. The frame is padded to whole blocks and cropped by the conformance window.
-- Until 2026-11-15 the stand-in wrote NAL units of the right types around zeros and a marker (no decoder took it).
+[Board setup](../../xnuhost/src/session/board.rs) reserves 48 MiB after the
+GPU pool within the hosted kernel's 64 MiB mapping limit. xnuhost publishes
+`/arm-io/virtio-media-0` with `media-host-pool` and adds
+`droidvm-vt-paravirt=1`. [Wire types](proto.rs) match
+`DroidVMVirtioMedia.c` and `DroidVMVTHost.cpp`. The [guest codec](../../../kernel/patches/oneios-hosted/codec/README.md)
+uses OPEN/CLOSE/IOCTL/MMAP on commandq and DQBUF/EVENT on eventq.
 
-**Tested [F, Linux PC, 2026-11-15, the C build]:** the C's `test_standin` (173 checks; now `cargo test -p oneencoder --test standin`, the same cases: 16 streams, 64x64 to 1440x3120,
-sizes that are not whole blocks, a black frame, a small buffer; the NAL order, the SPS's profile bytes, the first
-block's arithmetic-coded bytes `86 80` worked out by hand from the standard, every sample within the PCM step of the
-frame), then `tests/decode.sh`: **ffmpeg n9.0.2 decodes all 16 streams with no warning to exactly the picture given**
-(`cmp` of the raw 4:2:0 output with what the test expects; skipped with a line when there is no ffmpeg).
+[The device](media_device.rs) shares four sessions and a first-fit allocator
+between directions. A full device can cause guest `stage 1 failed: 12`.
+MMAP returns an offset from the pool base. A guest adding that base to an
+absolute GPA fails at step 11. Process CLOSE even without a reply buffer,
+terminate ENUM_FMT with EINVAL and drop an oversized unit once so it cannot
+block the output ring.
 
-## The device against the guest (`media_device.rs`; fixed in the C's `media_device.c`) — what the 2026-11-15 reading of the guest's code changed
+| Queue | Encode | Decode |
+|---|---|---|
+| OUTPUT (up to four) | Packed NV12 or P010. P010 uses `2W` bytes per line and `3WH` bytes per picture. | H264, HEVC, VP90 or AV01. Sides 96–4096, area ≤4096×2304. Coded buffers 1–4 MiB. |
+| CAPTURE | HEVC or AVC Annex B, typically `W×H/2 + 64 KiB` each. Allocate as many as fit from one to eight. | NV12 at decoder stride. SOURCE_CHANGE precedes G_FMT, G_CTRL (minimum two) and REQBUFS (normally four). |
 
-The first host test's guest was written beside the device. Read against the real guest
-(`DroidVMVirtioMedia.c`), four things were wrong, each of which would have stopped the first encode on the phone:
+Four 3840×2160 NV12 buffers alone consume 49,766,400 bytes. The 48 MiB pool
+leaves just 565,248 bytes, insufficient for one 4,212,736-byte coded buffer.
+Check negotiated counts, ENOMEM and guest −12904 before assuming 4K support.
+The [earlier 56 MiB configuration](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/bridges/encoder/README.md#L632-L661)
+and a 4K-capable decoder do not establish 4K recording on this branch.
 
-1. **MMAP** answered the buffer's guest address. The guest takes the answer as the buffer's place in the pool
-   (`at > pool_size` is refused, then `gpa = pool_base + at`), so every buffer was refused (`DroidVMVTHost` step 11).
-   The device answers the place in the pool.
-2. **CLOSE** comes with no buffer for an answer (`droidvm_media_close` sends the command alone); the device dropped
-   every command without one. No session was ever closed: the guest's start-up check took one of the two slots for
-   ever, the first encode the other. The device closes first and answers only when there is a buffer.
-3. **ENUM_FMT** answered 0 with nothing: the guest's start-up check asked 16 times a queue and listed 16 empty
-   formats. The device lists NV12 (OUTPUT), HEVC and H.264 (CAPTURE), then EINVAL.
-4. **A coded unit larger than the guest's buffer** stayed at the head of the helper backend's ring and came back as
-   an error at every poll (1000 a second) for as long as the session lived. It is dropped and counted once.
+### Controls and interrupts
 
-And the worker's polling: it asked the backend every 20 ms for ever (50 wake-ups a second with nobody using the
-device) and every millisecond while a session was open. Now: every millisecond for 2 s after the guest's last command
-or the backend's last frame, every 50 ms while a session is open and quiet, and **not at all with no session**: it
-sleeps until a command or a kick. Since 2026-11-25 the 1 ms looks are gone too for the helper and the stand-in: "The
-worker waits for the encoder" below.
+- The encoder opens on the first OUTPUT QBUF. This admits controls after
+  STREAMON and skips sessions used only for discovery or reopened for P010.
+  Two such Instagram opens cost 45–90 ms each in zm187. Cache a refusal for
+  that session and return EINVAL on subsequent frames.
+- S/G_CTRL and S/G/TRY_EXT_CTRLS accept bitrate, mode, GOP size or
+  H264_I_PERIOD, repeat headers and force keyframe. Profile, level, B-frame
+  and header-mode acknowledgments do not establish hardware support.
+  S/G_PARM maps `timeperframe` to fps. Check the actual `bitrate=`, `gop=`,
+  `fps=` and `mode=` on open before assuming a guest forwarded app properties.
+- `timestamp.tv_sec` holds a frame ID. Multiply by `frame_step_us` (33,333 at
+  30 fps, 16,666 at 60) for MediaCodec and convert back on CAPTURE DQBUF.
+  Treating each ID as a second defeats rate control.
+- With `VIRTQ_AVAIL_F_NO_INTERRUPT` on commandq, only events raise the SPI.
+  Acknowledgment lowers it. Legacy guests or `oneios-codec-irq=0` suppress
+  both lines and poll.
+- The worker retains a wake received while busy. Commands, kicks and
+  `DecodeSink` wake it. `Session::wakes` signals after the helper releases
+  its state lock on coded output, EOS or exit. The stand-in finishes
+  synchronously. Only an encoder or an event awaiting buffers needs the
+  50 ms guard. Only a backend lacking wakeups (direct `encctl`) needs 1 ms
+  checks during the 2 s busy window.
+- Compare `media: 30 s:` worker wakes with `oneios-cpu` and `oneios-perf`.
+  Expect `1 ms looks 0` with the helper. [The wake test](tests/wakes.rs)
+  delivered 30 fps for 2 s with 4 ms output delay, 280–320 data wakes and
+  no timeouts. The non-waking backend required over 1,000 timed checks.
 
-**Tested [F]:** `test_encoder` (C, 214 checks; now `cargo test -p oneencoder --test encoder`, the same cases): the device driven over xnuhost's real transport (`xh_core::virtio`; the C's `virtio.c`) by a guest of
-plain memory that now does MMAP, CLOSE and ENUM_FMT **as `DroidVMVirtioMedia.c` does** (the place in the pool with
-the guest's bound, CLOSE with no answer buffer, the format lists), replaying `DroidVMVTHost`'s encoder sequence
-(OPEN, S_FMT HEVC+NV12, REQBUFS/QUERYBUF/MMAP, STREAMON, QBUF a NV12 test pattern, the coded DQBUF, ENCODER_CMD STOP →
-EOS), then five more sessions opened and closed one after another (more than the device has slots). Twice: through
-the **real helper process** built for the host with the stand-in, and with the stand-in in the device's own process
-(xnuhost's PC arrangement). The coded picture is read back and compared with the pattern.
-**The hung helper [F]:** the C's `test_hung_helper` (main, 2026-11-23, after the two v0.1.16 phone boots that froze on
-a helper that never answered an OPEN) and now `cargo test -p oneencoder --test hung_helper` (2026-11-23, 1.1 s): with
-the stand-in's open made to hang and a 300 ms limit, the open comes back in 300-1500 ms with no session and the line
-`... did not answer an open in 300 ms (state ...): killed (1 of 2) ...`; the next open starts a new helper that
-works; a stop is not counted as a hang; after the second hang every open fails at once (under 100 ms) and the
-"no more helpers" line is said once. Since issue #551 (2026-12-25) it also checks `open_checked`'s reasons (`Hung` for
-the hang, `Busy` while a killed helper is not gone, `Off` after the give-up) and the media services line:
-`ONEIOS_ENCODER_STUB_SERVICES=present/checked` (bit masks of `link::MEDIA_SERVICES`) gives the stand-in helper's
-HELLO, `encoder: helper: media services: media.resource_manager=MISSING, ...` is logged and `refusal_note()` names
-the missing service.
-**Not tested here:** the real guest transport against the device outside a boot (its MMIO accessors are arm64
-assembly); the PC boot runs its start-up check (OPEN, ENUM_FMT, CLOSE), and a session only when iOS encodes.
+## Native socket and helper protocol
 
-## Into xnuhost
+[OCDC v1 framing](../../xnuhost/src/ikernel_host/codec_link.rs) uses a 16-byte
+little-endian header (magic, kind, flags, session, length). The mode-0600
+socket checks matching UID via SO_PEERCRED. A `poll`/`eventfd` server
+supports 64 clients, eight sessions, 32 MiB payload and transmit limits and
+8 MiB coded units. Keep the private 192 MiB host pool isolated. Each client
+receives its own read-only sparse pool over SCM_RIGHTS.
 
-The crate links into xnuhost (static). `runtime/xnuhost/src/session/bridges.rs` carves the media pool (after the GPU pool, inside the 64 MiB
-the hosted kernel lets a task map, `0024-gpu-pool.patch`), creates the device, and publishes `/arm-io/virtio-media-0`
-with `media-host-pool`; it adds `droidvm-vt-paravirt=1` to the guest's boot arguments when the device exists.
+Decode copies across parallel strips. [Buffer release](../../../docs/hardware-video.md#ikernel-video-bursts)
+returns one host CAPTURE slot per `MSG_RELEASE`. Across format changes,
+quarantine old host slices until the first new picture, EOS or close proves
+the helper processed `DEC_MSG_RESET`. Preserve held client indices. Native
+encode packs cropped BGRA surfaces into NV12 in parallel, respecting
+visible offset and stride.
 
-| `encoder=` | What |
+Both engines multiplex [helper sessions](backend_helper.rs) over the
+[length-framed UNIX stream](link.rs). Never reuse session IDs. Keep writes
+and receive state under separate locks to avoid bidirectional backpressure
+deadlocks. Set close-on-exec and discard traffic from a killed helper.
+
+1. Require HELLO version 3. Fields `b` and `c` identify registered and
+   checked services. Send `ENC_MSG_POOL` with the pool memfd via SCM_RIGHTS
+   when present, file offset in `pts` and low/high size words in `a/b`.
+2. Encode OPEN carries FourCC, width and height. Its 24-byte payload is six
+   little-endian u32s (input FourCC, bit/s, GOP frames, fps, mode, prepend
+   headers). Header values are 0 auto, 1 no, 2 yes. A four-byte input-only
+   payload uses default controls. OPEN_REPLY `b` reports actual coding.
+3. Send raw NV12/P010 with PTS in microseconds, receive Annex B access units
+   with key and EOS in bits 0 and 1. `ENC_MSG_SET_BITRATE` changes bit/s
+   midstream. Decode sends compressed frames with their IDs and receives
+   `DEC_MSG_FRAME` metadata including decode, buffer wait and copy times in
+   microseconds. The helper writes decoded pixels into the mapped pool.
+4. Drain, close and reset release codec resources. Keep workers at ordinary
+   priority. On return close the socket and stop the helper without waiting,
+   even if Android is blocked. Never kill a reaped PID or count a stop as a
+   hang. The helper needs no access to One UI user data.
+
+### Diagnose a stalled open
+
+[Helper startup](helper.rs) clears the blocked `SIGRTMIN` through `+3` mask
+before exec and starts Binder and HIDL threads. During takeover keep
+`mediametrics` alive. Only absent `package_native` and
+`vendor.samsung.frameworks.codecsolution.ISehCodecSolution/default` get
+temporary Binder stubs. Missing services previously caused 149 s configure
+or start waits. Android executables flush and call `_exit` to avoid a
+Samsung Android 16 Scudo fault destroying `AMediaCodecInfo` vectors at exit.
+
+The watchdog names the MediaCodec call after 1 and 2 s. Warm-up has its own
+state. Limit HELLO and writes to 1 s and an open reply to 2.5 s. Kill an
+unresponsive helper, permit a fresh helper on the next open and stop trying
+after two hangs in one session. Check the wait channel and HELLO service
+bits for `media.resource_manager`, `media.player`, `media.metrics` and the
+software Codec2 component store. Missing services alone cannot prove cause.
+
+[Issue #551](https://github.com/akshaynexus/OneiOS/issues/551) involved
+96×96 P010 HEVC opens on POCO F7 and RMX5070. Repeated requests produced
+137 lines in 5.6 s and 110 in 30 s. The native link caches up to 64 refused
+codec/input/size combinations and summarizes repeated attempts every 60 s
+and on shutdown. `Config` returns −12912, `Hung` returns −12908 and `Off`
+rejects all subsequent opens with −12908. `Busy` is transient while slots
+are full or a helper exits. A Binder wait remains a hypothesis.
+See the [earlier startup evidence](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/bridges/encoder/README.md#L199-L273).
+
+## Encoding policy
+
+[The NDK backend](backend_ndk.rs) uses ByteBuffers. Honor `stride` and
+`slice-height`, extending the last row and column as needed. For HEVC P010
+(format 54, Main10 profile 2), try the supported size and profile, then
+bitrate mode if CQ fails. Cache unsupported sizes and fall back to NV12
+(format 21) from the high bytes. Check the session coding and the 60 s
+8-bit, Main10 and converted counts.
+
+| Request | Parameters |
 |---|---|
-| `off` | the default (until a phone session proves it): no pool, no device |
-| `auto` | in a session (the bridges on): the phone's MediaCodec through `bin/oneios-encoder` (`encoder: on: mediacodec-helper backend, ...`; `encoder: off: no bin/oneios-encoder ...` when the helper is not in the runtime). With the bridges off (a PC boot, `--mode bench`): the stand-in inside xnuhost (`encoder: on: stand-in backend, ...` and `encoder: the stand-in encoder (encoder=auto with the bridges off: no phone): ...`) |
-| `sim` | the stand-in always, also in a session (`encoder: the stand-in encoder (encoder=sim): ...`): iOS gets a hardware encoder whose pictures have few levels |
+| HEVC still or tile | CQ 90, all intra. Explicit CQ or GOP ≤1 selects intra. |
+| H.264, streaming controls or HEVC recording size in either orientation | VBR or requested CBR, low latency, no B frames, repeat parameter sets at IDR by default. Key interval defaults to 2 s or ceiling of GOP/fps. |
+| Recording sizes | 1280×720, 1920×1080, 3840×2160, 1440×1080 and 1920×1440. Keep other uncontrolled HEVC sizes on the still path. |
+| Frame rate and bitrate | Default 30 fps, maximum 240. Scale `W×H×4×fps/30` bit/s (factor 5 for HEVC recordings) to 0.5–25 Mbit/s, up to 100 at 4K. Explicit rates clamp to 0.064–200 Mbit/s. |
 
-The stand-in is never taken in a session on the phone unless `encoder=sim` asks for it. Ship
-`oneios-encoder` as `bin/oneios-encoder` (0755) in the runtime package (`runtime/build.sh` does).
+Verify 1080p240 throughput and file `hvc1` parameter sets separately. On
+Android 16, resolve [codec-store support](https://github.com/tiann/iDroid/commit/2ec513e1)
+dynamically to keep API 30 linkage. At NV12 stream open check hardware
+input, size, rate and bitrate. Keep a matching encoder or try a supported
+canonical name before falling back to the original path. Omit zero
+dimensions in `encctl caps`.
 
-## CLAUDE.md's bridge rules
+Before queueing a forced keyframe send `request-sync=1`. Use `video-bitrate`
+for live updates. On format change copy only bounded complete Annex B sets
+before releasing the format. [AVC](https://github.com/tiann/iDroid/commit/89f12b6e)
+uses `csd-0` and `csd-1` or packed `csd-0`. HEVC uses three sets in `csd-0`.
+Prefer in-band configuration. Otherwise prefix the first picture without
+adding a timestamp, packet or keyframe.
 
-- **One replaceable lookup, read-only to the system:** the device touches only its own media pool and the socket to
-  the helper; the helper opens Android's MediaCodec and nothing of One UI's `/data`.
-- **No realtime threads:** the device's worker is an ordinary `SCHED_OTHER` thread; the helper is a plain process.
-- **Closed at the return:** the device's `reset` closes every encoder session; closing the socket ends the helper (it
-  exits when its `read` returns 0), and MediaCodec is released per session. xnuhost's stop also kills the helper (one that hangs in
-  MediaCodec would never see its socket's end). Nothing is grabbed, nothing persists.
+### AirPlay profiles
 
-## On the phone
+The default GOP word is `u32::MAX`. These native OCDC and helper exceptions
+have host tests. See [receiver validation](../../../docs/airplay-todo.md).
 
-The phone is not on this box. `runtime/build.sh STAGE` (or `cargo build ... -p oneencoder --bins`, above) on the Linux PC or the
-Mac builds `bin/oneios-encoder` and `bin/encctl`; the runtime package carries both. Root through KernelSU, One UI
-running:
+- `MAX−1` selects [HEVC screen video](../../../docs/port-handoff/airplay-codec.md#screen-rate-and-keyframes).
+  AVConference schedules refreshes by frame. Use sender bitrate, BT.709
+  limited-range SDR, zero B frames and no periodic IDRs. Retry CBR as VBR
+  before relaxing optional settings.
+- `MAX−2` selects `airplayd` H.264 display (`ftvc`), registered whenever AVC
+  encode is available independently of `ikernel-carplay`. Pack `420f`/`420v`
+  NV12 in parallel, supply missing SPS VUI timing and return `avc1`. Use
+  CBR 2.5–5.5 Mbit/s, preserving 5 s IDR, 30 fps operating rate, BT.709
+  limited range and zero B frames on VBR retry. Bound real-time MediaCodec
+  PTS increments to 1–250 ms and preserve guest `CMTime`. Check `avgFps`,
+  `avgKbps` and `idr` at close. See [iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c)
+  and [#4735](https://github.com/tiann/iDroid/commit/0406b499).
+
+### Diagnose recorded movies
+
+Check `encoder: session N: 10 s:`, subsequent moving windows and close.
+Compare fed, coded, keyframe, byte, bitrate, error and outstanding counts.
+A refused open or decoder has no such line. A 16×16 Y/Cb/Cr grid samples
+512 values per picture (P010 high bytes). `black-bordered` requires mean
+luma above 24 and all 16 points on an edge's outer 1/64 at or below 24.
+
+| Symptom | Cause and check |
+|---|---|
+| No video track, no `efrm` (S25 Ultra zm38) | Inspect stabilization upstream. In zm73/74 the green HEIC tiles and thumbnail had zero Y, Cb and Cr. Check `all-zero` before changing codec settings. The cause of empty input remains open. |
+| Second movie stalls (zm110) | A 143.2 s session left eight outstanding and up to 1,801 preview drops. After STOP queues EOS, flush the synchronous codec before the next feed or drain. Request a keyframe after flush. No `start` is needed. Check `flushed after its drain`. |
+| 1080p30 HEVC at 101 Mbit/s (zm149, 246,469 KiB in 19.5 s) | Verify frame-ID conversion. At 10 s zm152 coded 297 of 298 inputs at 10.2 Mbit/s for 10.4 requested. The 13.7 s file was 18.6 MB at 10.7 Mbit/s with AAC. |
+| Nine inputs, no output, 301 preview drops (zm153) | VideoToolbox held the capture graph's buffers while the helper waited for another feed. While pictures remain outstanding, check output after 2 ms without input, doubling to 64 ms on misses. Drain resets the count. |
+| One extra packet (S24 Ultra AirPlay, 324/325 and 414/415) | Forward standalone `BUFFER_FLAG_CODEC_CONFIG` without completing a picture. A keyframe with headers does complete one. Delivering 3,108 pictures still required [AVC reference recovery](../../../docs/port-handoff/airplay-codec.md) for TV motion. |
+
+[The zm154 retest](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/bridges/encoder/README.md#L745-L779)
+recorded three S25 Ultra 1080p movies with 1× → 4× → 1× zoom, 430/456/454
+inputs and 431/457/455 coded packets, none outstanding. First windows
+measured 9.9–10.3 Mbit/s. The 15.1 s file had 454 frames, 10.6 Mbit/s,
+full-frame 4× from 3–8 s and AAC peak −24 dB.
+
+## Diagnose playback
+
+1. Check OUTPUT STREAMON. Synchronous refusal is EIO and guest `dsta` can
+   fall back to software. Each queued CAPTURE buffer returns with its frame
+   ID or `V4L2_BUF_FLAG_ERROR`. STOP drains to EOS. START resumes.
+2. On Qualcomm compare the first `dfrm` and `Demt`. Safari waits for a
+   single preroll IDR before leaving HaveMetadata. In [S24 Ultra batch 12](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/bridges/encoder/README.md#L470-L491)
+   low latency alone kept Iris 3.3 in display order (`LOWLATENCY_MODE=0x39`).
+   No-reorder streams took 23–104 ms. B-frame `avc1.4D401E` held frame 0
+   for 3.5–40.2 s until EOS.
+3. [The decoder](decode_ndk.rs) tries `c2.qti.*.decoder.low_latency` with
+   `low-latency=1` and AVC/HEVC `vendor.qti-ext-dec-picture-order.enable=1`
+   (display delay zero, decode order). FigVideoQueue reorders by PTS using
+   the opaque `,frm` ID. Retry without priority 1, then without picture
+   order, then by type with low latency and finally defaults.
+4. ALooper callbacks must only enqueue `AsyncInbox` events, read supplied
+   format keys and wake `dec-worker`. Re-entering MediaCodec on its own
+   response thread deadlocks, including `stop`. The worker owns codec calls
+   and discards pre-flush indices by generation.
+5. [Core](decoder.rs) places NV12 at the advertised stride, adjusting crop
+   and taking P010 high bytes. `OutLayout::place_split` uses the caller
+   plus a persistent worker and joins both planes before release. The guest
+   still copies into an IOSurface. Direct Surface output would require
+   importing guest dma-bufs.
+6. Hold zero-byte EOS until `Core.ready` empties. Early EOS lost 8–11 of
+   15 pictures. Async restart requires flush then start, a keyframe and
+   cached AVC SPS/PPS, HEVC VPS/SPS/PPS or AV1 sequence header.
+7. Compare 60 s totals by codec against frames fed. Decode time includes
+   reordering. Split drops by drain, close, placement and refusal. Check
+   full sessions and how often the guest held all CAPTURE buffers.
+
+### Development controls
+
+[Internal setters](switches.rs) and helper arguments are distinct from the
+xnuhost settings above. Do not put these experiments in `xnuhost.conf`.
+
+- Async open serializes work on `media-open` outside the device lock.
+  Instagram previously blocked a vCPU for 56 AV1 opens of 20–33 ms each.
+  Queue CAPTURE first, then pending OUTPUT and commands in order. Close
+  discards pending frames. A delayed refusal marks frames erroneous, ends
+  a pending drain and returns EIO later without software fallback.
+- A decoder CAPTURE override up to 12 reports N−2 minimum and limits extra
+  allocation to a third of the pool. `place-threads=N` accepts 2–8 workers.
+  Values 0 and 1 select the legacy serial path.
+- Optional fallback tracks fed, out, empty and stride at drain. Log the
+  first three empty drains and each hundredth. After two consecutive
+  pictureless drains with input skip that attempt on the next open, never
+  the last one. Software candidates are `c2.android.{avc,hevc,vp9}.decoder`
+  and `c2.android.av1-dav1d.decoder` then `c2.android.av1.decoder`.
+- The opt-in helper `dump` can retain private media. It writes up to 12 IVF
+  files under `/data/local/tmp/oneios/decdump`, each containing up to 120
+  unfiltered VP9 or AV1 frames. Keep files private and remove test captures
+  when finished.
+- Replay using `encctl decode FILE`. AV1 options `--strip-td` and `--av1-td`
+  remove delimiters to simulate MP4 or insert `12 00` before headers.
+  `--av1-sizes` supplies a missing final OBU length. Delimiters alone did
+  not fix competing sequence headers. Compare `--av1-seq` separately.
+
+## Host checks
+
+Run `cargo test --locked -p oneencoder` from `runtime/`. The host tests
+exercise transport through a memory guest, helper and in-process paths.
+They do not run the arm64 guest MMIO code or Android MediaCodec.
+
+- [Stand-in streams](tests/standin.rs) cover 16 cases from 64×64 to
+  1440×3120, padding, crop and constrained buffers. HEVC Main IDR uses
+  16×16 I_PCM blocks, CABAC part and termination bins (first bytes `86 80`),
+  ordered dithering and the largest fitting luma/chroma depth among 8+8,
+  4+4, 3+2, 2+2, 2+1 and 1+1. H.264 Constrained Baseline CAVLC uses I_PCM
+  or grey Intra 16×16 DC when space runs out. [FFmpeg comparison](tests/decode.sh)
+  checks reconstructed 4:2:0 samples. It skips without FFmpeg.
+- [Encoder](tests/encoder.rs) and [decoder](tests/decoder.rs) check control
+  timing, MMAP, P010 and NV12, headers across drains, disabled codecs,
+  refusal and pool return. [Async open](tests/decoder_async.rs),
+  [interrupts](tests/interrupt.rs) and [NDK layout](tests/headers.rs) have
+  separate tests. The last requires NDK Clang and qemu-aarch64.
+- [Hung helper](tests/hung_helper.rs) injects `ONEIOS_ENCODER_STUB_HANG_OPEN`
+  and `ONEIOS_ENCODER_STUB_SERVICES` to test timeouts, refusal reasons and
+  teardown. [Late output](tests/late_output.rs) delays three frames by
+  150 ms each (`ONEIOS_ENCODER_STUB_LATE_MS`). All must arrive in order
+  within 1.5 s without more input.
+
+## Test MediaCodec on Android
+
+Use an authorized rooted phone in One UI with iOS stopped, `ANDROID_SERIAL`
+set and the runtime already installed. `oneios-tool` has no `encctl` wrapper.
+These tests use synthetic frames and an in-process guest. They bypass
+xnuhost and the helper process. Use unused file names and enough space for
+raw NV12 output (about 374 MB for 120 1080p frames).
 
 ```sh
-adb push STAGE/bin/encctl STAGE/bin/oneios-encoder /data/local/tmp/
-adb shell su -c 'cd /data/local/tmp && ./encctl hevc'                          # HEVC 256x256 through c2.qti.hevc.encoder
-adb shell su -c 'cd /data/local/tmp && ./encctl h264 640 480'
-adb shell su -c 'cd /data/local/tmp && ./encctl hevc 512 512 /data/local/tmp/enc.hevc'   # the stream too
-adb pull /data/local/tmp/enc.hevc && ffmpeg -i enc.hevc -frames:v 1 enc.png   # a grey gradient with diagonal bands
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/oneios/runtime/bin/encctl caps'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/oneios/runtime/bin/encctl hevc10 96 96'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/oneios/runtime/bin/encctl hevc 96 96'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/oneios/runtime/bin/encctl h264 640 480'"
 ```
 
-`encctl` encodes one NV12 test pattern and prints, on a pass: each access unit's size, its buffer's size and the types
-of its NAL units (`encctl: AU 1234 bytes of a 98304-byte buffer, NAL types 32, 33, 34, 19 (keyframe)`; MediaCodec may
-give the parameter sets as a unit of their own first), and `encctl: hevc 256x256: N access unit(s), M bytes, keyframe
-present; ok`. `error:` lines say which step failed (`S_FMT`, `no output buffer`, `MMAP: ... is not in the pool`, or
-`N access units, ... key 0`: MediaCodec refused NV12 ByteBuffer input — then try `encctl` with a larger size, since
-`c2.qti` encoders have a 96x96 minimum). It is harmless beside One UI (it opens its own MediaCodec instance; it
-touches nothing of One UI's). It has not been run on the phone yet, nor have the device library and the helper.
-
-From a staged runtime (`oneios-tool phone stage runtime DIR` of a runtime package that has them; the CLI has no
-`encctl` command, so this is adb):
+Check `ok`, the actual bit depth, HEVC NALs 32/33/34 and IDR 19 or 20, or
+AVC 7/8 and IDR 5. `encctl hevc WIDTH HEIGHT FILE` saves Annex B. Decode
+with `ffmpeg -i FILE -frames:v 1 out.png` and check grey diagonal bands.
+For playback, generate test files with an FFmpeg build supporting the
+specified encoders.
 
 ```sh
-adb shell su -c 'cd /data/local/tmp/oneios/runtime/bin && ./encctl hevc'
-adb shell su -c 'cd /data/local/tmp/oneios/runtime/bin && ./encctl h264 640 480'
-```
-
-Then a session with `encoder=auto`. The OneOS app passes no `--set encoder=`, so the setting goes into the staged
-image set: add the line `encoder=auto` to the phone's `image/overlay/userland/xnuhost.conf` (keep its other lines,
-`scale=` and `pen=` among them) and stage that file with the new `kernel.kc` and `kernel.kc.hashes`, at their paths in
-one folder, by `oneios-tool phone manifest DIR --stage` (the manifest lists the file, so it must be staged with its
-new entry). Until 2026-11-22 xnuhost read `encoder=` of the image set and then dropped it (the C's `runtime/xnuhost/src/config.c`,
-`encoder_given`): only `--set encoder=auto` turned the encoder on. The lines that prove it are in
-`kernel/patches/oneios-hosted/codec/README.md` ("What a session on the phone must show").
-
-**Guess [I]:** NV12 as `COLOR_FormatYUV420SemiPlanar` ByteBuffer input to `c2.qti.hevc.encoder`; the still-image CQ
-settings; that MediaCodec's unit for a frame at quality 90 fits width x height / 2 + 64 KiB (a larger one is dropped
-and counted, point 4 above).
-
-## 10-bit pictures and the helper's open (2026-11-23)
-
-The phone's session of 2026-11-23 18:24 coded no tile: the guest refused CMPhoto's 10-bit (`xf20`) tiles, and every
-open of the helper hung until the device killed it (`did not answer an open in 2500 ms ... futex_wait_queue`, then
-`refused 96x96`; the guest side: `kernel/patches/oneios-hosted/codec/README.md`, "10-bit pictures and the helper's
-open").
-
-- **P010 [F, host-tested]:** the device takes `V4L2_PIX_FMT_P010` on OUTPUT (ENUM_FMT index 1; S_FMT answers
-  bytesperline 2 W and sizeimage 3 W H; REQBUFS sizes its buffers so; any other format EINVAL). `Backend::open` gets
-  the input format; the helper link carries it (link version 2: the OPEN's payload, the OPEN_REPLY's `b` = the
-  session's `Coding`).
-- **MediaCodec [I: not run on the phone]:** a P010 HEVC session is configured with `COLOR_FormatYUVP010` (54) and
-  `HEVCProfileMain10` (2), at constant quality, then at a bit rate; if both are refused (or Android 16's codec store
-  says the encoder has no Main10 with P010 at that size), as 8-bit NV12 with each sample's high byte, and that size
-  is not tried for Main10 again by the process. The frame goes into the input buffer at the codec's own `stride` and
-  `slice-height` (its input format, read after start), the last column and row repeated to the size the codec codes
-  (`Layout::place`).
-- **The codec's size:** with the codec store (API 36: `AMediaCodecStore_*`, `ACodecVideoCapabilities_*`, found with
-  dlsym since the programs are built for API 30) the backend opens the first vendor encoder of the type by its name,
-  and a picture below its smallest size or off its alignment is coded at the next size it takes. Without the store:
-  the type's first encoder at the picture's size, as before.
-- **The helper's open:** the helper (and `encctl`) start their binder threads first (libbinder_ndk's pool through
-  `onecamera::android::binder_threads`, the camera's fix of 2026-11-17; libhidlbase's `configureRpcThreadpool` and a
-  thread in `joinRpcThreadpool` when that library is loaded), then say HELLO; the device starts the helper at the
-  guest's first virtio-media OPEN (`Backend::prepare`: the transport's check at boot), and the helper opens one HEVC
-  encoder at once on a thread of its own (the warm-up). A watchdog thread names the MediaCodec call an open waits in
-  (`backend_ndk::open_step`) at 1 s and 2 s; the device logs the helper's lines (`ENC_MSG_LOG`). [I] that the missing
-  binder threads were the hang: the warm-up line of the next boot says whether an open comes back now.
-- **The 60 s line:** `encoder: 60 s: coded 8-bit N, 10-bit as Main10 N, 10-bit as 8-bit N; opens refused N; sessions
-  N`, the access units coded by their session's path since the last line; said 60 s after the first unit or refused
-  open, and not at all while nothing is coded (the worker sleeps until it is due, one wake-up). Each session's line
-  says its path once: `encoder: session N: HEVC 96x96 on mediacodec-helper: 10-bit pictures as Main10 (P010)`.
-
-Tested on the build laptop: `cargo test -p oneencoder` (unit: the P010 placing with a codec's stride, slice height
-and padding, P010 into an 8-bit codec, 8-bit into P010, the rows taken or not, the coded sizes, the 60 s window and
-text, the high bytes; the device test through the helper process and in process, NV12 and P010 each: ENUM_FMT, the
-S_FMT sizes, a refused format, the picture read back, the coded counts by path; the hung helper; the stand-in's 16
-streams), `cargo clippy` for the host and `aarch64-linux-android`. Not tested: anything with MediaCodec (the phone).
-
-On the phone (the CLI has no `encctl` command, so this is adb; one line an encoder, then one a square size):
-
-```sh
-adb push STAGE/bin/encctl /data/local/tmp/ && adb shell su -c '/data/local/tmp/encctl caps'
-adb shell su -c 'cd /data/local/tmp && ./encctl hevc10 96 96'    # the last line: "coded Main10" or "coded 10-bit as 8-bit"
-adb shell su -c 'cd /data/local/tmp && ./encctl hevc 96 96'
-```
-
-## The Rust port (`oneencoder`, 2026-11-23; runtime/RUST.md)
-
-One Rust module per C file (the table above; the C is gone from the tree): the C's `br_encoder_create` is
-`media_device::create`, `br_encoder_backend_helper` is `HelperBackend::new`, `br_encoder_helper_open_ms` is `HelperBackend::with_open_ms`, `br_encoder_helper_stop` is `backend_helper::stop()`. The helper spawn and the byte views are
-onecamera's. The commands are at the top of this file.
-
-- On a host `encctl` runs the whole path with the stand-in (`encctl hevc 512 512 FILE` gives a stream ffmpeg
-  decodes); on Android with MediaCodec, as before. Both programs are dynamic on Android (`build.rs` links libmediandk
-  into the bins only) and pass `runtime/package/elf-check.sh` (2026-11-23); not run on the phone yet.
-- Changes from the C, on purpose: the helper backend writes to the helper under a lock of its own (one lock for
-  writes and the receive thread's state could stop both with the socket full both ways); its socket is close-on-exec
-  (the C's leaked into later children, the helper too); the stand-in reuses one RBSP buffer per session; the
-  device's worker holds the device weakly.
-- Changes from main's C of the hung helper (cce3151), on purpose: a session of a helper that was killed never writes
-  to the next helper (the C's feed and drain went to the new one's socket under an id it never opened) and its poll
-  gives nothing; an open or a write that fails on a helper the stop already killed does not count a hang, and a
-  reaped pid is never killed again; the stop that finds the state locked kills the helper by its pid alone (the C
-  read the state without the lock).
-
-## Switches (2026-11-23, docs/switches.md)
-
-The decoder's (2026-11-24): `decoder=auto|off` and `decoder-codecs=h264,hevc,vp9,av1`, set once by xnuhost
-(`switches::set_decoder`); the device reads them (its card, ENUM_FMT, S_FMT), the helper never sees them.
-`decoder-open-async=0|1` (2026-12-13, default 0): `switches::set_decoder_open_async`, read at each decoder open.
-The MediaCodec output copy uses the caller and one persistent worker per decoder by default.
-`switches::set_decoder_place_threads` selects the count before opening a session.
-The helper argument `place-threads=N` accepts 2–8 threads. Values 0 and 1 retain the serial path.
-`OutLayout::place_split` sends both planes to the same workers and waits for all
-strips before returning the buffer. The helper's DEC_MSG_FRAME payload records
-decode time, wait for a CAPTURE buffer and copy time in microseconds.
-`decoder::tests::a_picture_placed_in_strips_is_the_same_picture` checks tight,
-padded, cropped, odd-height and 10-bit sources with two to eight threads.
-`decoder-capture-buffers=0..12` (2026-12-13, default 0: 4, as before): `switches::set_decoder_capture_buffers`, the
-device's only (the helper never sees it): G_CTRL `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE` answers N less two
-(`dec_min_capture`), and a decoder's CAPTURE REQBUFS takes at most N, no more than fit in a third of the pool, never
-fewer than 4 (`dec_capture_cap`). The 60 s line counts the buffers each session was given and, as each picture leaves
-the device, how many of them the guest holds (`dec_held_sum`, `dec_all_held`). Tests:
-`media_device::tests::a_decoder_session_takes_more_capture_buffers_only_when_asked_and_only_its_share_of_the_pool`, the
-60 s line's test.
-`decoder-av1-sizes=0|1` (2026-12-13, default 0): `switches::set_decoder_av1_sizes`, the helper's word `av1-sizes`.
-`Core::feed` gives an AV1 frame's last OBU without its size field one (`decoder::av1_sized`, counted in
-`Core::sizes_added`), and describes the first AV1 frame of a session once (`decoder::av1_describe`, `Core::first_av1`,
-`dec-worker`'s line `decoder: WHAT: first frame ...`). `encctl decode FILE --av1-sizes` turns it on.
-`decoder-av1-td=0|1` (rt-av1, 2026-12-13, default 0): `switches::set_decoder_av1_td`, passed to the helper as the
-word `av1-td`. `Core::feed` puts AV1's temporal delimiter (`decoder::AV1_TD`, `0x12 0x00`) before an AV1 frame that
-does not start with one, ahead of any sequence header it puts in front after a drain, and counts the frames
-(`Core::td_missing`, `Core::td_added`). `dec-worker` logs `decoder::td_line` once a session. The Qualcomm
-replay accepted MP4 samples without a delimiter. Adding one did not resolve conflicting sequence headers.
-`encctl decode FILE --strip-td` feeds an IVF's AV1 frames without their delimiters, as MP4 samples are, and
-`--av1-td` turns the switch on. Tests: `an_av1_frame_without_a_temporal_delimiter_gets_one_only_with_the_switch`,
-`strip_td_removes_only_temporal_delimiters`.
-`decoder-dump=0|1` (2026-12-13, default 0, a debugging tool): `switches::set_decoder_dump`, the helper's word `dump`. Each VP9
-or AV1 decoder session's first `switches::DUMP_FRAMES` (120) frames, as the guest fed them (before `decoder-av1-td`
-and `decoder-av1-sizes`), go to an IVF file under `switches::DUMP_DIR` (`/data/local/tmp/oneios/decdump`, at most
-`DUMP_FILES` (12) a helper; `decoder::Dump`, `decoder::ivf_header`), named in the line `decoder: WHAT: NAME: its
-first frames saved to PATH (decoder-dump=1)`. `encctl decode PATH` replays one without a session. Test:
-`a_dump_is_an_ivf_encctl_reads`.
-
-The [Galaxy S25 Ultra profile](../../../docs/hardware.md#galaxy-s25-ultra-av1-playback)
-enables `decoder-av1-seq=1` for both engines. Other profiles default to `0`. xnuhost calls
-`switches::set_decoder_av1_seq` before starting the helper, which receives `av1-seq`.
-When the guest prefixes a sample with the container's `av1C` sequence header and the sample has
-its own, `Core::feed` keeps the last header and any temporal delimiter. `decoder::stream_headers`
-caches that header for the next restart. When the next sample starts with a temporal delimiter
-and lacks a header, the helper inserts the cached header after the delimiter. A single header
-passes through unchanged.
-`encctl decode FILE --av1-seq` enables this for a standalone replay.
-
-`decoder-fallback=0|1` (rt-dec2, 2026-12-13, default 0): `switches::set_decoder_fallback`, passed to the helper as the
-word `fallback`. `Core` keeps the frames fed and pictures out since the last drain's end and the outputs of no bytes
-(`Core::take_drain`, `Core::empty`); `dec-worker` gives each drain's verdict (`DrainVerdict`: fed, out, empty, whether
-the last output format had a stride) to the backend's hook, which keeps `Fallback` (per codec and open attempt: drains
-in a row with frames fed and no picture). Such a drain is said (the first 3 in a row, then every 100th); with the
-switch, `FALLBACK_STRIKES` (2) in a row leave the attempt for the codec, and the open (`open_skipping`, never the last
-attempt) takes the next. With the switch the attempts end with the software decoders (`attempts_with_software`:
-`c2.android.avc|hevc|vp9.decoder`, AV1 `c2.android.av1-dav1d.decoder` then `c2.android.av1.decoder`). Tests:
-`decode_ndk::tests::a_decoder_that_loses_every_picture_is_left_for_the_next`,
-`decoder::tests::a_drain_says_its_frames_fed_and_pictures_out`, the async decoder test's verdict.
-
-`switches.rs`: `encoder-10bit=main10|8bit|nv12` and `encoder-warmup=0|1` of xnuhost's config, set once before the
-device is made. `nv12`: the device lists no P010 at ENUM_FMT and refuses it at S_FMT (the guest sends NV12, its high
-bytes); `8bit`: P010 is taken and coded 8-bit, Main10 never tried (`backend_ndk`). The helper gets them on its command
-line: `oneios-encoder 3 [no-main10] [no-warmup]`; `no-warmup` skips the warm-up thread and `prepare()` (the helper starts
-at the first encode). The binder threads start either way.
-
-## The interrupt (fix/codec-irq, 2026-11-25)
-
-The device raises its SPI through xh-core's transport on every used-ring write, as every device does. Since 2026-11-25
-it honours the guest's `VIRTQ_AVAIL_F_NO_INTERRUPT` on both its queues (`quiet_queues` in `media_device.rs`, the
-transport's `Device::quiet_queues`): the staged `DroidVMVirtioMedia.c` (edit 7) sets it on the command queue, whose
-answers it reads as soon as its notify returns (`command` answers inside the notify), and clears it on the event
-queue, whose interrupt wakes its event worker (a DQBUF or a V4L2 event pushed by the worker). With
-`oneios-codec-irq=0`, or an older kernel, the guest sets it on both and polls: the line stays down. Test:
-`tests/interrupt.rs` (commands raise nothing, the decoder's SOURCE_CHANGE raises the SPI once, the ack lowers it, both
-flags set: no line and the event still comes). The guest side: `kernel/patches/oneios-hosted/codec/README.md`, "The
-transport on the interrupt".
-
-## The worker waits for the encoder (fix/codec-irq, 2026-11-25)
-
-**Why [F, read in the code].** The device's worker asked an encoder session's backend for coded units every
-millisecond for 2 s (`MEDIA_BUSY_MS`) after each of the guest's commands and each unit: the backend had no callback.
-While anything encodes, and also during a decode while an encoder session was open or an event waited for a guest
-buffer (each command, a decoder's too, restarted the 2 s), that was up to 1000 wake-ups a second of a host thread,
-each a timer and a look under the device's lock, and each unit handed on up to 1 ms late. The helper's units already arrive on a thread of their own (its socket's receive
-thread), so the worker could be told.
-
-**The fix.**
-- `Session::wakes(Wakeup) -> bool` (`backend.rs`): the worker hands its wake-up to each encoder session when it opens.
-  The helper backend (`backend_helper.rs`) keeps it in the session's slot and its receive thread calls it, with the
-  state's lock let go, after each `ENC_MSG_CODED` is in the ring, at `ENC_MSG_EOS`, and for every session when the
-  helper ends; it says true. The stand-in says true without keeping it: its units are coded in the poll from what a
-  `feed` or `drain` left, and those come in a guest's command, which wakes the worker anyway. The NDK's MediaCodec
-  in-process (`backend_ndk.rs`: encctl on the phone) says false, the default.
-- The worker (`media_device.rs` `worker`) sleeps until woken: a command, a kick of the event queue, a decoder's
-  result, an encoder's unit. A wake-up that comes while it works is kept for its next sleep (a flag under the
-  sleep's lock): none is lost. With an encoder session open, or an event waiting for a guest buffer, it looks again
-  `MEDIA_IDLE_MS` (50 ms) after its last look at most (the guard, unchanged: a lost wake-up would cost that much,
-  never a stalled stream). The 1 ms looks for `MEDIA_BUSY_MS` remain only for a session whose backend said false.
-- No switch: each command does what it did, only the worker's looks between them changed. The old path stays
-  reachable through a backend that cannot wake (the test below drives it). The session's line says which:
-  `encoder: session N: HEVC WxH on mediacodec-helper: 8-bit`, or `...; asked every 1 ms (the backend cannot wake the
-  worker)`.
-- **The line:** `media: 30 s: worker woken N: by data (commands, kicks, results, coded units) N, by the timeout N; 1 ms
-  looks N`: the worker's wake-ups since the last such line, said 30 s after the first wake-up that follows it and not
-  at all while the worker sleeps (one more wake-up, counted "by the timeout", for the line itself).
-
-**Tested [F, the build laptop].** `cargo test -p oneencoder`: unit `the_wakes_line_comes_once_a_window_and_only_while_
-the_worker_wakes`, `a_wake_up_while_the_worker_works_is_kept_for_its_next_sleep`; `tests/wakes.rs`: 2 s of 30 frames a
-second through one encoder session as `DroidVMVTHost.cpp` drives it, counting the worker's wake-ups: a backend like
-MediaCodec (each unit 4 ms after its frame, on a thread of its own) that wakes the worker gave about 280-320 wake-ups
-by data, 0 by the timeout and 0 1 ms looks; the same backend unable to wake it, over 1000 1 ms looks (every unit out
-either way); the helper process (the stand-in in MediaCodec's place), 0 1 ms looks. Not booted.
-
-**What a phone session must show.** While a video plays or the camera records: `media: 30 s: ...; 1 ms looks 0`,
-"by the timeout" in the tens at most (the 50 ms guard runs only while an encoder session is open), "by data" about
-the commands' and units' count. `1 ms looks` above 0 means a backend that cannot wake the worker (the session's line
-says `asked every 1 ms`). `oneios-perf`'s and `oneios-cpu`'s xnuhost numbers no higher than before for the same
-video.
-
-## The decoder (fix/hw-decode, 2026-11-24)
-
-**Why:** YouTube in Safari decoded on the CPU, and the phone got hot. The device was an encoder only, so iOS's
-paravirtualized decoder had nothing to use. The guest's side and 24A446's messages are in
-`kernel/patches/oneios-hosted/codec/README.md`, "The decoder".
-
-**The device (`media_device.rs`).**
-- A session is a decoder when its OUTPUT S_FMT is `H264`, `HEVC`, `VP90` or `AV01` (one of `decoder-codecs=`; 96 to
-  4096 a side, at most 4096x2304; OUTPUT buffers 1 to 4 MiB, the guest asks 2).
-- The decoder opens at OUTPUT's STREAMON, on the vCPU, as the encoder does. A refusal is that ioctl's EIO, and the
-  guest's `dsta` fails, so VideoToolbox decodes in software.
-- `decoder-open-async=1` (2026-12-13, default off, an A/B; host-tested, not booted): the STREAMON is answered at once
-  and the decoder opens on the device's `media-open` thread (one open at a time), without the device's lock (blob0's
-  Instagram: 56 AV1 opens of 20-33 ms, each holding the vCPU that sent the command, and every vCPU that wanted the
-  device, that long). QBUF of OUTPUT and DECODER_CMD meanwhile wait in the session (`Pending`) and are done in
-  their order at the open (`finish_opens`, the worker); CAPTURE buffers queued meanwhile go to the decoder first. A
-  session closed meanwhile: its decoder is closed when the open ends, its waiting frames counted dropped. A refusal:
-  the waiting frames come back with `V4L2_BUF_FLAG_ERROR` (a waiting drain gets its EOS) and the session's later
-  frames and commands get EIO; VideoToolbox does not fall back to software for that stream (S_FMT still refuses what
-  the device cannot take). `tests/decoder_async.rs` (its own process: the switch is process-wide). Built as rt-dec1 on rt-blob3
-  (`out/rt-dec1/bin/xnuhost` 079faa49...).
-- The decoder's first result is its pictures' layout: the device's SOURCE_CHANGE. Then come G_FMT (NV12 at the
-  decoder's stride), G_CTRL (MIN_BUFFERS_FOR_CAPTURE 2) and REQBUFS of CAPTURE (as many as fit the pool, two at
-  least).
-- Each CAPTURE QBUF gives the buffer to the decoder. Each picture is a CAPTURE DQBUF with its frame id as timestamp,
-  and an error is `V4L2_BUF_FLAG_ERROR`.
-- `DECODER_CMD` STOP drains, ending with EOS; START takes frames again.
-- The buffers of every session come from one first-fit allocator (`Alloc`) over the pool. Four sessions at a time.
-- The card is `oneios-encoder+decoder`; ENUM_FMT lists the codecs (OUTPUT) and NV12 (CAPTURE); ENUM_FRAMESIZES gives
-  the sizes. With `decoder=off` all of this is as before.
-
-**No polling.**
-- A decoder gives its results to a `DecodeSink`: the device queues them and wakes its worker. The worker turns them
-  into events.
-- With only decoder sessions open the worker sleeps until woken. The 50 ms guard is for encoder sessions alone (and an
-  event that waits for a guest buffer); the 1 ms busy look, since 2026-11-25, only for an encoder backend that cannot
-  wake the worker ("The worker waits for the encoder" below).
-- In the helper, MediaCodec runs in asynchronous mode. Because `libmediandk.so` dispatches `AMediaCodec`'s async
-  callbacks on the same `"NDK MediaCodec_"` `ALooper` thread that services `AMediaCodec_queueInputBuffer`,
-  `AMediaCodec_releaseOutputBuffer`, `AMediaCodec_getOutputFormat`, `AMediaCodec_flush`, and `AMediaCodec_stop` via
-  `AMessage::postAndAwaitResponse` (calling any of them inside a callback self-deadlocks the looper permanently and then
-  blocks `AMediaCodec_stop` in `futex_wait_queue`, fixed 2026-12-03), the NDK callbacks only push lightweight events
-  into an `AsyncInbox` (reading `on_format` keys directly from its `AMediaFormat*` argument) and wake a per-session
-  `dec-worker` thread sleeping on a `Condvar` (zero polling). `dec-worker` owns all `AMediaCodec_*` calls and discards
-  stale pre-flush callback indices via a generation counter on `Restart`. The helper's main thread only reads the socket.
-- **Low-latency + decode-order mode (`c2.qti.*.decoder.low_latency` + `"low-latency" = 1` + `"vendor.qti-ext-dec-picture-order.enable" = 1`, updated 2026-12-03):**
-  Safari/WebKit's `AVSampleBufferVideoRenderer` / `videocodecd` feeds a single preroll IDR (`dfrm`) and waits for its
-  `Demt` (`readyForDisplay = YES`) before advancing `HTMLMediaElement.readyState` past `HaveMetadata` and starting
-  playback. Batch 12 (`out/session-logs/2026-12-03/s24u-batch12-all/xnuhost-test.log`) plus disassembly of S24 Ultra's
-  `libqcodec2_v4l2codec.so` (`QC2V4l2Decoder::handleConfigureV2`) and `msm_video.ko` (`msm_vidc_adjust_output_order`)
-  proved that `c2.qti.avc.decoder.low_latency` with `"low-latency" = 1` alone only calls
-  `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST` (`LOWLATENCY_MODE = 0x39`) and leaves `OUTPUT_ORDER = DISPLAY_ORDER` — so
-  0-reorder streams (`360x360`, sessions 9–11) decoded in 23–104 ms, while B-frame streams (`max_num_reorder_frames > 0`,
-  YouTube `640x360 avc1.4D401E`, sessions 3–8) still held frame 0 in Iris 3.3's DPB for 3.5–40.2 s until session
-  teardown sent `dfin` (EOS). `decode_ndk.rs` now opens `c2.qti.{avc,hevc,vp9,av1}.decoder.low_latency` via
-  `AMediaCodec_createCodecByName` with `"low-latency" = 1` and (for H.264/HEVC)
-  `"vendor.qti-ext-dec-picture-order.enable" = 1`, which calls `V4L2_CID_MPEG_VIDEO_DEC_DISPLAY_DELAY_ENABLE = 1`
-  (`DISPLAY_DELAY = 0`) + `V4L2_CID_MPEG_VIDC_LOWLATENCY_REQUEST = 1` so `msm_video.ko` switches to
-  `OUTPUT_ORDER = DECODE_ORDER` (each `Demt` carries VideoToolbox's opaque `,frm` ID and iOS `FigVideoQueue` orders
-  display by `CMSampleBuffer` PTS), falling back cleanly to `.low_latency` without `priority=1`, `.low_latency` without
-  `picture-order`, `createDecoderByType` with `"low-latency" = 1`, and default `createDecoderByType`. Host-tested only
-  (not yet phone-booted).
-
-**The pictures' copies.**
-- The helper maps the media pool: xnuhost sends its RAM memfd by SCM_RIGHTS in the first message after the HELLO
-  (`ENC_MSG_POOL`, link version 3: the file offset of the pool and its size; `HelperBackend::set_pool`).
-- On hosted XNU, the helper copies each picture from MediaCodec's output into the guest's CAPTURE
-  buffer. NV12 at MediaCodec's stride takes two `copy_from_slice` calls. For a left or top crop,
-  or for P010, the helper processes rows and takes the high bytes for P010.
-- On [iKernel](../../../docs/hardware.md#ikernel-video-bursts), the helper releases MediaCodec's
-  output after writing to a private CAPTURE buffer. xnuhost copies the picture in parallel into
-  the client's isolated pool and requeues that CAPTURE buffer on `MSG_RELEASE`. When all slots
-  are held, `Core.ready` keeps later pictures in order until a slot is free.
-- The guest copies the picture into the IOSurface.
-- Only the compressed frames cross the socket.
-- Not zero-copy: MediaCodec's ByteBuffer mode copies its own graphic buffer once more inside Codec2 [I]. A
-  Surface/AHardwareBuffer output would need the guest's surfaces imported as dma-bufs (udmabuf, as the GPU's); not
-  done.
-
-**After a drain.**
-- MediaCodec ends a drain with an EOS buffer (on `c2.qti.*.decoder`, a separate 0-byte output buffer with
-  `BUFFER_FLAG_END_OF_STREAM` after the last picture). If earlier decoded pictures are still waiting in `Core.ready` for
-  guest CAPTURE buffers, `Core` holds `eos_pending` and emits `DecEvent::Eos` only once `ready` drains completely (fixed
-  2026-12-03; before that, 0-byte EOS bypassed `ready` and dropped 8–11 of 15 frames on drain). In asynchronous mode
-  MediaCodec then wants a flush and a start.
-- After a flush it no longer has the stream's parameter sets, and the guest sends them only before its first frame.
-- So `Core` keeps the last parameter sets a frame carried (H.264 SPS/PPS, HEVC VPS/SPS/PPS, AV1's sequence header;
-  `stream_headers`) and puts them before the next frame.
-- A drain mid-stream still loses the references: the next frame must be a key frame. VideoToolbox drains at the
-  end and at a seek [I].
-
-**Counters.** `Stats` has `dec_sessions`, `dec_refused`, `decoded[4]`, `dec_fed`, `dec_dropped` and `dec_us`/`dec_timed`.
-`dec_dropped` counts pictures with an error, and frames fed but not out by a drain's end or the session's. Since
-rt-dec2 `dec_drop[4]` splits it by why (`DROP_DRAIN`, `DROP_CLOSE`, `DROP_PLACE`, `DROP_REFUSED`) and `full` counts the
-opens refused with every one of the 4 sessions in use (the guest's `stage 1 failed: 12`). Every 60 s while frames
-are decoded: `decoder: 60 s: decoded H.264 N, HEVC N, VP9 N, AV1 N of N fed; decode time avg A ms, max M ms; dropped N
-(at a drain's end D, at close C, not placed P, refused R); sessions N, opens refused N (mediacodec-helper), opens with
-every session in use F; ...`. The decode time is a frame's time from its feed to its picture, the codec's
-reordering included.
-
-**Tests [F, the build laptop, 2026-11-24].**
-- `cargo test -p oneencoder`: `decoder.rs`'s unit tests (the layouts, the headers of each codec, the stand-in one
-  frame late, a drain, the headers after a restart, a picture that waits for a CAPTURE buffer) and the device's
-  (the 60 s line, the allocator).
-- `tests/decoder.rs` runs the staged DroidVMVTHost.cpp's decoder sequence over the real transport. VP9, H.264 and
-  AV1 go through the helper process with a shared memfd. AV1 and HEVC also run in-process. AV1 checks the
-  first picture and the one after a drain with header filtering both enabled and disabled.
-  The pictures are read back from the guest's buffers; there is a drain and a start; every pool buffer comes back.
-  Then `decoder=off` and `decoder-codecs=vp9`.
-- `encctl decode` runs on an IVF and an Annex-B file with the stand-in. Until 2026-11-24 it failed 1 run in 3
-  ("nothing from the decoder for 5 s: 4 of 5 frames out", v0.1.21's first release run, and 1 of 3 runs alone on
-  the build laptop). The stand-in dropped a picture when all 4 of its output buffers were taken. That happened when
-  the drain came before the guest had queued its CAPTURE buffers, and then the last picture, which carries the end,
-  was lost. Now pictures wait for a buffer in order, as MediaCodec keeps them
-  (`the_stand_in_keeps_a_picture_while_every_output_buffer_is_taken`). Only the stand-in had this fault. The phone's
-  NDK backend did not.
-- `runtime/build.sh`: the helper and encctl link with `decode_ndk.rs`, and elf-check finds every NDK symbol in the
-  API 30 stubs.
-
-**On the phone (S24 Ultra, SM8650, `encctl decode`, 2026-12-03):**
-All four Qualcomm hardware decoders passed 15/15 frames with `dropped 0; ok` (`color format 0x15` = NV12):
-- H.264 `426x240` (`c2.qti.avc.decoder`, opened `69 ms`): `15 of 15 frames decoded in 0.05 s (329 a second), pictures 426x240 at a stride of 512, decode time avg 34.2 ms, dropped 0; ok`
-- HEVC `426x240` (`c2.qti.hevc.decoder`, opened `88 ms`): `15 of 15 frames decoded in 0.08 s (185 a second), pictures 426x240 at a stride of 512, decode time avg 70.0 ms, dropped 0; ok`
-- VP9 `640x360` (`c2.qti.vp9.decoder`, opened `94 ms`): `15 of 15 frames decoded in 0.07 s (210 a second), pictures 640x360 at a stride of 640, decode time avg 61.9 ms, dropped 0; ok`
-- AV1 `640x360` (`c2.qti.av1.decoder`, opened `83 ms`): `15 of 15 frames decoded in 0.07 s (201 a second), pictures 640x360 at a stride of 640, decode time avg 63.1 ms, dropped 0; ok`
-
-```sh
-# on the Mac: test files (any size up to 4096x2304)
 ffmpeg -f lavfi -i testsrc2=s=1920x1080:r=30 -t 4 -c:v libvpx-vp9 -b:v 4M t-vp9.ivf
 ffmpeg -f lavfi -i testsrc2=s=1920x1080:r=30 -t 4 -c:v libaom-av1 -cpu-used 8 -b:v 3M t-av1.ivf
 ffmpeg -f lavfi -i testsrc2=s=1920x1080:r=30 -t 4 -c:v libx264 -bsf:v h264_mp4toannexb t.h264
-adb push t-vp9.ivf t-av1.ivf t.h264 /data/local/tmp/
-adb shell su -c 'cd /data/local/tmp/oneios/runtime/bin && ./encctl decode /data/local/tmp/t-vp9.ivf'
-adb shell su -c 'cd /data/local/tmp/oneios/runtime/bin && ./encctl decode /data/local/tmp/t-av1.ivf'
-adb shell su -c 'cd /data/local/tmp/oneios/runtime/bin && ./encctl decode /data/local/tmp/t.h264 1920 1080 /data/local/tmp/t.nv12'
-adb pull /data/local/tmp/t.nv12 && ffmpeg -f rawvideo -pix_fmt nv12 -s 1920x1080 -i t.nv12 -frames:v 1 t.png
+adb -s "$ANDROID_SERIAL" push t-vp9.ivf t-av1.ivf t.h264 /data/local/tmp/
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/oneios/runtime/bin/encctl decode /data/local/tmp/t-vp9.ivf'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/oneios/runtime/bin/encctl decode /data/local/tmp/t-av1.ivf'"
+adb -s "$ANDROID_SERIAL" shell "su -c '/data/local/tmp/oneios/runtime/bin/encctl decode /data/local/tmp/t.h264 1920 1080 /data/local/tmp/t.nv12'"
+adb -s "$ANDROID_SERIAL" pull /data/local/tmp/t.nv12 && ffmpeg -f rawvideo -pix_fmt nv12 -s 1920x1080 -i t.nv12 -frames:v 1 t.png
 ```
 
-A pass prints the decoder's name and its open time (`encctl: decoder: VP9 1920x1080: c2.qti.vp9.decoder, opened in
-N ms`), MediaCodec's output format, and `encctl: decode ...: 120 of 120 frames decoded in S s (N a second), pictures
-1920x1080 at a stride of S, decode time avg A ms, dropped 0; ok`. The CLI has no `encctl` command: this is adb.
+Look for the expected decoder, output format and stride, 120/120 pictures
+and zero drops. On failure save the first error, check `caps` and retry
+the affected codec independently. If NV12 returns no keyframe, compare a
+larger size with the 96×96 minimum observed on Qualcomm. Remove only the
+files made for this test.
 
-## Real-time video streaming encoder (2026-12-03)
+On the Galaxy S24 Ultra (SM8650), the original short Qualcomm runs all
+decoded 15/15 to NV12 (`0x15`) without drops. These rates measure short
+direct replays, independent of iOS playback.
 
-**Why (AirPlay Screen Mirroring & screen recording):**
-1. `CodecSession::feed` (`backend_ndk.rs`) previously ignored `force_key` and never called `AMediaCodec_setParameters`
-   with `"request-sync" = 1`, so VideoToolbox / AirPlay Mirroring keyframe requests on stream start or packet loss were
-   dropped.
-2. `MediaCodec::open` hardcoded still-image HEIC settings (`frame-rate = 30`, `i-frame-interval = 0` [every frame an
-   IDR], `BITRATE_MODE_CQ` quality 90, `width * height * 4` bps), which exploded bitrate over Wi-Fi/AWDL for streaming
-   video.
-3. `media_device.rs` returned `ENOTTY` for `VIDIOC_S_CTRL`, `VIDIOC_S_EXT_CTRLS`, `VIDIOC_TRY_EXT_CTRLS`,
-   `VIDIOC_G_EXT_CTRLS`, `VIDIOC_S_PARM`, and `VIDIOC_G_PARM`, and always passed `force_key = false` to `enc.feed()`.
-
-**The fix:**
-- **`Codec` trait & `AMediaCodec_setParameters` (`backend_ndk.rs`):** `Codec::request_sync` (`"request-sync" = 1`) is
-  called immediately before `queue_input` whenever `feed(..., force_key = true)` queues a frame; `Codec::set_bitrate`
-  (`"video-bitrate"`) updates target bitrate mid-stream. Both use `AMediaCodec_setParameters` (API 26+) with string
-  literal keys so API 30 builds link cleanly.
-- **Still-image vs streaming parameters (`resolve_codec_params`, `backend_ndk.rs`):**
-  - Default HEVC (`EncoderConfig::default()`, i.e. CMPhoto HEIC stills/tiles) keeps identical still-image settings
-    (`fps = 30`, `i-frame-interval = 0`, `BITRATE_MODE_CQ` quality 90).
-  - H.264 sessions or any session with streaming V4L2 controls (VBR/CBR, explicit bitrate, `gop > 1`, or explicit fps;
-    unless overridden by `BITRATE_MODE_CQ` or `gop <= 1`) configure `BITRATE_MODE_VBR` (or `CBR`), inter-frame
-    `i-frame-interval` (requested GOP in seconds or 2 s default), resolution/fps-scaled bitrate (clamped `[500 kbps,
-    25 Mbps]` unless explicitly set), `"prepend-sps-pps-to-idr-frames" = 1`, `"low-latency" = 1`, and
-    `"max-bframes" = 0` (with automatic fallback if a vendor HAL rejects optional extension keys or CBR).
-- **End-to-end V4L2 controls (`proto.rs`, `media_device.rs`, `backend.rs`, `link.rs`, `backend_helper.rs`, `helper.rs`):**
-  `media_device.rs` now handles `S_CTRL`/`G_CTRL`, `S_EXT_CTRLS`/`G_EXT_CTRLS`/`TRY_EXT_CTRLS`
-  (`V4L2_CID_MPEG_VIDEO_BITRATE`, `_BITRATE_MODE`, `_GOP_SIZE`, `_H264_I_PERIOD`, `_REPEAT_SEQ_HEADER`,
-  `_FORCE_KEY_FRAME`, plus profile/level/B-frames/header-mode acks), `S_PARM`/`G_PARM` (`timeperframe` → fps), and
-  per-buffer `MEDIA_BUF_FLAG_KEYFRAME` on OUTPUT `QBUF`. `ENC_MSG_OPEN` carries `EncOpenPayload` (24 bytes; legacy
-  4-byte input-only payloads still decode as default config), and `ENC_MSG_SET_BITRATE` propagates live bitrate updates
-  to `oneios-encoder`.
-- **Host-tested only (not yet phone-booted):** `cargo test -p oneencoder` (`force_key_requests_sync_before_queue_input_and_set_bitrate_forwards`,
-  `resolve_codec_params_still_hevc_vs_streaming_video`, `open_payload_round_trip_and_legacy_fallback`,
-  `streaming_controls_and_force_key_flow_end_to_end`, `streaming_h264_through_the_helper_process`), host + Android
-  `cargo clippy -D warnings`, and `aarch64-linux-android` release binary build.
-
-## Each session's counts (2026-12-10; host-tested, not booted)
-
-The S25 Ultra's boot zm38 saved a movie with no video track, and the host could not say whether the encoder had been
-given a picture: the 60 s line comes only once something is coded. Each encoder session (one whose backend opened)
-now keeps its own counts (`EncCounts`: pictures queued, units coded, their key frames and bytes, feed and poll errors)
-and says them:
-- 10 s after the open, always: `encoder: session N: 10 s: frames in N, coded N (keyframes N), N KiB, errors N`, with
-  `: no picture from the guest since the open` when nothing came;
-- every 10 s after that while a count moves (`SESSION_LINE_MS`; the worker looks every 50 ms while an encoder is
-  open, so no wake-up of its own);
-- at its close: `encoder: session N closed after S s (HEVC WxH): frames in N, coded N (keyframes N), N KiB, errors N;
-  not coded N`, with `; no picture from the guest` when none came, then (2026-12-11) `; input Y y Cb cb Cr cr (N
-  sampled), all-zero Z`: the mean of each picture's luma and chroma on a 16 x 16 grid (`picture_sample`, 8-bit scale,
-  P010 by its high byte; 512 reads a picture), averaged over the session, and the pictures whose every sample was 0,
-  with ` (green: every picture the guest gave was empty)` when all were. zm73's photograph was green: its HEIC's tiles
-  decode to Y 0, Cb 0, Cr 0 almost everywhere, and its thumbnail (a session of its own) shows the same picture, so
-  the coding was faithful and the buffer CMPhoto handed in was already empty (zm74, with no GPU kernel refused, the same: the cause is before the encoder, not found yet). The
-  line says that at the close of each photograph's sessions without pulling the HEIC. A grey picture is `Y 100 Cb 128
-  Cr 128`.
-
-A session that never opened its backend (the guest's start-up check, a refused open) and a decoder have no such line.
-In zm38 the guest sent no `efrm` at all (the camera's video stabilization dropped every frame: docs/hardware.md 7g, "A
-recording saved with no picture"); with this line the host says so 10 s into the recording. Tested: `cargo test -p
-oneencoder` (`an_encoder_session_says_its_counts_every_10_s_and_at_its_close`; the device tests print each session's
-close line with its real counts).
-
-## 4K and high-rate recordings (2026-12-10; host-tested, not booted)
-
-The camera gives up to 4096x3072 where `camera-frame=` allows it (the `galaxy-s25-ultra` row: `max`;
-`drivers/camera/README.md`, "Frame sizes up to 4096x3072"), so the Camera app's recordings reach this device at
-3840x2160 and at 120 and 240 frames a second. What limited them, and the fixes:
-
-- **The pool.** The guest's VideoToolbox host asks exactly four OUTPUT pictures (`DroidVMVTHost`, `OutputBuffers = 4`,
-  else `-12904` and VideoToolbox codes in software). Four 3840x2160 NV12 pictures are 49.8 MB, more than the 48 MiB
-  media pool, so REQBUFS answered ENOMEM. xnuhost's media pool is now 56 MiB when the camera's frames go beyond
-  1920x1080 (`runtime/xnuhost/src/session/board.rs` `media_pool_bytes`; 1080p hosts, the S24 Ultra among them, keep
-  48 MiB). 56 MiB with the 8 MiB GPU pool is the 64 MiB the hosted kernel lets a task map (`0024-gpu-pool.patch`,
-  unchanged). The guest's RAM is 8 MiB smaller on such a host with the encoder on.
-- **The coded buffers.** CAPTURE was all or nothing at the guest's count; now as many as fit, one at least (the guest
-  takes any count from 1): at 4K, one or two of 4.2 MB beside the four pictures.
-- **HEVC recordings.** The guest sends no V4L2 control, so an HEVC session kept the still-image settings (CQ 90, every
-  frame an IDR), the settings of CMPhoto's 512x512 tiles. An HEVC session with no control at a recording's size
-  (1280x720, 1920x1080, 3840x2160, 1440x1080, 1920x1440, either way up; `EncoderConfig::is_streaming_at`,
-  `video_size`) is now coded as video: VBR, a keyframe every 2 s, parameter sets on each IDR, no B-frames. Other sizes
-  (tiles, a 4032x3024 photo, the screen) keep the still settings.
-- **Bitrate.** The default streaming bitrate's cap was 25 Mbit/s for every size; from 3840x2160 up it is 100 Mbit/s
-  (`default_streaming_bitrate`: about 33 Mbit/s at 4K30, 66 at 4K60). Below 4K unchanged.
-- **Decoding** (Photos playback): `DEC_MAX_SIZE` 4096 and `DEC_MAX_PIXELS` 4096x2304 already take 3840x2160.
-- **Not done [U]:** the frame rate. The guest sends no `S_PARM`, so MediaCodec is configured at 30 frames a second
-  whatever comes; at 120 or 240 the bitrate per frame is the 30 fps one (the encoder's rate control may also use the
-  timestamps: not known) and no `operating-rate` is set, so whether `c2.qti.hevc.encoder` keeps up at 1080p240 is
-  not known. The movie writer's parameter sets and `hvc1` sample entry come from the coded stream VideoToolbox
-  receives (inline VPS/SPS/PPS on each IDR); not checked on a phone.
-- **Tests:** `cargo test -p oneencoder` (`resolve_codec_params_still_hevc_vs_streaming_video`: 4K bitrates, HEVC at
-  recording sizes streaming, other sizes still) and `cargo test -p xnuhost media_pool_follows_the_camera_frame`.
-
-## A second movie on one session (2026-12-11, zm110; host-tested, not booted)
-
-CMCapture keeps one compression session across a camera session's movies. In zm110 the first recording finished in
-9.3 s. The second one's host session (`encoder: session 15: HEVC 1920x1080`) coded 26 and then 32 frames, then
-`frames in 9, coded 0`, and it closed after 143.2 s with `not coded 8`. Meanwhile the guest's paravirtualized encoder
-held every picture it had given, the camera's preview pool ran dry (up to 1801 frames dropped), and the shutter showed
-`CaptureUnavailable` until the graph stopped.
-
-The cause was in `backend_ndk.rs`:
-- The first movie's drain (`ENCODER_CMD` STOP) queued MediaCodec's `BUFFER_FLAG_END_OF_STREAM`, and `CodecSession`
-  kept `eos_queued` true for good.
-- A MediaCodec in synchronous mode takes no input after its end of stream until `AMediaCodec_flush`. So the second
-  movie's frames went into a codec that had ended.
-- Its drain was a no-op, and the helper's `after_drain` sent `ENC_MSG_EOS` after its 2 s anyway.
-
-The fix:
-- `CodecSession` notes that the codec `ended` once its end of stream is queued, and `eos_queued` clears when the end
-  comes out of `poll`.
-- The next `feed` or `drain` flushes the codec first (`Codec::flush`, `AMediaCodec_flush`; no `start` is needed after
-  a flush). A fed frame then asks for a key frame, since the references went with the flush.
-- `RESTARTS` counts the flushes. The helper says `session N: flushed after its drain, coding again from a key frame`
-  (or `its first frame refused`) once a movie.
-
-Tested: `cargo test -p oneencoder` (`a_second_movie_after_a_drain`: a flush before the next frame and a key frame asked,
-one flush a drain, a drain after a drain with its own end of stream, a drain never polled flushed at the next feed).
-The phone should show the line at a second movie, that movie's session coding frames, and no run of drops after its
-stop.
-
-## The movie's bitrate: frame ids as timestamps (2026-12-12, zm149; phone-booted zm152 and zm154)
-
-**What zm149 showed.** A 19.5 s 1080p30 HEVC movie (`encoder: session 10`, the default controls: VBR asked at 8.3
-Mbit/s) was 246469 KiB, about 101 Mbit/s (`10 s: ... 122029 KiB`, about 410 KiB a picture; zm130's 116 Mbit/s the
-same). **The cause:** the guest's V4L2 buffers carry VideoToolbox's frame number in `timestamp.tv_sec` (0, 1, 2, ...,
-the same convention as the decoder's frame ids), and `queue_encoder` gave MediaCodec `tv_sec * 1_000_000` as each
-picture's presentation time: one picture a second to the encoder's rate control, which then spent a second's bitrate
-(8.3 Mbit) on each, held back only by its quality floor (3.4 Mbit a picture).
-
-**The fix (`media_device.rs`).** Each picture's timestamp is its frame id times one frame time at the session's rate
-(`frame_pts_us`, `frame_step_us`: 33333 us at the default 30, the S_PARM rate when the guest sends one), and a coded
-unit's timestamp is turned back into the frame id (`frame_id`) for the CAPTURE DQBUF, so the guest gets the id it
-sent. A camera recording's HEVC (a video size, no bitrate from the guest) is asked for about an iPhone's rate,
-`camera_hevc_bitrate` (5/4 of the streaming default: 10.4 Mbit/s at 1080p30, 41.5 at 4K30, 4.6 at 720p30); H.264 and
-other sizes (AirPlay, screen recording) keep the streaming default. A bitrate the guest sets still wins.
-
-For native iKernel, the [AirPlay sender](../../../docs/port-handoff/airplay-codec.md)
-can request CBR pacing and adapt the AVC bitrate within the guest's average
-rate when the virtual display discards reference pictures. This is scoped
-to `airplayd`. Camera recording and explicit constant-rate sessions retain
-their configured rates.
-
-**The line.** `encoder: session N: 10 s: ...` now ends with what the window made and what was asked, and the window's
-pictures: `; coded 10.4 Mbit/s, asked VBR 10.4 Mbit/s at 30 fps; input Y 42 Cb 147 Cr 130 (300 sampled),
-black-bordered 0, all-zero 0`. `black-bordered` counts pictures with a black band (luma at or under 24 at every one
-of 16 points) along a whole edge's outer 1/64 while the picture's mean is above it: a picture placed into a larger
-buffer.
-
-**The phone should show:** the movie's 10 s lines at about 10 Mbit/s coded (the file about 1.3 MB a second), `asked
-VBR 10.4 Mbit/s at 30 fps`, black-bordered 0. Tested: `cargo test -p oneencoder` (`an_encoder_session_says_its_counts_
-every_10_s_and_at_its_close`: the pts round trip, the line, the border sample; `resolve_codec_params_still_hevc_vs_
-streaming_video`: 10.4 and 41.5 Mbit/s; `streaming_controls_and_force_key_flow_end_to_end`: frame ids 1..4 at 60 fps
-reach the encoder 16666 us apart).
-
-## Units that come after the feeds stopped (2026-12-12, zm153; phone-booted zm154)
-
-**The fault (zm153, post28).** The 1080p movie's session took 9 frames and coded none:
-`encoder: session 7: 10 s: frames in 9, coded 0 (keyframes 0), 0 KiB`, never closed. iOS's capture graph then ran
-out of buffers (`PrimaryScaler: the graph's pool has no idle buffer to spare (301 frames dropped ...; its bound 11
-buffers ...)`, `Preview metrics failure. Average frame rate: 0.00 fps`): the preview froze and the 4x lens change
-never reached the screen. zm152, with the same encoder, coded 298 of 298.
-
-**The cause (`helper.rs`).** The helper looked for MediaCodec's units only right after a feed (`after_feed`, a
-non-blocking poll), and otherwise sat blocked in the read of the next message. VideoToolbox holds each frame until its
-unit comes back, and the capture graph has a fixed number of buffers. So when the codec's first units came out only
-after the feeds had stopped (they did in zm152 too, but fast enough to beat the graph's bound), nothing looked for
-them again: no unit, so no free buffer, so no feed. That is a deadlock.
-
-**The fix.** The helper counts each session's frames fed and not yet coded. While any are waiting, it waits for the
-next message with poll(2) for 2 ms instead of blocking. When no message comes in that time, it looks for those
-sessions' units. Each look that finds none doubles the wait, up to 64 ms. A drain clears the count, since it takes
-every unit there was. With no frames waiting, the helper blocks in its read as before. In-process backends were never
-affected, because the device's worker polls each streaming session itself.
-
-### Standalone codec headers (2026-12-16)
-
-The S24 Ultra AirPlay capture in `out/airplay16/current.log` had 324 inputs and 325 coded packets
-for session 13, then 414 inputs and 415 packets for session 15. MediaCodec can return its setup
-packet before the first picture. Counting that packet as the picture could make the helper block
-for a new feed while VideoToolbox waited for the first picture. The repeated drains in that capture
-could mask this issue.
-
-`Session::poll_with_config` preserves the distinction inside the helper. A packet carrying
-`BUFFER_FLAG_CODEC_CONFIG` alone still goes to the client and leaves the picture outstanding.
-A keyframe carrying headers completes a picture. The helper wire format is unchanged.
-The test `standalone_headers_leave_the_first_picture_outstanding` exercises both cases and an
-ordinary inter frame over a local socket. Run `cargo test --locked -p oneencoder` from `runtime`.
-On the S24 Ultra the helper delivered 3,108 pictures on the first retest.
-The TV still froze until the separate [AVC reference changes](../../../docs/port-handoff/airplay-codec.md).
-
-### Delayed picture test
-
-**Test.** `tests/late_output.rs` (its own binary). The stand-in codes each frame 150 ms after its feed
-(`ONEIOS_ENCODER_STUB_LATE_MS`, which only the helper's environment sets). Three feeds, then none; all three units must
-come back in order within 1.5 s. Without the fix it got none in 3 s. **Proof on the phone:** a movie's
-`encoder: session N: 10 s: frames in ~300, coded ~300` from its first 10 s, and no `graph's pool has no idle buffer`
-burst while recording.
-
-### The phone boots (2026-12-12, galaxy-s25-ultra)
-
-- **zm152 (runtime-post26b):** `encoder: session 7: 10 s: frames in 298, coded 297 (keyframes 6), 12480 KiB, errors 0;
-  coded 10.2 Mbit/s, asked VBR 10.4 Mbit/s at 30 fps; ... black-bordered 0`. The pulled movie (`phone pull-photo
-  --path /mobile/Media/DCIM/100APPLE/IMG_0262.MOV`) is 1920x1080 HEVC at 10.7 Mbit/s, 18.6 MB for 13.7 s (zm150's
-  was 123 Mbit/s), with its AAC track.
-- **zm154 (runtime-post29):** three 1080p movies in a row, each with a 1x -> 4x -> 1x change, all closed clean: sessions
-  10, 14 and 18 `frames in 430 / 456 / 454, coded 431 / 457 / 455`, `not coded 0`, 9.9-10.3 Mbit/s in their first 10
-  s; no `graph's pool has no idle buffer to spare` and no `Preview metrics failure` in iOS's log. IMG_0270.MOV, pulled:
-  15.1 s, 454 frames, 10.6 Mbit/s, 1x then 4x (3-8 s) then 1x filling the frame, AAC peak -24 dB.
-
-## MediaCodec opens at the first picture, with the guest's properties (2026-12-12, zm187; host-tested; booted zm188)
-
-**Why.** Since the guest's edit 13 (`kernel/patches/oneios-hosted/codec/README.md` "The encoder's properties") the
-hosted kernel lists an encoder's properties to VideoToolbox and gives the device what an app sets: `AverageBitRate` as
-`V4L2_CID_MPEG_VIDEO_BITRATE`, `ConstantBitRate` as that with `V4L2_CID_MPEG_VIDEO_BITRATE_MODE` CBR,
-`ExpectedFrameRate` as `VIDIOC_S_PARM`, `MaxKeyFrameInterval` and `MaxKeyFrameIntervalDuration` as
-`V4L2_CID_MPEG_VIDEO_GOP_SIZE` (zm187: Instagram's AVAssetWriterInput raised on `AverageBitRate`, which the guest did
-not list). The controls were handled here since 2026-12-03, but the guest sent none. VideoToolbox starts a session
-(`esta`: S_FMT, REQBUFS, STREAMON) and sets its properties after that, and the backend was opened at STREAMON: the
-frame rate and the key frame interval would have come too late (only the bit rate changes on a running MediaCodec,
-`video-bitrate`).
-
-**The change (`media_device.rs`).** `maybe_open_encoder` runs at the session's first OUTPUT QBUF, not at STREAMON: the
-controls and S_PARM set by then are the `EncoderConfig` MediaCodec is configured with. A session the backend refuses
-is asked once (`enc_refused`); its pictures are refused with EINVAL as before. A session that never codes a picture
-opens no MediaCodec: AVFoundation asks the encoder's property dictionary through sessions of their own (two for one
-Instagram launch in zm187, each 45-90 ms between create and finalize), and a 10-bit recording's session, which the
-guest opens for NV12 at `esta` and again for P010 at its first picture, now opens MediaCodec once. The frame rate also
-closes the "frame rate" item of "4K and high-rate recordings" above when the app or CMCapture sets
-`ExpectedFrameRate`: MediaCodec's `frame-rate`, the default bit rate and the frames' time stamps (`frame_step_us`) use
-it.
-
-**Test.** `tests/encoder.rs` `streaming_controls_and_force_key_flow_end_to_end`: after both STREAMONs the backend has
-opened nothing; a GOP set after STREAMON is in the `EncoderConfig` the backend is opened with at the first picture,
-once. **Proof on the phone:** `encoder: session N: HEVC WxH on mediacodec-helper: ... [bitrate=B bps, gop=Some(G),
-fps=F, mode=...]` for a session an app or the Camera recorder configured, and its 10 s line's `asked VBR B Mbit/s at F
-fps`.
+| Codec | Picture and stride | Open (ms) | Mean decode (ms) | Frames/s |
+|---|---|---:|---:|---:|
+| AVC | 426×240, 512 | 69 | 34.2 | 329 |
+| HEVC | 426×240, 512 | 88 | 70.0 | 185 |
+| VP9 | 640×360, 640 | 94 | 61.9 | 210 |
+| AV1 | 640×360, 640 | 83 | 63.1 | 201 |

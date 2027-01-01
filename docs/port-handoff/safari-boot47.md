@@ -1,73 +1,48 @@
 # Safari during AirPlay, Boots 45 and 47
 
-## Evidence
-
-Boot 45's private `tv-end/ioslog.txt` records Safari asking WebKit to terminate its
-unresponsive GPU process at 11:13:42.943 UTC (line 13561333). Three web processes
-observed the exit. One became unresponsive again at 11:14:12.640 (line 13639408).
-The Boot 47 `camera-native` capture did not show that WebKit exit. The logs contain
-57 and 44 libdispatch `EVFILT_SOCK` delete errors respectively across the guest.
-Those errors describe a missing registration at deletion. They do not identify
-what a socket reported before deletion or what blocked the GPU process. The
-captures show no `unknown worker` fatal error. No guest URLs or media data are
-needed to reproduce the kernel issues below.
+[Boot 45](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/safari-boot47.md#evidence) recorded Safari terminating an unresponsive
+GPU process. Three web processes observed it and one hung again after
+29.7 s. Boot 47 lacked that exit. Across the guest, 57 and 44 libdispatch
+`EVFILT_SOCK` delete errors respectively indicate absent registrations
+at deletion. Neither capture shows `unknown worker` or identifies what
+blocked WebKit. Regressions need no guest URLs or media data.
 
 ## Socket events
 
-Adapted [tiann/iDroid #1350, 21b3c049](https://github.com/tiann/iDroid/commit/21b3c049ec4dbfe36d23a17a5cd62badad89d46e)
-from upstream `kernel/kevent.cpp` to [kevent.rs](../../runtime/ikernel/src/kevent.rs).
-The Rust implementation already takes the queue lock on dup and close. It does
-not need the C++ lock-elision bitmap.
+[kevent.rs](../../runtime/ikernel/src/kevent.rs) adapts [tiann/iDroid #1350, 21b3c049](https://github.com/tiann/iDroid/commit/21b3c049ec4dbfe36d23a17a5cd62badad89d46e). Rust already locks
+the queue on dup and close, so omit the C++ lock-elision bitmap.
 
-Four loopback TCP tests failed before the change. A peer FIN with unread bytes
-reported a full disconnect. A reset omitted both closed halves and the socket
-state. Two watches never started, one on an accepted descriptor and one on an
-alias connected through a duplicate. The queue now distinguishes peer FIN from
-full close, delivers requested levels only on changes or a new subscription,
-and stops requesting the persistent Linux half-close event after delivery.
-It leaves pending socket errors to the application. A connect starts the watches
-on all waiting aliases. A later dup inherits the pending connection state.
-
-From `runtime/ikernel`, run `cargo test --locked --offline kevent::tests::sock_`.
-The tests confirm reading the entire response after FIN, writing back, receiving
-the final disconnect, mask changes without replay, alias lifetime, and a reset
-with `ECONNRESET` still available to the guest. All 341 enabled host tests passed
-with four ignored, along with formatting and the Android arm64 check.
+- Distinguish peer FIN with unread bytes from full disconnect. Preserve
+  reverse writes, pending errors and reset state including both closed halves.
+- Deliver requested levels on change or new subscription. Stop requesting
+  persistent Linux half-close after delivery.
+- Start watches on accepted descriptors and all waiting aliases at connect.
+  Later duplicates inherit pending connection state.
 
 ## Semaphore lifetime
 
-Boot 47's later `latest-camera.log` contains nine breakpoints at the same
-libdispatch semaphore assertion, eight in Camera's capture daemon and one
-in MobileSafari (lines 15778–15791). Each has trap register `x16 = -38`
-(`semaphore_timedwait_trap`) and return register `x0 = 37` (`KERN_TERMINATED`).
-The local 24B156 cache resolves Safari's stack to the dispatch worker,
-`_dispatch_semaphore_wait_slow` and `_dispatch_sema4_wait.cold.3`. Separate
-media playback failures on lines 14526 and 17196 are CoreMedia timeouts
-creating a sample-buffer audio renderer. The associated WebKit calls returned
-nil in `late-native/ioslog.txt` on lines 14099915 and 14257414.
+[Boot 47](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/safari-boot47.md#semaphore-lifetime) showed eight Camera capture daemon
+and one MobileSafari breakpoint at the same assertion.
+`x16=-38` (`semaphore_timedwait_trap`) returned `x0=37` (`KERN_TERMINATED`).
+The 24B156 Safari worker reached `_dispatch_semaphore_wait_slow` and
+`_dispatch_sema4_wait.cold.3`. Two separate CoreMedia renderer creation
+timeouts returned nil to WebKit.
 
-Adapted [tiann/iDroid #1584, 0a9ac172](https://github.com/tiann/iDroid/commit/0a9ac1728093f2bf2a3702acdec129d6523fa307)
-from `kernel/ipc.cpp` to [ipc.rs](../../runtime/ikernel/src/ipc.rs). A wait now
-keeps the port slot and generation it entered on. It checks an already issued
-broadcast or signal before reporting destruction or an interrupted wait.
-Unsignalled waiters on a destroyed semaphore still receive `KERN_TERMINATED`.
-Reusing a slot or guest name cannot consume a different semaphore's signal.
+[ipc.rs](../../runtime/ikernel/src/ipc.rs) adapts [tiann/iDroid #1584, 0a9ac172](https://github.com/tiann/iDroid/commit/0a9ac1728093f2bf2a3702acdec129d6523fa307). Hold the original port
+slot and generation. Check issued signals or broadcasts before destruction
+or interruption. With two waiters, one signal then destroy used to return
+37 twice. Now one succeeds and one returns 37. Broadcast wakes both.
+Name or slot reuse cannot consume another semaphore’s signal.
 
-All three new tests failed before the change. In the two-waiter case, one
-signal followed by destruction returned 37 to both threads. Now one succeeds
-and one returns 37. Broadcast wakes both. The tests also exercise interruption,
-timeout, name deallocation and simultaneous slot and name reuse. Run
-`cargo test --locked --offline ipc::tests::semaphore_` in `runtime/ikernel`.
-The full suite passed in parallel and serially with 346 enabled tests, four
-ignored. Formatting and the Android arm64 check passed. The phone trace does
-not record signal order, so verify whether the dispatch assertion recurs
-during Safari use and Camera startup, separately from renderer timeouts.
+## Verification
 
-## Device verification
+```sh
+bash runtime/ikernel/test-host.sh -- kevent::tests::sock_ ipc::tests::semaphore_
+```
 
-Host tested only. Rebuild `bin/ikernel` with `oneios-tool build ikernel rust`.
-The next authorized comparison should exercise a link, a subsequent tap and
-back navigation with local playback and during a separately approved AirPlay
-session. Compare input delivery, page progress and WebKit process exits in the
-same interval. Do not infer a fix for the Boot 45 GPU hang from a TCP test.
-These changes leave clocks, media policy and the AirPlay connection untouched.
+Four socket and three semaphore regressions failed before these changes
+and passed afterward. The trace lacks signal order. For a separately
+approved [iKernel update](../build/v54.md#update-a-stopped-native-v54-root)
+compare link, tap and back navigation with local playback and, when requested,
+AirPlay. Match input to page progress and exits. Check Safari and Camera
+assertions separately from renderer timeouts. The GPU stall remains open.

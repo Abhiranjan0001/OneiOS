@@ -1,14 +1,9 @@
-# AirPlay sender clock on native iKernel
+# Native AirPlay sender clock
 
-S24 Ultra, 24B156, [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
-The [pairing service change](airplay-services.md) let the phone reach a later failure.
-Boot 41 repeatedly stopped at sender clock startup, including after successful pair verification.
-
-## Phone evidence before the change
-
-The local evidence is under `out/session-logs/2026-12-14/boot41/`. Times below are from the
-guest logs. Each row is one activation by `airplayd`, running as mobile. The later log includes
-the earlier attempts, so count events within an activation only.
+[Boot 41](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/airplay-ptp.md#phone-evidence-before-the-change) on S24 Ultra
+24B156 reached sender clock setup after the [pairing service change](airplay-services.md).
+Count activations by mobile `airplayd` once across overlapping logs.
+Times use the guest clock.
 
 | Log | Receiver | PTP selected | Pair verification success | Clock failure |
 | --- | --- | --- | --- | --- |
@@ -16,41 +11,38 @@ the earlier attempts, so count events within an activation only.
 | `tv-try1/ioslog.txt` | TV | 13:54:56.341 | 13:55:03.517 | 13:55:12.521 |
 | `tv-try1/ioslog.txt` | TV | 13:55:24.147 | 13:55:24.512 | 13:55:33.518 |
 
-Both TV attempts logged `pair-verify CU-AP success`. In each row the sender reported
-`Receiver supports PTP: yes, NTP forced: no`. Nine lookups logged
-`IOTimeSyncClockManager matchedCount 0`. Each `TimeSyncAddgPTPServicesSync(1000)` returned
-false and `CM8021ASClockEnsureTimeSyncServices` reported failure counts 0 through 8.
-The PTP clock failed after about nine seconds of waiting.
+Each activation selected PTP without forced NTP. Nine
+`IOTimeSyncClockManager matchedCount 0` lookups and failed
+`TimeSyncAddgPTPServicesSync(1000)` calls cost about nine seconds.
+`CM8021ASClockEnsureTimeSyncServices` counted failures 0–8.
 
-The 24B156 AirPlaySupport initializer for `APSTimeSyncNetworkClock` calls `setupClock`,
-which asks CoreMedia for `CM8021ASClockCreate`. When the required clock service is absent,
-the initializer returns nil. The nil check at `ptpClock_start:1888` produces
-`-6728 kNoMemoryErr`, propagated through `ptpClock_StartForClient:1817` and
-`apsession_ensureSenderNetworkClockStarted:7783`. This error alone provides no evidence of
-RAM pressure. A running time sync daemon cannot supply the missing kernel clock.
+In 24B156 `APSTimeSyncNetworkClock.setupClock` asks CoreMedia for
+`CM8021ASClockCreate`. Without the kernel clock, initialization returns
+nil even with a running daemon. `ptpClock_start:1888` maps this to
+`-6728 kNoMemoryErr` through `ptpClock_StartForClient:1817` and
+`apsession_ensureSenderNetworkClockStarted:7783`. Check clock
+availability before diagnosing memory pressure.
 
-## Stock sender preference
+## Sender preference
 
-AirPlaySender's `endpoint_ensureSharedContextCreated` and
-`endpointAggregate_copyActivationOptionsToStorage` both read `forceAirPlay2NTP` through
-`APSSettingsGetInt64`. AirPlaySupport's `APSSettingsCopyValueEx` uses
-`CFPreferencesCopyAppValue` in the lowercase `com.apple.airplay` domain for this key.
-The sender maps a nonzero integer to `PreferredNetworkClockType = NetworkClockType_NTP`.
-It can use the existing NTP sender when a receiver also advertises PTP.
+`endpoint_ensureSharedContextCreated` and
+`endpointAggregate_copyActivationOptionsToStorage` read
+`forceAirPlay2NTP` via `APSSettingsGetInt64`. `APSSettingsCopyValueEx`
+uses `CFPreferencesCopyAppValue` in lowercase `com.apple.airplay`.
+Nonzero selects `PreferredNetworkClockType = NetworkClockType_NTP`,
+including for PTP-capable receivers. Zero keeps automatic selection.
 
-For the native iPhone guest, the first-run default is integer `1` in
-`/private/var/mobile/Library/Preferences/com.apple.airplay.plist`. For an existing root,
-stop iOS and run `oneios-tool phone ikernel sync-v54` with the updated host tool.
-The merge preserves explicit values and unrelated preferences. An explicit integer `0`
-keeps the stock automatic clock choice. No pairing, trust or receiver settings change.
+[Native iPhone defaults](../../tools/oneios-tool/crates/oneios-fwprep/src/data.rs)
+seed integer 1 in `/private/var/mobile/Library/Preferences/com.apple.airplay.plist`.
+An authorized [stopped-root sync](../build/v54.md#refresh-guest-policy-and-helpers)
+preserves explicit values and unrelated preferences. No trust, pairing
+or receiver change is needed.
 
-## Boot 42 activation and separate playback failure
+## Activation versus playback
 
-The phone completed pair verification, started its network clock and logged
-`Activation succeeded over Infra` in 1,855 ms. The owner confirmed a connection.
-The later buffered playback request in `mediaplaybackd` independently waited through
-nine missing manager lookups before falling back. Playback stalled. The
-[local clock implementation and validation](boot42-clock.md) cover the guest kernel
-boundary. A peer clock, successful media start, audible playback and normal return
-to the speaker remain separate checks. Receivers requiring 802.1AS need a real
-network discipline service. The local Mach clocks provide no peer lock.
+After [PR 275](https://github.com/akshaynexus/OneiOS/pull/275), Boot 42 completed verification and logged
+`Activation succeeded over Infra` in 1,855 ms. Buffered playback in
+`mediaplaybackd` still stalled after nine independent lookups and
+fallback. [Local clock support](boot42-clock.md) cannot discipline
+an 802.1AS peer. Verify [audible receiver playback and return](../airplay-todo.md)
+separately.

@@ -1,185 +1,168 @@
-# Native macOS on Galaxy S24 Ultra (`engine=ikernel`)
+# Experimental macOS on native iKernel
 
-Validation status: **phone-booted on Galaxy S25 Ultra (`SM-S938B`, `SM8750`)**. macOS launchd and WindowServer
-started, the first KMS flip committed, and the phone displayed the desktop. The live scanout reported 140 frames
-flipped with 0 skipped, 0 dropped and 0 `EBUSY`; later GPU-host windows also reported 0 dropped and 0 unshown frames.
-This does not validate macOS on the S24 Ultra. Existing S24 Ultra iOS 27 defaults, hosted XNU behavior, the 55 C
-battery safeguard + latched 60% CPU cap, and the Volume Up + Volume Down return path to One UI are unchanged.
+<a id="native-macos-on-galaxy-s24-ultra-engineikernel"></a>
 
-## 1. Architecture
+**Galaxy S25 Ultra (SM-S938B, SM8750)** reached launchd, WindowServer and a
+visible desktop. Two scanout samples recorded 140 and 189 flips respectively,
+with no skips, drops or `EBUSY`. Later GPU host windows reported zero dropped
+or unshown frames. [These results](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/macos-ikernel.md#L1-L73) do not validate the S24 Ultra or
+the [S26 Ultra path fix](#takeover-paths).
 
-OneiOS's `ikernel` engine (`engine=ikernel`, `runtime/xnuhost/src/ikernel_host/`) can boot an arm64 macOS root
-alongside or independently of an iOS 27 image set on the Galaxy S24 Ultra (`SM-S928`, `SM8650`, Adreno 750,
-`1440x3120` 120 Hz panel):
+This guide covers macOS 27.2.1 (`MacBookAir10,1`, `26B131`). The separate
+root can coexist with iOS or run without a hosted image. Keep iOS, its Data
+and its preferred engine intact.
 
-- **OS detection (`options::detect_guest_os`):** controlled by `ikernel-os=auto|ios|macos` (default `auto`). Under
-  `auto`, `xnuhost` inspects `<ikernel-root>/System/Library/CoreServices/SystemVersion.plist` for
-  `<string>macOS</string>` or `<ikernel-root>/System/Library/Caches/idroid/identity` for `machine=Mac`. Any other root
-  defaults to iOS with zero changes to existing S24 Ultra iOS 27 behavior.
-- **Standalone preflight (`oneios_switch.sh`):** when `engine=ikernel` and `ikernel-root` in `config/xnuhost.conf`
-  points to an existing macOS root (`SystemVersion.plist` containing `<string>macOS</string>`), `stage_checks()`
-  allows switching without requiring a hosted iOS `image/` directory, while still verifying the staged runtime
-  (`xnuhost`, `bin/ikernel`, `bin/ikernel-gpuhost`) and running `ikernel --root DIR --check-root`.
-- **Bridges kept vs skipped:** macOS sessions keep `NetUplink` (Wi-Fi / `en0`), `oneios-audio` (48 kHz stereo S16 +
-  `IDVL`), `panel` (touch + external USB/BT HID), Bluetooth, brightness, battery, VideoToolbox codec, zero-copy
-  `@oneios-scanout`, thermal monitoring (including the 55 C battery safeguard + latched 60% CPU ceiling), and the
-  return guard. iOS-only bridges (`sapd`, `baseband`, `carplay`, `haptic`, `mic`, `camera`, `gnss`, `torch`, S Pen,
-  and iOS sensor hub) are skipped automatically.
-- **macOS rendering environment:** `xnuhost` passes macOS WindowServer / CoreAnimation environment overrides to
-  `ikernel` via `--guest-env`:
-  - `RB_DISABLE_GPU=1`
-  - `CA_DISABLE_COMPUTE_BLUR=1`
-  - `CA_DISABLE_BACKDROP_COMPUTE=1`
-  - `CA_DISABLE_COMPUTE_COPY_BASE_MIP=1`
-  - `CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1`
-  iOS-only flags (`CA_DISABLE_PRECOMPILED_PIPELINES`, `CA_DISABLE_COMPRESSED_CG_IMAGES`, `CA_VIBRANT_CLAMP_LIMIT`)
-  are omitted. Software cursor rendering (`CAUseSWCursor=true`) is configured inside the prepared macOS root.
+<a id="4-preparing-staging-and-switching"></a>
+## Prepare a new installation
 
-## 1.1 OneiOS boot progress during DRM takeover
+**Prerequisites**
 
-The switch initializes the root-owned `$CTL/bootui` status files before launching iKernel and passes the fixed path
-`/data/control/bootui` as `ONEIOS_BOOT_STATUS_DIR`. `xnuhost` reads only the root-owned `progress` file (no symlink,
-maximum 128 bytes) and watches atomic renames with inotify. Progress is the switch feeder's actual `<step> <steps>
-<fraction>` record; the KMS boot frame shows the step count and a bar whose fill includes completed steps. File
-updates are event-driven and bounded to the feeder's existing once-per-second writes.
+- An authorized rooted device in One UI with all native sessions stopped,
+  network access to Apple for the default download, and at least 65,000,000
+  free 1 KiB blocks on `/data` (the tool's 65 GB check).
+- A compatible staged runtime with xnuhost, iKernel, GPU host and
+  `bin/oneios-tool`. Release packages require `lib/guest-mac/` with
+  `reims-graphics.bundle`, `iDroidAudio.driver` and `idroid-dns`.
+  `idroid-mac-input` is optional. Local development builds can omit the kit.
+- For computer use, [identify the exact phone](build/phone.md#boot-an-installed-system)
+  and set `ANDROID_SERIAL`. The iKernel CLI defaults to SM-S928. For the tested
+  S25 Ultra set `ONEIOS_IKERNEL_MODELS=SM-S938`.
 
-`display.rs` draws into an existing spare dumb buffer, clears it in parallel, and commits it through the same atomic
-KMS path. The splash remains until the first guest DMA-BUF flip succeeds, then the monitor exits and does not contend
-with the guest's frames. The DRM path does not start the SurfaceControl renderer because One UI's composer is stopped
-for DRM master takeover. Hosted and non-DRM sessions keep the existing SurfaceControl splash. The S25 macOS boot
-verified the KMS-to-guest handoff; the phone log proves the first guest flip, but does not independently record what
-the pre-guest splash looked like.
+**Skip preparation for an ordinary boot.** Rerunning preparation on a root
+with `sbin/launchd` refreshes overlays and metadata. **`--force` deletes the
+selected macOS root before reinstallation.** Preserve existing and partial
+roots before diagnosing failures.
 
-## 2. Landscape DRM Scanout
+<a id="41-setting-up-on-the-phone-oneos-app-onemacos"></a>
+### Use OneMacOS in OneOS
 
-The tested Galaxy S25 Ultra panel scans in portrait (`1440x3120` @ 120 Hz). For macOS (`GuestOs::MacOs`), `xnuhost`'s
-`guest_display_plan()` automatically selects landscape geometry without changing iOS's `PanelRotate::turn()`:
+Choose the OneMacOS setup action in the full Android app. It runs the staged
+`oneios-tool phone ikernel prepare-macos --local "$STAGE"` and displays
+`@@STEP` progress. [Preparation](../tools/oneios-tool/crates/oneios-phone/src/ikernel/prepare_macos.rs)
+downloads four IPSW members via `remotezip` (device tree, App and OS cryptexes,
+SystemOS), prepares `ikernel-macos-root` and `ikernel-macos-scratch`, installs
+guest files, updates jobs and registry, then checks the root.
 
-- **Scanout rotation:** portrait KMS modes (`kms_w < kms_h`) default to `--scanout-turn 270` (zero-copy single-pass
-  GPU rotation in `ikernel-gpuhost` / `reims-vgpu`) for the landscape macOS desktop. The scanout window itself stays
-  at the panel's native portrait KMS mode. Explicit `panel-rotate=90`, `panel-rotate=270`, or `panel-rotate=0`
-  (`panel-rotate=off`) are honored.
-- **Desktop geometry and HiDPI scaling:** default macOS width is capped at `<= 2560` while preserving the physical
-  aspect ratio rounded to an even pixel count:
-  - Galaxy S24 Ultra (`1440x3120` -> `3120x1440` rotated) resolves to **`2560x1182@416`** (`1280x591` logical 2x
-    HiDPI desktop).
-  - `ikernel-gpuhost` receives `--mode 2560x1182 --scanout-turn 270 --scanout-mode 1440x3120` on the tested S25 Ultra.
-    `--mode` stays the guest desktop size; `--scanout-mode` allocates panel-sized GPU buffers. This avoids asking the
-    S25's split display pipes to scale a smaller guest framebuffer in KMS. The same S25 boot logged `first flip
-    committed` and later 189 flipped frames with 0 skipped, 0 dropped and 0 `EBUSY`.
-  - `ikernel` receives `--panel 2560x1182@416 --touch-rotate 270`.
-  - Override resolution with `ikernel-panel=WxH` (`320..=7680` x `240..=4320`, or `auto`) and density with
-    `ikernel-ppi=N` (`120..=1000`).
+If no standalone `bin/fwprep` exists under `ikernel/` or `runtime/`, the staged
+tool supplies Rust fwprep. An older tool without this subcommand needs a runtime
+update. Missing guest files stop preparation before download, as in
+[0.1.123 #644](https://github.com/akshaynexus/OneiOS/issues/644).
+Changing device profile or deleting an iOS root cannot supply them.
 
-## 3. Input: Touchscreen Trackpad and USB/Bluetooth Keyboard & Mouse
+### Use a computer
 
-### Touchscreen (`ikernel-input=auto|trackpad|touch-mouse`)
+For an authorized installation run `oneios-tool phone ikernel prepare-macos`.
+Use `--guest-mac DIR` to supply a matching local kit. [Source builds](build/ikernel.md)
+use a full macOS SDK on macOS or Linux (`MACOS_SDK`, `MACOS_SDK_DIR`,
+`out/macos-sdk/` or `darwin.artifactbundle`). Linux signs the same `Info.plist`
+and `_CodeSignature/CodeResources` for arm64 and arm64e before `lipo` joins
+the slices. Keep both files with the executable and its wire-version marker.
 
-- **`auto` / `trackpad` (default on macOS):** `xnuhost` encodes touchscreen contacts as `IDTP` (`wire::trackpad`) and
-  passes `--touch-rotate 270` to `ikernel`. The phone screen acts as a landscape relative trackpad:
-  - 1-finger slide: move pointer
-  - 1-finger tap: left click (quick tap-and-hold drags)
-  - 2-finger tap: right click
-  - 2-finger slide: scroll
-- **`touch-mouse`:** `xnuhost` rotates finger 0 coordinates directly into landscape space and sends `IDPT` absolute
-  pointer events (`wire::pointer(buttons, true, x, y)`), allowing direct tap-and-drag at the touched screen position.
+<a id="5-safety-and-validation-notes"></a>
 
-### External USB & Bluetooth Keyboard and Mouse (`ikernel_host/hid.rs`)
+## Select, verify and return
 
-When booting macOS, `xnuhost` spawns an event-driven `inotify` + `poll` HID forwarder (`xh-ik-hid`) over `/dev/input`:
+Start in One UI with a prepared macOS root and the intended device selected.
+Selection changes persist. An ordinary boot of an already selected guest starts
+at step 3.
 
-- **Keyboards:** genuine external keyboards advertising full QWERTY (`KEY_A`..`KEY_Z` + `KEY_ENTER`) translate Linux
-  evdev keycodes into USB HID Usage Page `0x07` (`wire::PAGE_KEYBOARD`) `IDKY` records (letters, digits, modifiers
-  including Left/Right Command, function keys F1-F12, navigation, arrows, punctuation, keypad).
-- **Relative mice:** devices advertising `EV_REL` `REL_X` + `REL_Y` and `BTN_LEFT` emit `IDPT` relative pointer records
-  (`buttons` mask for Left/Right/Middle/Side/Extra) and `IDCR` vertical/horizontal wheel records (`wire::wheel_xy`).
-- **Safe-return invariant:** `hid.rs` NEVER calls `EVIOCGRAB`, NEVER opens `/dev/input/event0`, `event2`, or `event4`,
-  NEVER opens built-in phone key/touch/stylus nodes (`gpio-keys`, `pmic_pwrkey`, `sec_key`, `sec_touchscreen`,
-  `sec_e-pen`), and rejects any device advertising `KEY_POWER`/`KEY_VOLUMEUP`/`KEY_VOLUMEDOWN` without full QWERTY.
-  Holding Volume Up + Volume Down for 3 s always returns to One UI.
+1. Read `oneios-tool phone conf show`. Record the previous engine, root,
+   scratch path and any OS, input, rotation, density or resolution overrides,
+   including which were absent.
+2. Only for a requested change to macOS, select native iKernel and set both
+   takeover paths. The following assumes automatic OS detection. Resolve an
+   explicit iOS override before continuing.
 
-## 4. Preparing, Staging, and Switching
-
-On a Linux build host, the macOS Reims bundle carries a resource envelope for its wire-version
-marker. Both the arm64 and arm64e slices sign the same `Info.plist` and `_CodeSignature/CodeResources`
-before `lipo` joins them. Keep those files alongside the executable when staging the bundle.
-
-1. Prepare and stage a macOS root on the phone:
    ```sh
-   oneios-tool phone ikernel prepare-macos
+   oneios-tool phone conf set engine=ikernel ikernel-root=/data/ikernel-macos-root ikernel-scratch=/data/ikernel-macos-scratch
    ```
-   (Stage the updated runtime containing `xnuhost`, `ikernel`, and `ikernel-gpuhost` first.)
-2. Point the mutable session config (`/data/local/tmp/oneios/config/xnuhost.conf`) at the root and scratch paths as
-   they appear inside the takeover mount namespace. The prepared files live at the matching paths inside the stage;
-   the switch binds the stage at `/data`:
-   ```sh
-   oneios-tool phone conf set engine ikernel
-   oneios-tool phone conf set ikernel-root=/data/ikernel-macos-root
-   oneios-tool phone conf set ikernel-scratch=/data/ikernel-macos-scratch
-   ```
-   Optional overrides:
-   ```sh
-   oneios-tool phone conf set ikernel-panel 2560x1182
-   oneios-tool phone conf set ikernel-ppi 416
-   oneios-tool phone conf set ikernel-input trackpad
-   ```
-3. Run preflight and switch:
-   ```sh
-   oneios-tool phone switch
-   ```
-   Expected log line in `xnuhost.log`:
-   ```text
-   ikernel: guest OS macOS, desktop 2560x1182@416, scanout-turn 270
-   ```
-4. Return to One UI by holding **Volume Up + Volume Down for 3 s** (or `oneios-tool phone return`).
-5. Switch back to iOS 27:
-   ```sh
-   oneios-tool phone conf unset ikernel-root
-   ```
-   (Unset `ikernel-os`, `ikernel-panel`, or `ikernel-input` too if you customized them.)
 
-### 4.1 Setting up on the phone (OneOS app, OneMacOS)
+3. Run `oneios-tool phone preflight`. Require `iKernel macOS root ready`
+   and a successful preflight. Stop on unexpected preparation or guest selection.
+   For an authorized boot run `oneios-tool phone switch`. Verify WindowServer,
+   `first flip committed`, desktop content and input separately.
+4. Hold **Volume Up + Volume Down for three seconds** or run
+   `oneios-tool phone return`. Verify One UI and `session: none`.
+5. To restore the prior guest, restore each saved value with
+   `oneios-tool phone conf set KEY=VALUE`. Unset only keys previously absent.
+   For example, if neither path was set, use
+   `oneios-tool phone conf unset ikernel-root ikernel-scratch`.
+   Restore the previous engine and overrides too. Check settings before another boot.
 
-The OneOS app's OneMacOS page sets macOS up on the phone with no computer. Its root verb `prepare-macos` runs
-`oneios-tool phone ikernel prepare-macos --local "$STAGE"` with the staged runtime's `bin/oneios-tool`. That
-downloads the four IPSW members with `remotezip`, needs 65 GB free on `/data`, and builds
-`$STAGE/ikernel-macos-root`. The iOS `ikernel-root` and `image/` stay as they are.
+### Takeover paths
 
-On the [S26 Ultra in #648](https://github.com/akshaynexus/OneiOS/issues/648), runtime 0.1.124
-passed the macOS root check, then launchd exited with status 134 after a missing cache directory.
-The app had saved One UI's paths. After the stage was mounted over `/data`, those paths pointed
-into a different directory. The updated runtime translates both saved paths for takeover without
-editing the config or copying the cache. Preflight rejects a macOS root visible only under One UI's
-original `/data`. Host-tested with `sh runtime/scripts/test-cpu-cap.sh` and, from `runtime/`,
-`cargo test -p xnuhost --lib ikernel_host::options::tests`. Not booted on the S26 Ultra.
-On a retest, check for `iKernel macOS root ready` in the switch log and
-`--root /data/ikernel-macos-root --scratch /data/ikernel-macos-scratch` in the iKernel
-command line, followed by WindowServer and the first KMS flip.
+The switch binds `/data/local/tmp/oneios` over `/data`. On
+[S26 Ultra #648](https://github.com/akshaynexus/OneiOS/issues/648), 0.1.124
+passed the root check but launchd exited 134. Saved One UI paths pointed
+outside the mounted stage during takeover. The runtime now translates both
+paths without editing config or copying caches. Preflight rejects host-only
+roots. The fix has host coverage only. Check
+`--root /data/ikernel-macos-root --scratch /data/ikernel-macos-scratch`
+before interpreting a missing cache.
 
-- A release runtime has no `bin/fwprep`. When neither `$STAGE/runtime/bin/fwprep` nor
-  `/data/local/tmp/oneios/ikernel/bin/fwprep` exists, the script runs the Rust fwprep inside the runtime's tool
-  (`oneios-tool fwprep install|job|registry ...`, a hidden subcommand). A runtime tool without that subcommand is
-  refused with "update the runtime".
-- `--local` passes the script's `@@STEP` lines straight to its output, so the app shows each step while the
-  download and fwprep run.
-- macOS needs the runtime's `lib/guest-mac/` with `reims-graphics.bundle` (GPU), `iDroidAudio.driver` (sound) and
-  `idroid-dns` (name lookup). `idroid-mac-input` is optional. They build natively on macOS and cross-compile on Linux
-  using `clang`/`ld64`/`lipo` + `oneios_ios::sign` whenever a full `MacOSX*.sdk` is available (`MACOS_SDK` env var,
-  `MACOS_SDK_DIR`, `out/macos-sdk/`, or `darwin.artifactbundle`); `build ikernel gpu` and `build ikernel guest` include
-  them automatically when the SDK is present, as do source builds of the runtime with `--with-ikernel`.
-  [Runtime 0.1.123](https://github.com/akshaynexus/OneiOS/issues/644) omitted these files.
-  `prepare-macos` stops before downloading macOS and names the missing parts. Changing phone profiles or
-  deleting an existing iOS root cannot supply them. From a computer, `--guest-mac DIR` accepts the same
-  three components. Runtime releases now require them. Local development builds can still omit them.
+[fwprep](../tools/oneios-tool/crates/oneios-fwprep/src/install.rs) hard-links
+patched OS cryptex `dyld_shared_cache_arm64e*` files under
+`System/Library/Caches/com.apple.dyld`. The loader checks this before
+`System/Library/dyld`. Links avoid duplicate data and sealed-tree symlinks.
 
-Firmware preparation hard-links the patched OS cryptex's `dyld_shared_cache_arm64e*` files into its
-`System/Library/Caches/com.apple.dyld` path. iKernel probes this path before the native macOS
-`System/Library/dyld` path; the hard links avoid duplicating the cache data and work with Android's
-sealed-tree symlink restrictions.
+<a id="1-architecture"></a>
+## Runtime reference
 
-## 5. Safety and Validation Notes
+[Automatic detection](../runtime/xnuhost/src/ikernel_host/options.rs) reads
+`System/Library/CoreServices/SystemVersion.plist` for `<string>macOS</string>`
+or `System/Library/Caches/idroid/identity` for `machine=Mac`. Otherwise it
+selects iOS. `ikernel-os` accepts `auto`, `ios` and `macos`.
+[Image-free macOS preflight](../runtime/scripts/oneios_switch.sh) requires
+an explicit root visible during takeover, the macOS plist, verified runtime
+and successful `ikernel --root DIR --check-root`.
 
-- **55 C battery safeguard:** unchanged in `oneios_switch.sh --cpu-cap`; battery >= 55 C latches the 60% CPU cap and
-  requests return to One UI on every device.
-- **Host-tested only:** verified with Rust unit tests (`cargo test -p xnuhost --lib config::`, `ikernel_host::`) and
-  shell preflight/thermal regression tests (`runtime/scripts/test-cpu-cap.sh`); not yet booted on a physical phone.
+The [supervisor](../runtime/xnuhost/src/ikernel_host/run.rs) retains Wi-Fi
+(`en0`), stereo 48 kHz S16 audio and `IDVL`, panel, external HID, Bluetooth,
+brightness, battery, VideoToolbox, DMA-BUF scanout and return guards. It skips
+iOS-only SAPD, baseband, CarPlay, haptics, microphone, camera, GNSS, torch,
+S Pen and motion hub. [Battery protection](hardware-power.md#takeover-clock-and-return-policy)
+requests return at ≥55 °C and holds a CPU ceiling of 60% or lower until return.
+
+<a id="11-oneios-boot-progress-during-drm-takeover"></a>
+### DRM handoff
+
+`ONEIOS_BOOT_STATUS_DIR=/data/control/bootui` points to root-owned status.
+xnuhost watches atomic updates with inotify and reads at most 128 bytes from
+the root-owned, non-symlink `progress` file (`step steps fraction`). The feeder
+updates once per second. Parallel workers clear a spare dumb buffer for atomic
+KMS display until the first successful guest flip. Hosted and non-DRM sessions
+keep SurfaceControl. S25 logs confirm handoff, leaving splash appearance unverified.
+
+<a id="2-landscape-drm-scanout"></a>
+### Landscape scanout
+
+On a 1440×3120 portrait panel the default log reads
+`ikernel: guest OS macOS, desktop 2560x1182@416, scanout-turn 270`.
+The logical 2× desktop is 1280×591. Width caps at 2,560 with even-pixel
+aspect scaling. Reims rotates once into panel-sized buffers, avoiding KMS
+scaling on split pipes. iOS rotation stays independent.
+
+| Component | Values |
+| --- | --- |
+| GPU host | `--mode 2560x1182 --scanout-turn 270 --scanout-mode 1440x3120` |
+| iKernel | `--panel 2560x1182@416 --touch-rotate 270` |
+| Overrides | Portrait `panel-rotate` 90, 270, 0 or `off`. `ikernel-panel` auto or 320–7680 × 240–4320. `ikernel-ppi` 120–1000. |
+| WindowServer | `CAUseSWCursor=true`. [macOS guest environment](../runtime/xnuhost/src/ikernel_host/options.rs) sets `RB_DISABLE_GPU` and four compute overrides to 1. It omits the iOS pipeline, compressed-image and vibrant-clamp overrides. |
+
+<a id="3-input-touchscreen-trackpad-and-usbbluetooth-keyboard--mouse"></a>
+<a id="touchscreen-ikernel-inputautotrackpadtouch-mouse"></a>
+<a id="external-usb--bluetooth-keyboard-and-mouse-ikernel_hosthidrs"></a>
+
+### Input
+
+- `ikernel-input=auto` or `trackpad` sends `IDTP`. One finger moves the pointer,
+  taps or drags after a quick tap and hold. Two fingers tap for secondary
+  click or slide to scroll. `touch-mouse` sends rotated finger 0 as absolute `IDPT`.
+- [External HID](../runtime/xnuhost/src/ikernel_host/hid.rs) watches USB and
+  Bluetooth input with inotify and poll. Full A–Z plus Enter keyboards send
+  `IDKY` USB page 0x07, including Command, F1–F12, navigation and keypad.
+  Relative X/Y plus left-button mice send `IDPT` with five buttons and `IDCR`
+  for horizontal and vertical wheels.
+- The forwarder never grabs devices. It excludes event0, event2, event4,
+  built-in phone keys, touch and pen, and devices advertising power or
+  volume without full QWERTY. [Original setup and validation record](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/macos-ikernel.md#L74-L185).

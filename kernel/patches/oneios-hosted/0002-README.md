@@ -1,60 +1,58 @@
-# 0002-return-to-user-copyio: user mode and copyio of the hosted kernel
+# 0002 — Hosted user execution and copyio
 
-Owner: fable-user. Date: 2026-11-10. A diff on top of `0001` + `0003` (it is last in `series`).
-No change to `hostcall.h` and none to xnuhost.
+[Patch 0002](0002-return-to-user-copyio.patch) follows 0001 and 0003 in the
+[series](series). It connects XNU exception return and copyio to the
+[host-call ABI](../../../runtime/xnuhost/include/xnuhost/hostcall.h).
 
-**State, plainly.** The kernel builds from the committed series and boots as far as before
-(`image4 interface not available`, no `kernel.kc` yet). copyio and the user-mode entry are checked by a
-self-test inside the kernel (`hosted_selftest=1`), under `qemu-aarch64`. No real iOS task has run: the
-standalone kernel stops before `bsd_init`, and qemu-user does not trap `svc`. The dispatch of a real
-task's traps (`handle_svc`, exceptions, signals, ASTs, exec, thread exit) has not run anywhere.
+## Thread and trap contract
 
-## What it does
+1. `arm64_thread_exception_return` branches to `hosted_thread_exception_return`.
+   It resets `sp` to `kstackptr` before `hosted_user_loop`. All syscall returns,
+   continuations and thread bootstrap returns use this path.
+2. `hosted_twin_ensure` pairs each XNU thread with a Linux thread in its task's
+   process. It configures `thread_set_pac` from `ARM_MACHINE_THREAD_DISABLE_USER_JOP`
+   and retains the pmap until the twin dies. An exec that changes the map replaces
+   the twin. `machine_thread_destroy` calls `hosted_thread_twin_destroy` to release it. The machine state uses
+   `hosted_thread`, `hosted_pmap`, `hosted_pac` and `hosted_refill` in reserved slots
+   4, 12, 14 and 6 respectively.
+3. Before `thread_run`, reset the I/O tier, check preemption depth and handle pending
+   ASTs through `ast_taken_user` with interrupts masked. Honor the commpage preemption-free zone after an
+   interrupt. `recount_enter_user` and `recount_leave_user` bracket user execution.
+4. `hosted_state_to_user` and `hosted_state_from_user` convert `arm_context_t` and `xh_user_state`
+   (x0–x30, sp, pc, NZCV, fpsr/fpcr, v0–v31 and `tsd` from `cthread_self`).
+   `ml_check_signed_state` authenticates the saved state before entry. XNU signs
+   it again on return. Twins omit hardware debug and SME state.
 
-| Where | What |
-|---|---|
-| `locore.s` `arm64_thread_exception_return` | branches to `hosted_thread_exception_return` (so `thread_bootstrap_return`, `thread_exception_return`, every syscall return and continuation end there) |
-| `hosted_asm.s` `hosted_thread_exception_return` | sp = the thread's `kstackptr` (an exception return leaves the kernel stack empty), then `hosted_user_loop` |
-| `hosted_user.c` `hosted_user_loop` | `return_to_user`: io tier reset, preemption-count check, masked AST loop (`ast_taken_user`, the commpage PFZ rule after an interrupt), `recount_enter_user`/`leave_user`; then `thread_run`; then the trap as the EL0 vectors would hand it on: `sleh_synchronous(contextData, esr, far)` for svc / fault / undefined / brk / FP, `hosted_user_interrupt` (`sleh_irq` on the interrupt stack) for an interrupt |
-| `hosted_user.c` twin | `hosted_twin_ensure`: one Linux thread per XNU thread and address space (`thread_create`, `thread_set_pac` from `ARM_MACHINE_THREAD_DISABLE_USER_JOP`). The thread holds a reference on the twin's pmap, so the task process outlives its twins; a thread whose map changed (exec) drops the twin and makes one in the new process. `machine_thread_destroy` -> `hosted_thread_twin_destroy` |
-| `hosted_user.c` state | `hosted_state_to_user` / `hosted_state_from_user`: `arm_context_t` <-> `xh_user_state` (x0-x30, sp, pc, NZCV, fpsr/fpcr, v0-v31, `tsd` = `cthread_self`); the saved state's hash is checked before the run (`ml_check_signed_state`, what `AUTH_THREAD_STATE_IN_X0` is before an `eret`) and signed after it |
-| `hosted_user.c` syndromes | `hosted_trap_esr`: svc -> `ESR_EC_SVC_64` + immediate; fault -> data/instruction abort from EL0 as a permission fault of the access (so `arm_fast_fault` runs before `vm_fault`; since 0071 a cache maintenance fault, ISS.CM, as a read: CM and WnR kept, an access flag fault), other fault codes as Linux gave them; brk -> `ESR_EC_BRK_AARCH64` (immediate read from the task's text when the stub sent none); undefined -> `ESR_EC_UNCATEGORIZED` or Linux's syndrome (FPAC) |
-| `hosted_user.c` faults | a user fault first tries `hosted_user_fill` (the page table may already allow it: the host mapping is only a TLB); else `sleh_synchronous`, and the page is filled on the way back (`machine.hosted_refill`) instead of at a second trap |
-| `XH_TRAP_EXITED` | the task process died outside the kernel: `psignal(SIGKILL)` to the task |
-| `copyio.c` | `WRAP_COPYIO` selects `hosted_bcopyin`, `hosted_bcopyout`, `hosted_bcopyinstr`, `hosted_copyin_atomic32/64`, `hosted_copyin_atomic32_wait_if_equals`, `hosted_copyout_atomic32/64` (`hosted_copyio.c`). All of `copy_validate` stays. Covers `copyin`, `copyout`, `copyinstr`, the atomics, `copyin_word`, `copyinmap`/`copyoutmap`, `uiomove` |
-| `hosted_copyio.c` | page-table walk + copy through the RAM window; where the table does not allow the access: `arm_fast_fault`, then `vm_fault` (as `handle_kernel_abort` does for a copyio fault), and the copy goes on. Not resolvable -> `EFAULT`. No kernel fault and no recovery entry is involved |
-| bug 1, `hosted_pmap.h` `hosted_copy_user_pages` | the caller's buffer is touched with no lock held (1 KiB stack bounce buffer per piece; the stack is always host-mapped). Under the pmap lock and the TLB lock only the bounce buffer and the window are touched. With interrupts masked the pmap lock is only tried. `hosted_user_atomic` for the single-access words |
-| bug 2, `copyio.c` `copy_ensure_address_space_spec` | no bit 55 under `XNU_HOSTED`: a kernel-to-kernel copy must name `VM_MIN_KERNEL_ADDRESS..VM_MAX_KERNEL_ADDRESS`, any other copy must not. `copy_validate_user_addr` refuses (`EFAULT`) a user range that reaches `VM_MIN_KERNEL_ADDRESS` or `xh_info.user_va_limit` |
-| `bsd/kern/ubc_subr.c` `cs_text_fixup_page` | called `hosted_text_fixup` at validation. **Replaced by 0025** (`0025-README.md`): it also rewrote data pages and made every later validation of the page fail |
-| `arm/thread.h` | `machine.hosted_thread`, `hosted_pmap`, `hosted_pac`, `hosted_refill` in place of `reserved4/12/14/6` |
+| Trap | Dispatch |
+| --- | --- |
+| SVC, fault, undefined instruction, breakpoint or FP | `hosted_trap_esr` supplies `sleh_synchronous` with context, ESR and FAR. Preserve the SVC immediate, BRK immediate (read from task text if missing), and Linux syndromes such as FPAC. |
+| User page fault | Try `hosted_user_fill` first. A missing Linux mapping can be a TLB miss. Otherwise synthesize an EL0 permission fault so `arm_fast_fault` precedes `vm_fault`. Refill on return. [0071](0071-cache-maintenance-fault-read.patch) treats cache maintenance as a read access-flag fault while preserving CM and WnR. |
+| Interrupt | `hosted_user_interrupt` calls `sleh_irq` on the interrupt stack. |
+| `XH_TRAP_EXITED` | Deliver `SIGKILL` to the task. |
 
-## Tests (PC, `qemu-aarch64 -cpu cortex-a710`, boot arguments of `README.md` + `hosted_selftest=1`)
+## Copy contract
 
-`hosted_selftest` (`hosted_user.c`, `STARTUP(EARLY_BOOT)`, off without the boot argument) makes an address
-space of its own (pmap + map, 8 anonymous pages) and reports each check on the console.
+`WRAP_COPYIO` retains `copy_validate` for `copyin`, `copyout`, `copyinstr`, atomic
+operations, `copyin_word`, map variants and `uiomove`. Hosted kernel addresses are low.
+Check the kernel range explicitly instead of testing bit 55. Reject user ranges reaching
+`VM_MIN_KERNEL_ADDRESS` or `xh_info.user_va_limit`.
 
-- With the task layer (no `--no-tasks`): **27 passed, 0 failed**, also with `--cpus 4 sheng-smp=1`.
-  copyio: copyout/copyin across four untouched pages (vm_fault from copyio), `copyinstr` at a page end,
-  `ENAMETOOLONG`, the atomics, unaligned -> `EINVAL`, `wait_if_equals`, unmapped -> `EFAULT`, read-only page,
-  a kernel address as a user pointer -> `EFAULT`, a range across `user_va_limit`, copies with preemption
-  disabled, kernel-to-kernel copyin/copyout, a user address in a kernel-to-kernel copy -> `EFAULT`.
-  User mode: 8 instructions on a twin through `hosted_user_enter`: instruction and write faults arrive and
-  are resolved (`vm_fault`) and filled (`task_map`), registers and `d0` come back, `brk #0x4d2` with its
-  immediate, an undefined instruction, the task's store read back by `copyin`. `svc`: SKIP (no seccomp
-  under qemu-user).
-- With `--no-tasks`: 21 passed, 0 failed (user mode skipped).
-- Without the boot argument the boot is as before. `make -C runtime/xnuhost test` (the C runtime of that date; today `cargo test -p xnuhost` in runtime/): passes, unchanged.
+`hosted_copy_user_pages` walks the page table and copies through the RAM window.
+Under the pmap and TLB locks it touches only the window and a 1 KiB stack buffer.
+Access the caller's buffer outside the locks. Try the pmap lock only once if interrupts
+are masked. `hosted_user_atomic` performs single-access operations for
+`hosted_copyin_atomic32`, `hosted_copyout_atomic32`, their 64-bit counterparts
+and `hosted_copyin_atomic32_wait_if_equals`. If paging is allowed,
+try `arm_fast_fault` then `vm_fault`. Unresolvable or out-of-window device memory
+returns `EFAULT` without a kernel recovery entry. [0025](0025-README.md) supersedes
+the original text fixup at validation.
 
-## Not tested, not done
+## Historical host coverage
 
-1. `hosted_user_loop` itself and everything behind `sleh_synchronous` for a real task: syscalls, Mach
-   traps, exceptions, signals, AST preemption of user code, exec (new twin), thread and task exit, the
-   stack reset in `hosted_thread_exception_return`. Needs `kernel.kc` to reach launchd, and either the
-   phone or an `svc` trap that works under qemu-user (work queue Q2).
-2. `XH_TRAP_INTERRUPT` from a running twin with a kernel interrupt handler (the standalone kernel has none;
-   the self-test acknowledges the line itself).
-3. Hardware debug state (breakpoints, single step) is not given to the twin. SME state is not carried.
-4. The task process lives until the last thread that ran in it is reaped (the pmap reference).
-5. A copy to or from user-mapped device memory (a physical address outside the RAM window) is `EFAULT`.
-6. For the booter: the stub fills `xh_trap.insn` for SIGILL only; for a brk the kernel reads the
-   instruction itself (one `copyin`). Filling it for SIGTRAP would save that.
+On 2026-11-10, `hosted_selftest=1` on QEMU Cortex-A710 passed 27 checks with twins
+(including four vCPUs) and 21 with `--no-tasks`. The eight-page test covered faulting
+copies, boundaries, string limits, alignment, atomic wait, protection and address
+checks. A twin exercised register and vector state, instruction and write faults, BRK
+and undefined instructions. QEMU user mode skipped seccomp SVC. This standalone test
+did not exercise a live task's full trap loop or kernel interrupt delivery.
+See [the test record](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/kernel/patches/oneios-hosted/0002-README.md) and [subsequent collection boots](notes-boot.md).

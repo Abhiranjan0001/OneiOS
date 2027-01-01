@@ -1,189 +1,106 @@
-# Audio: speaker and microphone
+# Audio driver contracts
 
-No source here. The kernel side is UniXNU-droidvm's (f9121cd): `package/DroidVMAudio.cpp` (two `IOAudio2Device`s,
-"Speaker" and "Mic") over `DroidVMVirtioSnd.c` (virtio-snd: 48 kHz S16, stereo out, mono in, 240-frame periods).
-They are built into the hosted kernel by its audio archive, `oneios-tool kernel gen audio`
-(since 2026-11-12; before, they were not built at all and iOS had no audio device): the transport unchanged,
-`DroidVMAudio.cpp` staged with boot arguments for its UIDs and its output latency, and `OneiOSAudio.c`, the start
-that `oneios_drivers_start` calls.
+[Speaker transport and recovery](../../docs/hardware-audio.md) · [Volume and recording diagnostics](../../docs/hardware-audio-capture.md) · [Actuator](../../docs/hardware-haptics.md)
 
-The device it drives is `runtime/bridges/devices/virtio_snd.rs` at `/arm-io/virtio-snd` (`droidvm,virtio-snd`),
-backed by the AAudio helper `oneios-audio`. Everything else (boot arguments, log lines, measurements):
-`docs/hardware.md` section 6.
+## Hosted XNU
 
-Since 2026-11-12 (media) the archive also stages a third device, UID "Actuator" (Core Haptics, UI and keyboard
-taps): mono, the speaker's engine, its periods to `../haptics/oneios_haptic.c` (`oneios_haptic_actuator_play`), not to
-virtio-snd. `docs/hardware.md` section 5.
+The hosted build runs `oneios-tool kernel gen audio` to produce
+`liboneiosaudio.a`. The [builder](../../tools/oneios-tool/crates/oneios-kernel/src/build_oneios_audio.rs)
+uses `build/oneios-audio` in the kernel tree unless `ONEIOS_AUDIO_OUT` selects another directory.
+It stages UniXNU-droidvm `f9121cd` (BSD-2-Clause-Patent)
+`package/DroidVMAudio.cpp` with [OneiOS edits](../../tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs)
+and builds `DroidVMVirtioSnd.c` with `DROIDVM_DEVICE_DYNAMIC=1`.
+`oneios_drivers_start` calls [oneios_audio_start](../../kernel/patches/oneios-hosted/audio/OneiOSAudio.c).
+VirtualAudio sees three IOAudio2 devices.
 
-Since 2026-11-13 (fix-haptics) the Actuator's user clients also report to `drivers/haptics`
-(`oneios_haptic_actuator_event`, kinds `OH_EV_*` of `drivers/bridge/oneios_bridge.h`): an open and a close, each
-selector, a refused selector (also a `SetStreamCurrentFormat` of the wrong size), the format asked (channels and rate),
-each mapping. Log: `ONEIOS HAPTIC: Actuator: user client N opened by ...` and the `ONEIOS HAPTIC: counters:` line.
-The Speaker and Mic are not changed.
+| Device | Stream | Control |
+|---|---|---|
+| Speaker | Stream 0, stereo output | `levl/vlme`, `outp`, element 0, steps 0–128. Accept scalar and list requests. |
+| Mic | Stream 1, mono input | Flat `dsrc` and `vlme` dictionaries on `inpt/0`. Keep both on republish. |
+| Actuator | Speaker engine to `oneios_haptic_actuator_play`, outside virtio-snd | `OH_EV_*` records open/close, selectors, rejected formats, requested channels/rate and mappings. |
 
-Since 2026-11-15 (fix-audio-latency) the staged source also changes the speaker's latency and the ring's wrap
-(`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`, the block after the Actuator's):
-- the speaker's ring is `oneios-audio-ring=FRAMES` (default 1920 frames): CoreAudio's HAL caps a client's I/O buffer
-  at 0.375 of a device's `io buffer frame size`, and the 8192-frame ring let iOS take 3072 frames (64 ms) for
-  system sounds; now at most 720 (15 ms);
-- the speaker hands each period on as it starts (its output safety offset is the period, 240 frames, not 480), so
-  its device clock is the handoff and its output latency is the host's: `oneios-audio-latency`, which xnuhost now
-  sets from the helper's measured latency (default 720 frames without it);
-- every device: a period that runs over the ring's end goes through a bounce buffer (8192 is not a whole number of
-  240-frame periods: the engine read and zeroed, and the microphone wrote, 208 frames past the ring's buffer once a
-  ring, and never played its first 208 frames), and the zero time stamp moves at each wrap (before: every 245760
-  frames, when a period happened to end on one);
-- the speaker engine's timing for `OneiOSAudio.c`'s report: `ONEIOS AUDIO: speaker engine: N periods, taken late by
-  N us on average (max N); the HAL wrote N..N frames ahead (N on average, N ms: iOS's I/O buffer and safety offset),
-  N periods tight (ring N frames)`, and at attach `DroidVMAudio: speaker: ring N frames (iOS's I/O buffer at most N),
-  safety offset 240, each period handed on as it starts; output latency N frames`.
-The Mic keeps its 8192-frame ring and 480-frame safety offset; the Actuator its ring and timing (only the wrap fix
-reaches it). `docs/hardware.md` section 6, "Latency end to end".
+[virtio-snd](../../runtime/bridges/devices/virtio_snd.rs) at
+`/arm-io/virtio-snd` (`droidvm,virtio-snd`) carries 48 kHz S16 in 240-frame
+periods (5 ms). Control handles `PCM_INFO`, `SET_PARAMS`, `PREPARE`,
+`START`, `STOP` and `RELEASE`. Output enters the backend during notify.
+A capture thread fills posted receive buffers.
 
-Since 2026-11-22 (fix-audio-volume-haptics) the Speaker has a hardware volume control (the staged source's block
-"fix-audio-volume"): iOS 27's speaker route has the software volume mode HardwareOnly, and without a control audiomxd
-threw at every volume set ("Volume Mode is HardwareOnly but physical device does not support HW volume"), so the keys,
-the slider and the HUD did nothing. `controls` holds one volume (`vlme`, base class `levl`, output scope, element 0,
-steps 0..128 over -64..0 dB in 0.5 dB steps, step 0 silence), the HAL's SetControlValue (selector 2) sets it, and the
-speaker engine scales each period by its gain before virtio-snd; the host's helper plays at full scale
-(`runtime/bridges/audio`). Log: `DroidVMAudio: speaker volume N of 128 (-X.Y dB, gain N of 65536), change N: ...`.
-The Mic and the Actuator have no control. `docs/hardware.md` section 6, "Volume".
+### Boot arguments
 
-Since 2026-11-24 (fix-audio-late) the staged source (block "fix-audio-late") makes each engine thread (speaker, mic,
-Actuator) a time-constraint thread of the guest's scheduler at its start (period and constraint 5 ms, computation
-2.5 ms) and has it wait for its period with `TIMEOUT_URGENCY_SYS_CRITICAL` (no timer slop): boot-arg
-`oneios-audio-rt`, default 1; 0 is the kernel priority (81) and `clock_delay_until` of before. The counter line's
-`late` no longer counts the Actuator's periods (`oneios_actuator_late` apart), and `OneiOSAudio.c` prints `ONEIOS
-AUDIO: late periods: speaker N over 1 ms, N over 5 ms, N over 20 ms of N, N written by the HAL only in part; Actuator
-N over 5 ms; engine threads realtime N, refused N (oneios-audio-rt=1)`. No host thread is realtime. Cause, figures
-and the phone lines to look for: `docs/hardware.md` section 6, "Late periods".
+| Argument | Value and effect |
+|---|---|
+| `droidvm-snd=0`, `droidvm-audio=0` | Disable transport or audio devices respectively. |
+| `oneios-audio-out-uid`, `oneios-audio-in-uid` | `Speaker` and `Mic`. Input `none` omits Mic. |
+| `oneios-audio-ring`, `oneios-audio-mic-ring` | Each defaults to 12,000 frames (250 ms), clamped to 960–16,384. |
+| `oneios-audio-safety`, `oneios-audio-mic-safety` | Both offsets default to 480 frames (10 ms), clamped to 240–4,096. |
+| `oneios-audio-latency` | Output frames. Explicit value overrides the helper measurement. Fallback 720 frames (15 ms). |
+| `oneios-audio-rt` | 1 requests guest time constraints. 0 restores kernel priority 81 and `clock_delay_until`. |
+| `oneios-audio-curve`, `oneios-audio-zero-step` | Speaker curve 1 by default. Steps 0 through the threshold (0–127, default 0) are silent on either curve. |
+| `oneios-audio-report=0` | Suppress the 30 s report. |
+| `oneios-audio-selftest` | For an authorized isolated speaker test only. 1–10 s of 1 kHz at −30 dBFS via transport, starting 3 s after attach. **Never use the full-scale `droidvm-snd-selftest` on speakers.** |
 
-Since 2026-11-25 (fix-audio-curve) the speaker's volume follows UniXNU-sheng's curve (c8f92b2 `hal/ShengAudioPlugIn.c`,
-BSD-2-Clause-Patent; block "fix-audio-curve"): boot-arg `oneios-audio-curve`, default 1. The control keeps its 128
-even steps (iOS spreads its volume evenly over them) and reports -36..0 dB; the engine applies -36 x (1 - step/128)^2
-dB to the step (a third of iOS's volume about -16 dB, half -9 dB, step 0 silent) instead of the linear -64..0 dB (half
--32 dB: the quietness of 2026-11-24). `oneios-audio-curve=0` is the linear curve of before. The change line names the
-curve and gives the dB in tenths, and `OneiOSAudio.c`'s report says where the volume settled after a change: `ONEIOS
-AUDIO: speaker volume N of 128 (-X.Y dB applied, gain N of 65536) after N changes (N since the last report); curve
-...`. `docs/hardware.md` section 6, "The volume curve".
+### Timing and controls
 
-Since 2026-12-06 (fix-audio-crackle) the staged source (`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`,
-block "fix-audio-crackle") fixes Safari YouTube Music crackling from S24 Ultra Boot 13:
-- `oneios-audio-ring` now defaults to `12000` frames (`50 x 240` periods = 250 ms; clamped `960..16384`, was `1920`
-  clamped to `8192`): CoreAudio caps a client's I/O buffer at `min(ring * 0.375, 4096)`, so `12000` allows Safari /
-  WebKit's 4096-frame (85.33 ms) request (`VirtualAudio_Device.cpp:4453` previously threw
-  `kAudioHardwareIllegalOperationError` and left Speaker stuck at 256 frames / 5.33 ms), while low-latency clients
-  (SpringBoard clicks at 256, Music at 1024, games) keep the smaller I/O buffers they request;
-- `oneios-audio-safety` (default `480` frames = 10 ms, clamped `240..4096`, was fixed `240` frames / 5 ms) gives
-  `audiomxd` 10 ms of safety offset against hosted wakeup jitter (eliminating partial/zeroed HAL writes);
-- `oneiosPublishZeroStamp` publishes `{sampleTime, hostTime}` in `EngineStatus` with a single 16-byte ARM64 `stp`
-  for Speaker, Mic, and Actuator, preventing torn `(old sampleTime, new hostTime)` reads across vCPU preemptions that
-  triggered `HALS_IORawClock::Update: Re-anchoring IO timeline` (`TimeStampOutOfLine`). `docs/hardware.md` section 6,
-  "Safari YouTube Music crackling".
-
-Since 2026-12-06 (fix-mic-capture, host-tested, needs Boot 15 phone boot) the staged source
-(`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`, block "fix-mic-capture") and host audio bridge
-(`runtime/bridges/audio/aaudio_helper.rs`, `oneios_audio.rs`, `backend.rs`, `runtime/bridges/devices/virtio_snd.rs`)
-fix end-to-end microphone capture:
-- **Flat `Mic` controls array:** `oneiosMicAllControls()` previously passed the `OSArray*` from `oneiosMicVolumeControl()`
-  directly to `list->setObject(v)`, nesting `[dsrc_dict, [vlme_dict]]` inside `controls`. CoreAudio ignored the nested
-  array, logged `VolumeControl.cpp:79 Device Mic does not support hardware volume range property [inpt/0]`, and omitted
-  `Mic` from `VirtualAudio_Devices` in Boot 13 (`VirtualAudio_Devices (2)` = Speaker + Actuator only). Flattening the
-  entries registers both `dsrc` and `vlme` directly on `Mic`.
-- **`Mic` ring and safety offset:** `oneios_mic_ring` defaults to `12000` frames (`50 x 240`, boot-arg
-  `oneios-audio-mic-ring=` `960..16384`; CoreAudio caps client buffers at `0.375 * ring`, allowing up to 4096 frames),
-  and `oneios_mic_safety` defaults to `480` frames (10 ms, boot-arg `oneios-audio-mic-safety=` `240..4096`).
-- **Host AAudio mic fallbacks, framing, and reconnect:** `oneios-audio` falls back across input presets
-  (`VOICE_RECOGNITION` -> `GENERIC` -> `UNPROCESSED` -> `CAMCORDER`) and stereo-to-mono downmix if mono capture is
-  rejected; accumulates short AAudio reads into exact 240-frame `AU_PCM` packets (and `virtio_snd.rs` accumulates
-  partial reads without zero-padding gaps and exits cleanly on `EPIPE`); reconnects on `AAUDIO_ERROR_DISCONNECTED`;
-  and calls `request_stop()` before joining `in_thread` so stopping the mic does not stall Speaker for 200 ms.
-  `docs/hardware.md` section 6, "End-to-end microphone capture".
-
-Since 2026-12-06 (fix-mic-open-thread; host-tested, not booted), the host bridge no longer loses a recording to a slow
-AAudio input open. In S24 Ultra Boot 15b the open took about 5 s on `oneios-audio`'s only loop. The speaker's socket
-filled, xnuhost's `AU_STOP` of the microphone was dropped (`MSG_DONTWAIT`), and the microphone ran on for 4500 s while
-Voice Memos saved silence. Now the microphone is opened on its own `audio-reader` thread and a STOP during the open closes
-the stream when the open returns (`aaudio_helper.rs`). START, STOP and PROBE wait up to 50 ms for room in the socket and
-are logged if still lost (`backend.rs`). Each recording ends with one `virtio-snd: microphone capture ended (...)` line
-giving the periods delivered to the guest (`virtio_snd.rs`). `docs/hardware.md` section 6, "The microphone's open off the
-helper's main loop".
+- CoreAudio caps I/O at `min(3 × smallest device ring / 8, 4096)`.
+  Clients can still request 256 or 1024 frames. Speaker hands off each
+  period at its start. A bounce buffer handles wrap for all devices.
+  The old 8192-frame ring crossed its end by 208 frames every 171 ms and
+  updated the zero timestamp only every 245760 frames. At each wrap
+  `oneiosPublishZeroStamp` now stores sampleTime/hostTime together with
+  ARM64 `stp` between barriers to avoid a preemption between stores.
+- Each engine requests a guest 5 ms period and constraint, 2.5 ms computation
+  and `TIMEOUT_URGENCY_SYS_CRITICAL` with zero leeway. A refusal leaves
+  kernel priority. Guest spill rules (0089) and the one-second failsafe
+  still apply. This grants no host helper realtime priority.
+- IOAudio2 volume ID 1 uses `SetControlValue` (selector 2, ID/value in,
+  accepted value out). A range map carries SInt32 start, Fixed64 starting
+  dB, UInt32 steps and Fixed64 dB per step. Engines apply Q16 gains before
+  transport or after capture, starting at unity (128). Mic uses linear
+  −64 to 0 dB. See [speaker curve](../../docs/hardware-audio-capture.md#speaker-volume).
+- Input source ID 2 is a `slct/dsrc` multi-selector (`ssrc` query).
+  Selectors 2 and 8 accept sources `mc01`–`mc04` (Bottom, Front, Back,
+  Bottom 2). All refer to one mono stream.
 
 ## Native iKernel recording on the S24 and S26 Ultra
 
-On v0.1.110 ([#467](https://github.com/akshaynexus/OneiOS/issues/467) and
-[#468](https://github.com/akshaynexus/OneiOS/issues/468)), iOS requested microphone input on both devices.
-The shared Android input took about five seconds to open. Each request ended before the first frame reached iOS.
+The [native driver patch](../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs)
+adapts iDroid's `guest/audio/idroid_audio.c` (including Float32 output
+to PCM16 at pin `225b97ce`). `DigitalMic` publishes only when both private
+[FIFOs](../../docs/hardware-audio-capture.md#native-microphone) open at
+initialization. It accepts source lists, reports the selection and notifies
+the HAL. Input volume spans −64 to 0 dB (default 0).
 
-Native input follows [iDroid MicLink](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/MicLink.java).
-One shared `VOICE_RECOGNITION` AudioRecord supplies 48 kHz mono PCM16. The NDK
-[AudioStreamRecord](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/main/media/libaaudio/src/legacy/AudioStreamRecord.cpp)
-backend uses `PERFORMANCE_MODE_NONE`, with a requested capacity of 3,840 frames.
-There is no native input probe for MMAP, another preset or a second channel.
-Hosted virtio-snd and speaker routing retain their own policies.
+Following [iDroid MicLink](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/MicLink.java),
+the helper requests one shared `VOICE_RECOGNITION` AudioRecord, 48 kHz
+mono PCM16, `PERFORMANCE_MODE_NONE` and capacity 3840 frames through
+[AudioStreamRecord](https://android.googlesource.com/platform/frameworks/av/+/refs/heads/main/media/libaaudio/src/legacy/AudioStreamRecord.cpp).
+Native input skips MMAP, alternative presets and channel negotiation.
 
-The dedicated helper handles `AU_PREPARE_INPUT` (17) on a worker during boot.
-It opens a stopped stream. Only input `AU_START` begins capture. A successful
-`AU_STOP` with a confirmed stopped state lets the next recording reuse the handle.
-Android [discards buffered input on start](https://android.googlesource.com/platform/frameworks/av/+/master/media/libaudioclient/AudioRecord.cpp).
-Native START, PCM and STATE messages share a nonzero recording number in the
-header's reserved byte so a late packet cannot reach the next recording.
-If the device disconnects the helper reopens the same source. A canceled
-request cannot start a stream after a slow open. Session teardown releases it.
+1. [AU_PREPARE_INPUT](../../runtime/bridges/audio/proto.rs) (17) opens a
+   stopped stream on a worker. Only demand starts capture. Canceled opens
+   cannot start later. Android [discards buffered input on start](https://android.googlesource.com/platform/frameworks/av/+/master/media/libaudioclient/AudioRecord.cpp).
+2. Native START, PCM and STATE share a nonzero recording number in the
+   reserved header byte to reject stale packets.
+3. **STOP ends delivery but can leave the microphone running.** During
+   `ONEIOS_AUDIO_MIC_LINGER_S` (60 s, range 0–600) the reader discards
+   periods. A new recording number resumes delivery without `requestStart`.
+   This also applies when start completes after STOP. Set 0 in the helper
+   environment to stop and park immediately.
+4. On expiry, stop and reuse only after confirmed stop. Disconnect during
+   linger closes the stream. Active disconnect reopens the same source.
+   Return releases the handle. See [recording checks](../../docs/hardware-audio-capture.md#check-a-recording)
+   for first-start latency and privacy validation.
 
-Host-tested only, not booted. From `runtime/`, run `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_`
-and `cargo test --locked -p xnuhost --lib ikernel_host::mic_link`. Stage the runtime's
-`bin/oneios-audio` and `bin/xnuhost` together. Before recording, look for
-`shared AudioRecord prepared, capture stopped`. Record two short Voice Memos on each phone.
-Check for distinct waveforms, audible playback and no carryover between clips.
-Check `microphone open` for the actual route, `opened and started in N ms` before STOP, a nonzero `mic PCM peak`
-while speaking and positive `frames to iOS` in `ikernel: mic: recording ended`. The HAL's input support and
-open time still need device verification.
+## Host tests
 
-### The started input runs on after STOP (#483, #484; host-tested only)
+From the repository root run the following for staged controls, microphone
+lifecycle, speaker buffering and recovery.
 
-On 0.1.114 the Fold5 and the S26 Ultra opened the prepared input at once, but its `requestStart` took
-5.0-5.2 s at every recording (`microphone open: ...` printed at the START, `opened and started in 5020 ms`
-5 s later). A 3.9 s front clip got no sound, and each video lost its first 5 s. Why Android's start waits that
-long with system_server stopped is not proven; no logcat of a recording exists yet.
+```sh
+cargo test --manifest-path tools/oneios-tool/Cargo.toml -p oneios-kernel staged::audio
+cargo test --manifest-path runtime/Cargo.toml --locked -p onebridges --lib -- audio:: devices::virtio_snd
+cargo test --manifest-path runtime/Cargo.toml --locked -p xnuhost --lib -- ikernel_host::mic_link audio
+```
 
-A native `AU_STOP` now keeps the started stream running for `ONEIOS_AUDIO_MIC_LINGER_S` (default 60 s,
-range 0-600, `0` restores stop-and-park). The reader reads at the hardware's pace and drops the periods. A
-START within that time turns sending back on with the new recording number: no open and no `requestStart`. A
-start that returns after the guest's STOP is kept running the same way, so the next attempt has sound at once.
-After the linger the stream is stopped and parked, as a plain STOP did before. The way back closes it. The
-first recording of a session still waits for Android's start.
-
-Lines: `microphone stopped by the guest: ...` and `kept running for up to N s for the next START`; at the
-next START `started on the running stream in 0 ms (it ran N s since the last STOP: no open, no requestStart)`;
-at the end `kept running N s after the guest's STOP with no START: stopped and parked for reuse`. The helper's
-`ready:` line gives the value. Tests: `cargo test --locked -p onebridges --lib audio::test_audio_helper::mic_native_`.
-
-## Takeover speaker: the open off the helper's loop and its retries (#551; host-tested only)
-
-On Android 13-17 takeover hosts other than the S928B (#517, #486, #503, #524), the native speaker's AAudio open
-waited 30 s to minutes and then failed with `AAUDIO_ERROR_NO_SERVICE` (or `DISCONNECTED`, then `NO_SERVICE`). It
-ran on `oneios-audio`'s only receive loop, so the socket filled and xnuhost rejected every period
-(`110528 frames queued, 1258816 rejected` on the Nubia). Nothing opened the speaker again afterwards.
-
-Now the helper logs `oneios-audio: audio services: media.audio_flinger ..., media.audio_policy ..., media.aaudio ...`
-at its start (`AServiceManager_checkService`, which never waits). The speaker opens on its own `audio-open` thread.
-The loop waits up to `ONEIOS_AUDIO_OPEN_WAIT_MS` (default 500 ms), then goes on reading periods. It keeps the
-newest 250 ms for the stream and takes the stream when the open returns. A `NO_SERVICE`, `DISCONNECTED` or
-`TIMEOUT` failure is tried again after 0.5 s, doubling to 30 s, and only once `media.audio_flinger` and
-`media.audio_policy` are registered. MMAP is skipped while `media.aaudio` is missing. Periods without a stream,
-and xnuhost's rejected periods, are counted in one line per 10 s instead of one per packet. The microphone's
-linger (`ONEIOS_AUDIO_MIC_LINGER_S`) is unchanged. `docs/hardware.md` section 6, "Takeover speaker: AAudio
-NO_SERVICE, periods rejected", has the lines and the tests.
-
-## Native speaker recovery after a pause
-
-The [SM-S948B playback failure](../../docs/hardware.md#recovering-a-disconnected-native-speaker)
-left the guest connected to xnuhost after the speaker helper disconnected. The runtime now
-limits MMAP replay to what the endpoint could still hold, retries a prompt mixer disconnect
-and replaces a broken speaker socket without a guest restart. Stage `bin/xnuhost` and
-`bin/oneios-audio` together. This fix needs no guest image change.
-
-Host-tested only, not booted. From `runtime/` run
-`cargo test --locked -p onebridges --lib -- native_mmap_stale_read native_stalled_mmap native_speaker_replaces the_killed_helper_path`
-and `cargo test --locked -p xnuhost --lib stop_retires_the_speaker`.
+These tests use simulated endpoints. Verify audible playback, saved
+recordings and One UI volume restoration on the affected device.

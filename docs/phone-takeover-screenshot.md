@@ -1,13 +1,22 @@
-# Screenshots during DRM takeover
+# Capture the native iKernel display
 
-Android's standard ADB screenshot does not see the guest's direct DRM scanout. In an awake, upright native iKernel SDR session, `oneios-tool phone screenshot --out /tmp/oneios-screen.png` captures the compositor and writes a private sRGB PNG on the host. This requires the updated phone runtime.
-
-To save an ordinary iOS screenshot in Photos, run the gesture capture while the supported Samsung phone is in takeover, unlocked, and displaying the intended guest screen.
+Android screenshots miss direct DRM scanout. Use a runtime with the
+[GPU snapshot listener](../tools/oneios-tool/crates/oneios-phone/src/snapshot.rs)
+in an authorized, awake, upright SDR session. Choose a **new** host path.
 
 ```sh
-oneios-tool phone --serial SERIAL screenshot --photos --out /tmp/oneios-screen.png
+oneios-tool phone --serial SERIAL screenshot --out screen.png
 ```
 
-Use SDR screenshots with thumbnail previews, which iOS saves automatically. In Settings → General → Screen Capture, Full-Screen Previews require an explicit save action; the script intentionally does not tap or dismiss another view. See [Apple's screenshot guide](https://support.apple.com/guide/iphone/take-a-screenshot-iphc872c0115/27/ios/27). The helper currently accepts only one newly persisted DCIM PNG. If no unique PNG is committed within the bounded wait, it returns an error rather than downloading a previously saved image. The screenshot remains in guest Photos.
+Check the private sRGB PNG. If capture fails, verify the active iKernel session,
+compatible GPU host and SDR output. Keep DRM enabled. Exclude capture and copying
+from benchmark timings. Never share a screenshot without explicit permission.
 
-Do not record benchmark timings during the screenshot, Photos save, or copying. Keep screenshots private unless the owner explicitly asks to share one. No switch to SHM is needed.
+## Test iOS Photos only
+
+Use `--photos` only for an explicit test of iOS's own screenshot workflow.
+It triggers the button chord on a supported unlocked Samsung takeover, flashes
+the screen and leaves a copy in Photos. Select SDR and thumbnail previews in
+**Settings > General > Screen Capture**. [Full-screen previews](https://support.apple.com/guide/iphone/take-a-screenshot-iphc872c0115/27/ios/27)
+need manual saving. The helper never dismisses a view or downloads an old file.
+It fails unless exactly one new DCIM PNG persists within the timeout.

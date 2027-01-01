@@ -1,628 +1,440 @@
-# Porting kernel/ to Rust
+# Native iKernel porting reference
 
-`runtime/ikernel` started as a Rust port of iDroid's `kernel/` (tiann/iDroid `2340844`, GPL-3.0-or-later).
-The [reference checkout](../../docs/references.md#native-runtime-reference-pin) is
-`external/ikernel-oneios/kernel`. See the [backport review](../../docs/port-handoff/idroid-c5efe1f5.md)
-for changes already integrated and remaining differences.
+The Rust port began with tiann/iDroid `kernel/` at `2340844`
+(GPL-3.0-or-later). Compare the [reference checkout](../../docs/references.md#native-runtime-reference-pin) at
+`external/ikernel-oneios/kernel` with the
+[compatibility audit](../../docs/port-handoff/idroid-1a7bdada.md).
+Changing the reference pin does not update Rust.
+
+## Conventions
+
+- Map each C++ file pair and namespace to a Rust module, for example
+  `kernel/foo.cpp` and `foo.h` to `src/foo.rs`. Preserve snake_case
+  functions, `kConstant` and `g_global`. The crate permits those names.
+- Preserve log bytes. `logf!`, `ilog!` and `fatal!` take printf formats and
+  C-typed arguments through [snprintf](src/log.rs).
+- Use `global::Global<T>` for aggregates with the original initialization
+  or locking rules. Use relaxed atomics for independent scalar globals and
+  `.init_array` for dynamic pre-main initialization. Preserve stronger
+  ordering where synchronization requires it.
+- Use [crate::sys](src/sys.rs) for Linux ARM64 ABI details including
+  `ucontext_t`, signal records, HWCAP, errno and missing Android bindings
+  (`dup3`, private futex operations, `FUTEX_WAITERS`, `FUTEX_TID_MASK`
+  and `SCHED_OTHER`). Explain why each unsafe block is sound.
+- Implement functions completely. Record missing behavior in the
+  [subsystem notes](../../docs/port-handoff/README.md#parts). Never stub
+  success. The original `todo_port!` marker is retired.
+- [build.rs](build.rs) generates trap and MIG names for `src/gen.rs` from
+  copied `kernel/gen/*.inc` tables and assembles [entry.S](src/entry.S)
+  with NDK Clang, including the [RCpc2 guest memory helpers](../../docs/port-handoff/idroid-rcpc2.md).
+
+## Build and test
+
+From the repository root with [native prerequisites](../../docs/build/ikernel.md),
+use the following commands. `main` is enabled by default.
+[Cargo](.cargo/config.toml) uses [ndk-cc](../ndk-cc) for static ARM64 API 30
+linking. Building `bin/ikernel` does not install it.
+
+```sh
+cargo fmt --manifest-path runtime/ikernel/Cargo.toml --all --check
+runtime/ikernel/test-host.sh -- --test-threads=8
+(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android --all-targets)
+oneios-tool build ikernel rust
+```
+
+Run focused checks with `runtime/ikernel/test-host.sh -- FILTER...`.
+[Original validation records](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/ikernel/PORTING.md) distinguish host regressions and
+Android linking from phone runs. Unless a device is named, behavior below
+describes implementation and host contracts.
 
 ## Explicit phone layouts
 
-The native `--phone-display WxH@SCALE` parser accepts a requested height of up
-to 22.5:9 rounded to even points, including `720x1800@2` and `1080x2700@3`.
-The normal device profiles and the separate Ultra canvas stay unchanged.
+`--phone-display WxH@SCALE` accepts heights up to 22.5:9 rounded to even
+points, including `720x1800@2` and `1080x2700@3`. Device profiles and the
+Ultra canvas stay separate.
 
-The optional native `--device-model iPhone18,2` switch changes the model label
-for one boot of an iOS root. Accepted names use iPhone, iPad or iPod followed by
-two comma-separated integers from 1 through 99 without leading zeros. Omitting
-the option restores the installed label. The model participates in cache invalidation.
-The root controls the board, panel, firmware and provisioning identity throughout.
+`--device-model iPhone18,2` changes the iOS label and cache key for one boot.
+Use iPhone, iPad or iPod followed by two comma-separated integers 1–99
+without leading zeros. Omit it to restore the installed label. The root
+still defines board, panel, firmware and provisioning identity.
 
 ## Registry-backed boot UUID
 
-[`kern.bootuuid`](https://github.com/tiann/iDroid/commit/6e739b2a) names the
-Mac System volume. The registry caches its string while holding the loader lock.
-A guest lacking this volume gets `ENOENT`. The per-boot `kern.bootsessionuuid`
-remains independent. From `runtime/ikernel`, `cargo test --locked -- iokit::tests::bootuuid bsd_sysctl::tests`
-covers both results, the terminating NUL and the output boundary.
+The registry caches [`kern.bootuuid`](https://github.com/tiann/iDroid/commit/6e739b2a)
+under the loader lock. It identifies the Mac System volume and returns
+ENOENT without it. `kern.bootsessionuuid` is per boot. Filters
+`iokit::tests::bootuuid bsd_sysctl::tests` cover both results, NUL and bounds.
 
 ## System V shared memory
 
-[Darwin shared memory](https://github.com/tiann/iDroid/commit/7bc3e7b9) uses
-`.ikernel-shm` backing files private to each boot. The native dispatcher handles
-`shmget`, `shmat`, `shmdt` and `shmctl`. Each boot has 128 segment slots and
-2,048 attachments, with at most 256 MiB per segment. An IPC_RMID unlinks the
-backing immediately. Existing mappings live until detach, exec or exit. Only
-fork inherits attachments. Allocation goes through the guest VM allocator.
+[Darwin shared memory](https://github.com/tiann/iDroid/commit/7bc3e7b9) uses per-boot `.ikernel-shm` files and the guest
+VM allocator. `shmget`, `shmat`, `shmdt` and `shmctl` share 128 segments
+(up to 256 MiB each) and 2,048 attachments. `IPC_RMID` unlinks immediately.
+Only fork inherits mappings. Detach, exec or exit retires them. Tests
+`sysv_shm:: sysv_sem::` cover permissions, generations, Darwin layouts,
+read-only aliases, fixed-address failure and fork counts.
 
-Run `runtime/ikernel/test-host.sh -- sysv_shm:: sysv_sem::` from the repository
-root. Host checks cover permissions, generation reuse, Darwin record layout,
-read-only aliases, failed fixed-address reservations and fork counts. Not booted.
+## Mach ports and receive
 
-## Mach port limits
+| Contract | Behavior |
+|---|---|
+| [New receive rights](https://github.com/tiann/iDroid/commit/14f86cca) | Depth five lets CoreMedia add ten slots under the 1,024 maximum. Honor explicit limits and `port-limit`. Inline and OOL names share [the 16,383 port descriptor boundary](https://github.com/tiann/iDroid/commit/d426a125). |
+| [port or name exhaustion](https://github.com/tiann/iDroid/commit/4b6fe7cf) | New thread, semaphore and timer ports return `MACH_PORT_NULL`. Failed thread restoration retains the owner's port. Handle-backed objects release once. |
+| [Kernel-generated IPC](https://github.com/tiann/iDroid/commit/f740fb17) | XNU security token `{0, 1}` and zero audit token. Task sends snapshot sender identity at send time. Preserve receive context through peek, delivery and no-senders notifications. |
+| [Mach receive copyout](https://github.com/tiann/iDroid/commit/bfb3e0a5) | Return `MACH_RCV_INVALID_DATA` for header, descriptor, body, trailer or auxiliary faults after ordinary ARM64 CoW and remote mapping retries. Undo only newly inserted rights and OOL mappings. `MACH_RCV_LARGE` retains oversize messages. Keep two common rights on stack and avoid Android syscalls per descriptor. |
 
-[New receive rights](https://github.com/tiann/iDroid/commit/14f86cca) start at
-five messages. CoreMedia can reserve ten more without exceeding the existing
-1,024 maximum. Explicit limits and the `port-limit` switch still apply.
-`cargo test --locked -- ipc::tests` covers the sixth send timing out, extending
-the queue, and [the 16,383 port descriptor boundary](https://github.com/tiann/iDroid/commit/d426a125)
-with inline and out-of-line names together.
+`ipc::tests` and `mach::tests::msg2` cover exhaustion, restored owners,
+queue growth, protected pages, merged rights, send-once and timeout or
+send-only vectors without writes. The Android fault landing path still
+needs device execution. The thread policy test
+`a_policy_reaches_the_thread_its_port_names` owns its task and protects
+the shared table until worker exit.
 
-## Mach object ownership
+## IOSurface attachment publication
 
-Under [port or name exhaustion](https://github.com/tiann/iDroid/commit/4b6fe7cf),
-new semaphore, thread and timer ports return `MACH_PORT_NULL`. A failed thread
-restoration keeps the owner's existing port alive. Handle-backed objects retain
-their single release hook. The `ipc::tests::full_tables` test fills each table,
-checks the owner chain and restores a previously unnamed thread.
+[Bulk-only metadata](https://github.com/tiann/iDroid/commit/8624d14f) publishes an eight-byte dictionary at seed three.
+Selector 27 holds the local mapping and the keyed selectors' shared lock.
+`iosurface::tests::bulk_attachments` checks exact bytes, partial and missing
+input, the next keyed seed and preservation of keyed data. See
+[selectors 9–11](../../docs/port-handoff/idroid-next.md).
 
-## Kernel notification identity
+## Kqueue readiness
 
-[Kernel-generated IPC](https://github.com/tiann/iDroid/commit/f740fb17) carries
-the XNU security token `{0, 1}` and a zero audit token. Task messages snapshot
-their sender at send time. `ipc::tests::kernel_sends` checks both peek and
-delivery, including a no-senders notification and the receive port's context.
+The nonblocking eventfd tracks [the first and last ready knote](https://github.com/tiann/iDroid/commit/393d2876).
+`EV_CLEAR` gets one edge per drain/refill. Partial batches stay readable.
+Disabling or deleting the last ready entry clears readiness across aliases.
+`kevent::tests bsd::tests` cover poll, select, nesting, blocked close and
+guest flag changes.
+
+## Thread control and timing
+
+[Self-suspend](https://github.com/tiann/iDroid/commit/5f3f8bc5) increments the count and parks at guest return. [Signal zero](https://github.com/tiann/iDroid/commit/c94e63f3)
+checks the caller's task even after pthread exit. Report [Unsupported state requests](https://github.com/tiann/iDroid/commit/ed132c9c)
+once per flavor/count in a bounded table cleared at fork. Interrupted waits
+return [`KERN_ABORTED`](https://github.com/tiann/iDroid/commit/9bfeddca).
+Wide timespec arithmetic handles the [64-bit nanosecond boundary](https://github.com/tiann/iDroid/commit/8891c7c2).
+Use `signals::tests mach::tests commpage::clock_tests`.
+
+## Atomic pselect
+
+[iDroid #3777](https://github.com/tiann/iDroid/commit/de68fdd8) shares pending checks between `sigsuspend` and masked
+`pselect`. Block deliverable host signals before checking. Use `ppoll`
+for temporary masks and restore the host mask on every exit. Guest handlers
+run under the temporary guest mask until sigreturn. Tests cover real
+blocked SIGUSR1, queued signals, readable sockets, zero fds, timeout and EFAULT.
+
+## Guest pipe EOF at image replacement
+
+[iDroid #3776](https://github.com/tiann/iDroid/commit/6235e64d) tracks anonymous pipes marked through `pipe2`, `fcntl`,
+`FIOCLEX`, fd guards and `dup3`. After spawn actions or exec, close only
+matching inodes still marked CLOEXEC. Fileports stay in the
+[keeper](../../docs/port-handoff/fileport-limits.md). Release the AIO
+queue before slow replacement while the slot lock protects submissions.
+Fork snapshots and rechecks pending destinations in the child. Test EOF
+before exit, reused slots, FSEvents and fork races. `abi-exec_pipe` and
+`openlock` still need guest execution.
+
+## Host VM statistics
+
+[iDroid #3994](https://github.com/tiann/iDroid/commit/91e82e74) supplies 12/14/15-word legacy and 24/38/40-word wide
+replies. Count 16 KiB pages from one Linux meminfo sample. Missing occupancy
+or short buffers give KERN_FAILURE. Unsupported events stay zero. Reporting
+preserves reserve and pressure policy. Test wire layouts with synthetic
+samples and initialize an IPC task before isolated remap checks.
+
+[iDroid #3887](https://github.com/tiann/iDroid/commit/9521395b) returns five `VM_REGION_TOP_INFO` words. Count a guest
+page once if any constituent host page is resident. Both recurse forms
+return a depth-zero leaf. Limit full scans to 64 MiB and queries to the
+calling task. Regressions use guarded private and shared mappings including
+two writes in one guest page.
+
+## Memory pressure after a restart
+
+Capture 0.1.110 showed 35 jetsam kills, four of MercuryPosterExtension,
+the last two 20.69 s apart at levels 10 and 11. [iDroid #3856](https://github.com/tiann/iDroid/commit/b4fb2650) doubles
+successful per-path kill intervals from 20 to 640 s. Reset after two quiet
+intervals. Severe pressure uses 20 s. Reserve fallback can use that floor
+after other candidates in the tier.
+
+Keep 12% and 6% thresholds, 8/16 process limits, camera and daemon
+exclusions, WebKit rules and return reserve. Apply [S23 Ultra priority rules](https://github.com/akshaynexus/OneiOS/commit/8bfd9dbc)
+within each pass. Recheck the process before delivery. Skip promotion or
+exec without consuming budget or recording the old path. On Mac protect
+attached wallpapers and interactive panes until severe pressure or final
+reserve fallback ([#3982](https://github.com/tiann/iDroid/commit/1410b2f9) [#4027](https://github.com/tiann/iDroid/commit/861e890d)). Compare `ikernel: jetsam:` intervals,
+levels and return logs together. Device impact remains unmeasured.
+
+## Guest memory priority queries
+
+[`memorystatus_control` command 1](src/proc/memory.rs) requires guest root
+or the existing entitlement. Query size or copy effective priority, user
+data, footprint limit and state per the [XNU 12377.121.6 ABI](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/kern_memorystatus.c#L6992-L7156).
+
+| Request | Output |
+|---|---|
+| List | 24-byte entries in priority-band order, excluding launchd and exited processes |
+| PID | Includes unreaped processes. The 128-byte form adds priority start time. Return size remains 24. |
+
+The [S22 Exynos report](https://github.com/akshaynexus/OneiOS/issues/677#issuecomment-8197240270)
+showed a warning before a JETSAM exit. The stub had returned zero bytes.
+The source of errno 78, exit and sign-in failure remains unverified.
+On S24 Ultra SM-S928B iOS 27.2.1, launchd got `result 24 errno 0` even
+for an unreaped PID after `sender -1`. Settings still returned generic
+verification failure for a deliberately wrong password.
+
+For an authorized retest, temporarily set `ikernel-log=memorystatus`.
+Match `ikernel: memorystatus_control` and `ikernel: jetsam exit` with guest
+PIDs and `ikernel: jetsam:` memory readings. Negative sender means iKernel's
+reaper, positive means the requesting guest PID. Restore the prior setting.
+
+## Process identity and file metadata
+
+| Interface | Required behavior |
+|---|---|
+| TIOCPTYGRANT ([iDroid #3836](https://github.com/tiann/iDroid/commit/af98ebaa)) | Record the granting task's real UID and tty group 4 in shared guest state for all observers. A new master clears a recycled number. Preserve host node and mode. |
+| Installer links ([iDroid #4007](https://github.com/tiann/iDroid/commit/37b7b0a2), [iDroid #4100](https://github.com/tiann/iDroid/commit/3e42983f), [#3215](https://github.com/tiann/iDroid/commit/d5a2e021)) | Inherit parent ownership where symlinks lack xattrs. Apply no-follow to lookup and attribute operations. Quarantine removal on links and O_PATH returns ENOATTR, bad descriptors EBADF. Keep fstat/lstat identity and allow mkbom to enumerate O_SYMLINK directories. |
+| Package data ([iDroid #4101](https://github.com/tiann/iDroid/commit/40aed298)) | Reject `com.apple.decmpfs` sets by path or descriptor with ENOTSUP. Without a transparent decompressor AppleFSCompression must retain the data fork and BOM bytes. |
+| Finder ([iDroid #3215](https://github.com/tiann/iDroid/commit/d5a2e021)) | Default Applications to root/admin (80), unmarked children to root/wheel and home to 501/staff (20). Preserve explicit root/wheel. Metadata reads require no write. Check supplementary groups and virtual mode on the opened inode before truncating. |
+| Sealed System ([iDroid #3798](https://github.com/tiann/iDroid/commit/fe8bd7f1)) | Return whole seconds for Mac stat, fstat, getattrlist, process vnode and clone sources. Preserve underlying precision and Data nanoseconds. |
+| Audit syscall 350 ([iDroid #3807](https://github.com/tiann/iDroid/commit/c580108d)) | Without a guest trail, Mac shutdown can pass `au_close`. Check effective root before the 32,767-byte limit. Never read payload or contact Android audit or power services. Guest restart remains unverified. |
+
+[iDroid #3838](https://github.com/tiann/iDroid/commit/d6b1fdd0) supports `ps` and `pkill -f`. Record wall time at process
+creation. Fork and spawn get new times, exec preserves birth. Return identical
+seconds and microseconds through `kinfo_proc` and `PROC_PIDTBSDINFO`.
+Publish path, UUID and up to 1 KiB of complete initial arguments together
+on exec. Fork copies them. `KERN_PROCARGS2` is read-only for root or
+matching effective UID, excludes exited processes and omits the environment.
+Test eight-byte path padding, size queries, short reads and replacement.
+`abi-psinfo` still needs guest execution.
+
+## Mac casefold volumes
+
+[iDroid #3633](https://github.com/tiann/iDroid/commit/e9e8c479) checks `FS_IOC_GETFLAGS` on the directory or file's parent
+for `_PC_CASE_SENSITIVE` and `VOL_CAP_FMT_CASE_SENSITIVE`. Unknown filesystems
+remain case-sensitive. `--casefold-volume PATH` assigns a distinct fsid
+to one existing casefold directory under `/Users/darwin/` without changing
+host flags. Reject links, ambiguous components and folding or unknown
+parents. Renaming the mount or ancestors returns busy. Cross-volume links
+or moves return EXDEV. Tests injected the flagged inode. A real casefold
+volume and Mac boot remain unverified.
+
+## Sealed linker scans and VM reset
+
+[iDroid #3890](https://github.com/tiann/iDroid/commit/bdfd9def) indexes up to 16,384 candidate offsets per sealed Mac dyld
+segment. Key by device, inode, size, mtime, ctime, slice offset and length.
+Fully scan other segments, mutable files and oversized indexes. Use fresh
+writable mappings, checked instructions and current-slide branches.
+
+On exec clear allocator bits only through the highest touched range
+outside the permanent commpage. Rebuild the bound from retained read-only
+cache. Test both address-space halves, retained range and changed file
+identity. No device speedup was measured.
+
+## Mac directory descriptors
+
+[iDroid #3895](https://github.com/tiann/iDroid/commit/f60582e2) reuses sealed in-root descriptors for `fchdir`,
+`__pthread_fchdir` and `getattrlistbulk`. Reject truncated paths. Walk
+deleted or mutable paths including `/usr/local`, `/System/Volumes` and
+`/System/Library/Caches`. Read an immutable parent's inode once per bulk
+call requesting it. Thread-local relative lookup rechecks device and inode.
+
+## Optional direct Mac lookup
+
+Standalone `--direct-lookup` defaults off. Use only where host filters
+permit `openat2`. Validate every absolute path beneath `/Applications`,
+`/Users`, `/Library` or `/private/var`. Never follow links directly. Dot
+components, trailing slashes, failures and descriptor or fork contention
+fall back to the guest walker. Reuse stat for directory changes. Regressions
+cover symlink replacement, cwd checks and fork/dup gates.
+
+## Guest platform categories
+
+For either iOS bundle-directory spelling, teamless migrated system apps
+require a `com.apple.` signing identifier for the guest platform bit
+([iDroid #3961](https://github.com/tiann/iDroid/commit/b52b9ca3)). Share the decision across status and validation while
+preserving entitlement flags. Non-platform ad hoc and IDROIDAPPS builds
+report development, others category 4. This classification performs no CMS
+verification and grants no host permissions.
+
+## Mac profile vaults
+
+After entering a profile, even guest root receives EPERM for directory open
+or either listing call on storage classes ending in `sandbox_profile`
+([iDroid #3992](https://github.com/tiann/iDroid/commit/eb82bd14)). Check descriptors opened before entry. Keep Quick Look
+cache and other classes available. Pair with the [Mac agent refresh](../../docs/port-handoff/fwprep.md#mac-shortcuts).
+
+## Guest container identity and temporary exceptions
+
+[iDroid #3996](https://github.com/tiann/iDroid/commit/6325c3eb) and [#4021](https://github.com/tiann/iDroid/commit/d17ee410) implement guest `sandbox_check` queries.
+
+- The first matching targeted token can set the process's own container.
+  Later offers cover their complete subject (≤1,023 bytes) until release
+  or exec. Reject other processes' private handle queries.
+- Read-only and read-write XML absolute paths match whole components,
+  survive fork and cannot be revoked as handles. Even root path grants
+  exclude keychain and keybag directories.
+- Enforce guest mode checks and profile vaults for actual access. There is
+  no general SBPL evaluator or host permission grant. Test issue, consume,
+  query, release, exec, truncation and XML byte limits. Mac widgets and
+  device file access remain unverified.
+
+## ARMv8 signal-frame compatibility
+
+[iDroid #3808](https://github.com/tiann/iDroid/commit/22bd755c) covers WebContent SIGILL at `frint32z d31, d0`.
+Without FRINTTS emulate scalar FRINT32/64 Z and X on saved bits, preserving
+FPCR, exception traps and sticky FPSR flags. Substitute a full barrier for
+missing SB. Missing DIT reads clear and ignores writes with no timing
+guarantee. The commpage advertises hardware capabilities only.
+Tests cover both precisions, widths, rounding modes, random encodings,
+edges and full frames. Verify Safari on an older CPU separately.
+
+## Mach matching notifications for hotplug services
+
+[iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663) assigns a tagged wake port to each live matching iterator.
+Message 53 carries the iterator right and 72-byte header. General interest
+still carries a provider descriptor. Registration copyout activates both.
+Last-right release withdraws unread callbacks. Check registry slot and
+generation together. Test coalescing, kernel and guest sizes, replacement,
+modem and battery consumers.
+
+## External CarPlay digitizer
+
+Behind the iPhone CarPlay gate, [IOHIDResource](src/iokit/car_touch.rs)
+accepts validated receivers only from `/usr/libexec/airplayd`. Keep the
+109-byte two-finger descriptor and 12-byte reports. [OEM HID](https://github.com/tiann/iDroid/commit/c1d26048) supports
+packed or split reports with five contacts and a separate service for
+keys, dials, hats and joystick directions.
+
+[Report ID and range hardening](https://github.com/tiann/iDroid/commit/1a612fa1) binds all six touch fields to one Report
+ID while allowing unrelated vendor inputs. Use 64-bit range, axis, selector
+and coordinate arithmetic. Parse descriptors in the producer. Send bounded
+monotonic snapshots across fork. A shared futex wakes backboardd. The reader
+owns HID mapping, generation and contacts. Phone touches stay separate.
+Use `iokit::car_touch::` and [receiver checks](../../docs/carplay.md#receiver-touch).
+
+## Wireless CarPlay networking (`bsd_if`, `bsd_net`)
+
+[bsd_if.rs](src/bsd_if.rs) reads `wifi_ifname=` from `uplink.state` to
+select the live `en0` station alongside a cellular default. Match gateway,
+MTU and metadata to that station ([iDroid `d0697505`](https://github.com/tiann/iDroid/commit/d0697505)).
+[bsd_net.rs](src/bsd_net.rs) translates per-datagram Darwin `IP_TTL`
+(1–255), reconciles embedded `IPV6_PKTINFO` zones via `link_local_zone`
+and scopes
+unbound `224.0.0.251:5353` NECP traffic to Wi-Fi. Preserve explicit binds
+and `utun` ([iDroid `64dd7a24`](https://github.com/tiann/iDroid/commit/64dd7a24)).
+
+Takeover cannot reuse Android panel `WifiNetworkSpecifier`,
+`Network.bindSocket()` or `IDWF` links, auxiliary mDNS senders or
+media-daemon scoping. Host checks passed 18 interface and 74 network tests,
+with four network-namespace cases ignored.
 
 ## Wi-Fi scan generations
 
 On 24B156 and 24C69, IO80211 sends both `SSID_STR` and `SCAN_SSID_LIST`
-through `SCAN_REQ` (10). In the 5,528-byte v1 request the inline length is
-at byte 16. When it is zero, the count at byte 4,884 covers up to ten
-56-byte rows starting at byte 4,888. Each row carries a version, a byte
-length, a 32-byte name field and 16 bytes of security metadata. The native
-control accepts one directed probe alongside the wildcard. The guest sends
-the inline name or the first usable list name, preserving its bytes. This
-prevents reuse of a wildcard scan that never looked for the target. A short
-SSID hash and the separate request 86 remain wildcard scans.
-
-[First scan delivery](https://github.com/tiann/iDroid/commit/ea2d3cec) uses
-xnuhost's per-subscriber `SCAN_DONE`, sent on real and reused completions.
-`CURRENT_NETWORK` already has its own radio record. Each of up to eight active
-Apple80211 readers pins one complete list until its own final `EIO`. A second
-reader cannot replace a list in progress. A Control Center disconnect keeps
-the list and cursors. Observing a radio power-off through a local request
-or another client's state clears them.
-A changed power-cycle counter at offset 100 in `GET_STATE` also invalidates
-the scan view when the radio turned off and back on between state reads.
-If `SCAN_RESULT` is the first read after another process powers on, the
-guest rechecks a cached off state before returning `EIO`. The remaining
-records share the powered snapshot. Pages from different generations
-are discarded and retried once.
-
-From `runtime/ikernel`, `cargo test --locked -- wifi::tests` checks
-interleaved cursors, an empty cache, two rollovers during paging and
-another client powering on. The BSD ioctl replay sends a wildcard scan,
-GET 29, a directed scan for a 5 GHz WPA2 candidate and a 656-byte
-association to a simulated control.
-From `runtime`, run `cargo test --locked -p xnuhost --lib -- net_uplink::`
-for host scan completion and event socket fan-out.
-
-The S24 Ultra reports for [#643](https://github.com/akshaynexus/OneiOS/issues/643),
-[#645](https://github.com/akshaynexus/OneiOS/issues/645) and
-[#646](https://github.com/akshaynexus/OneiOS/issues/646) show scan delivery
-without a JOIN. They do not identify the requested scan fields or why
-`wifid` stopped. These fixes are host-tested only.
-
-## Thread policy test
-
-`cargo test --locked a_policy_reaches_the_thread_its_port_names` initializes
-its own task and protects the shared port table until the worker exits. It
-can run alone or alongside the tests that exhaust the available port names.
-
-## Fallible Mach receive
-
-[Mach receive copyout](https://github.com/tiann/iDroid/commit/bfb3e0a5)
-returns `MACH_RCV_INVALID_DATA` if a header, descriptor, body, trailer or
-auxiliary vector cannot be delivered. Arm64 stores retry ordinary CoW and
-remote mapping faults before returning an error. Rollback drops only rights
-inserted for this delivery and frees its out-of-line mappings. An oversized
-message stays queued with `MACH_RCV_LARGE`. The two most common rights fit on
-the stack, with no per-descriptor syscall on Android.
-
-`cargo test --locked -- ipc::tests::receive_ mach::tests::msg2` uses actual
-protected pages, checks no writes on a timeout or send-only vector, and covers
-merged send/receive rights, send-once notification and mapping retirement.
-The Android arm64 binary linked. Its fault landing path still needs a device
-run. OneiOS fwprep currently restores mode and owner metadata only, so the
-upstream HFS FinderInfo cleanup has no equivalent attribute to remove.
-
-## IOSurface attachment publication
-
-[Bulk-only metadata](https://github.com/tiann/iDroid/commit/8624d14f) publishes
-a dictionary size of eight bytes and seed three. A full selector 27 update
-holds the local mapping and the same shared lock as selectors 9 to 11.
-`iosurface::tests::bulk_attachments` verifies the exact empty dictionary,
-missing and partial input, the next keyed seed and preservation of keyed data.
-
-## Kqueue readiness
-
-A regular kqueue's nonblocking eventfd now reflects [the first and last
-ready knote](https://github.com/tiann/iDroid/commit/393d2876). `EV_CLEAR`
-watches get one edge per drain and refill. Partial batches leave the queue
-readable. Disabling or deleting the last ready entry clears it. Duplicated
-descriptors share this state and keep the internal eventfd nonblocking.
-`cargo test --locked -- kevent::tests bsd::tests` covers poll, select,
-nested queues, close with waiters and the guest flag setters.
-
-## Thread control and timing
-
-[Self-suspend](https://github.com/tiann/iDroid/commit/5f3f8bc5) increments
-the count and parks on return to the guest. [Signal zero](https://github.com/tiann/iDroid/commit/c94e63f3)
-checks the kernel thread in the caller's task, including after pthread exit.
-[Unsupported state requests](https://github.com/tiann/iDroid/commit/ed132c9c)
-are reported once per flavor and count pair in a bounded table cleared on fork.
-
-The existing wait path returns [`KERN_ABORTED`](https://github.com/tiann/iDroid/commit/9bfeddca)
-on interruption and uses a wide timespec calculation even across the
-[64-bit nanosecond boundary](https://github.com/tiann/iDroid/commit/8891c7c2).
-`cargo test --locked -- signals::tests mach::tests commpage::clock_tests`
-covers both edges, balanced suspension, resumption by another thread and
-the signal-zero result after exit.
-
-## Atomic pselect
-
-[iDroid #3777](https://github.com/tiann/iDroid/commit/de68fdd8)
-shares the pending signal check between `sigsuspend` and both masked `pselect` calls.
-Block deliverable host signals before the check, use `ppoll` for the temporary mask and
-restore the host mask on all exits. A queued or delivered signal reaches the guest
-handler under the temporary guest mask and sigreturn restores the original mask.
-The isolated host test exercises a blocked real SIGUSR1, queued guest signals, a
-readable socket, zero descriptors, timeout and EFAULT. Android link checked, not booted.
-
-## Guest pipe EOF at image replacement
-
-[iDroid #3776](https://github.com/tiann/iDroid/commit/6235e64d)
-tracks anonymous pipes marked by guest `pipe2`, `fcntl`, `FIOCLEX`, fd guards and `dup3`.
-After spawn actions or a guest exec, only matching pipe inodes still marked CLOEXEC
-close. Fileport rights live in the keeper's private descriptor table. The AIO queue
-is released before a possibly lingering descriptor replacement while a slot lock
-still protects submissions. A fork takes a consistent snapshot and rechecks pending
-destinations in the child. Host tests check EOF before child exit, unmarked and
-reused slots, FSEvents and both sides of a fork racing replacement. Android linked.
-The pinned guest `abi-exec_pipe` and `openlock` still require a device run.
-
-## Host VM statistics
-
-[iDroid #3994](https://github.com/tiann/iDroid/commit/91e82e74)
-implements the 12/14/15-word legacy and 24/38/40-word wide statistics replies.
-Both count 16 KiB guest pages from one Linux meminfo snapshot. Missing occupancy
-or an undersized caller returns KERN_FAILURE. Unsupported Darwin event counters
-stay zero. This reporting does not change the RAM reserve or pressure policy.
-Host tests cover the full Mach wire replies and a synthetic snapshot. The remap
-test now creates its IPC task before checking flags, so filtered runs work too.
-Android linked, no boot.
-
-## Resident pages in VM regions
-
-[iDroid #3887](https://github.com/tiann/iDroid/commit/9521395b)
-returns five words for VM_REGION_TOP_INFO. Each guest page counts once if
-any of its host pages is resident. Short and full region-recurse requests
-receive a depth-zero leaf, with a 64 MiB scan bound on the full form.
-Both operations stay within the calling guest task. There is no remote task-info
-port implementation here. Host tests use real shared and private mappings with
-guard pages, including two writes in the same 16 KiB page. Android linked,
-no device run.
-
-## Memory pressure after a restart
-
-The 0.1.110 capture logged 35 jetsam kills, four of MercuryPosterExtension.
-The last two were 20.69 seconds apart at levels 10 and 11.
-[iDroid #3856](https://github.com/tiann/iDroid/commit/b4fb2650)
-backs off repeated successful kills of one executable from 20 to 640 seconds.
-A quiet path resets after two intervals. Severe pressure still uses 20 seconds.
-When the One UI return reserve is at risk a fallback pass can use that same floor
-after other candidates in the tier. The 12% and 6% thresholds, 8/16 process limits,
-camera and protected-daemon exclusions, WebKit rules and reserve are unchanged.
-Within each pass the [S23 Ultra priority rules](https://github.com/akshaynexus/OneiOS/commit/8bfd9dbc)
-still select lower-priority tasks first. The process table is checked again
-before delivery. A promoted task or a process running a different executable
-is skipped without using the budget or recording a restart for its old path.
-
-On macOS, [#3982](https://github.com/tiann/iDroid/commit/1410b2f9)
-and [#4027](https://github.com/tiann/iDroid/commit/861e890d) keep attached
-wallpapers and interactive panes until severe pressure or the last reserve pass.
-Host tests cover doubling, saturation, emergency reuse, reset, bounded eviction
-and extension selection. Android linked, no device comparison yet. Check repeated
-`ikernel: jetsam:` paths and intervals, memory level and the return log together.
-
-## Guest memory priority queries
-
-`memorystatus_control` command 1 reports the size required or copies the effective
-priority, user data, footprint limit and state into the caller's buffer. A list has
-24-byte entries in priority-band order and excludes launchd and exited processes.
-A PID query also accepts an unreaped process and can copy the 128-byte layout with
-priority start time. Command 1 still returns the legacy size for that single-PID
-call. Both forms require guest root or the existing memorystatus entitlement.
-[XNU 12377.121.6 ABI](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/kern_memorystatus.c#L6992-L7156)
-
-The Galaxy S22 Exynos reproduction showed launchd's priority-query warning before
-the exit it attributed to JETSAM. The command 1 stub used to return zero bytes
-successfully. The call that returned errno 78, the source of the JETSAM exit and
-the cause of the sign-in failure on the S22 remain unverified.
-[Galaxy S22 Exynos retest](https://github.com/akshaynexus/OneiOS/issues/677#issuecomment-8197240270)
-
-`runtime/ikernel/test-host.sh -- --test-threads=8` checks size queries, field layout,
-priority order, guest permissions, invalid buffers and unreaped PIDs.
-
-For a retest with a matching native runtime, set `ikernel-log=memorystatus` in
-the session configuration before boot. Match `ikernel: memorystatus_control`
-and `ikernel: jetsam exit` lines by guest PID with the iOS log. A successful
-command 1 single-PID copyout reports `result 24 errno 0`. A negative JETSAM
-sender denotes iKernel's own reaper. A positive sender denotes the guest PID
-that requested termination. Keep the existing `ikernel: jetsam:` memory readings
-with the exit trace. Remove the trace setting after capturing the session.
-
-On the Galaxy S24 Ultra (SM-S928B) with iOS 27.2.1, launchd queried several
-processes with command 1 and got `result 24 errno 0`, including an unreaped
-process after a `jetsam exit` with `sender -1`. Settings still returned the
-generic verification failure for the deliberately wrong password.
-
-## Pseudoterminal ownership
-
-[iDroid #3836](https://github.com/tiann/iDroid/commit/af98ebaa)
-records TIOCPTYGRANT under the granting task's real user in the shared guest
-process table. A stat of the far end reports that user and group tty (4), even
-to another caller. A new master clears the recycled number. The host node and
-mode are untouched. Host tested with a real devpts pair and changed guest user,
-Android linked, no boot.
-
-## Installer links and directory enumeration
-
-[iDroid #4007](https://github.com/tiann/iDroid/commit/37b7b0a2)
-uses the parent directory's recorded guest ownership where a symlink cannot
-carry its own xattrs. The no-follow flag reaches both the name lookup and
-the attribute operation. Clearing quarantine on a link returns ENOATTR,
-including via its O_PATH descriptor. Real bad descriptors keep EBADF.
-[iDroid #4100](https://github.com/tiann/iDroid/commit/3e42983f)
-also lets mkbom enumerate directories opened with O_SYMLINK. Link fstat
-and lstat agree on device and inode per
-[#3215](https://github.com/tiann/iDroid/commit/d5a2e021).
-Host tests verify a staged link, dangling link, target preservation, atomic
-create/replace flags and real getdents. Android linked, no installer boot.
-
-## Uncompressed package data
-
-[iDroid #4101](https://github.com/tiann/iDroid/commit/40aed298)
-returns ENOTSUP on path and descriptor attempts to set `com.apple.decmpfs`.
-AppleFSCompression can then keep the original data fork. There is no transparent
-decompressor in this guest filesystem. The host test checks that no attribute
-was written and the BOM bytes are unchanged. Android linked, no device run.
-
-## Finder copy permissions
-
-[iDroid #3215](https://github.com/tiann/iDroid/commit/d5a2e021)
-uses root and group admin (80) for the Mac Applications directory, root and
-wheel for unmarked children and user 501 with staff (20) in the home directory.
-An explicit root and wheel owner is preserved. Finder's metadata read rights
-no longer request write access to a sealed volume. Mac access checks include
-supplementary groups and apply a virtual mode to the opened inode before
-truncating. Host tests grant and revoke group access on real files, preserving
-the data on denial. Android linked, no Finder run.
-
-## Sealed System timestamps
-
-[iDroid #3798](https://github.com/tiann/iDroid/commit/fe8bd7f1)
-uses whole seconds for a Mac sealed System file's times across stat, fstat,
-getattrlist, process vnode queries and clone sources. The underlying image
-keeps its actual subsecond values. Data files still expose nanoseconds.
-An isolated host test checks both volumes, both vnode reply shapes and
-a real clone into Data. Android linked, not booted.
-
-## Mac casefold volumes
-
-[iDroid #3633](https://github.com/tiann/iDroid/commit/e9e8c479)
-uses FS_IOC_GETFLAGS on a directory, or the parent of a regular file, for
-_PC_CASE_SENSITIVE and VOL_CAP_FMT_CASE_SENSITIVE. Unknown or unsupported
-filesystems remain case-sensitive. The optional `--casefold-volume PATH`
-records a distinct fsid for one existing casefold directory under
-`/Users/darwin/`. The initial walk rejects links, ambiguous components and
-folding or unknown parents. Renaming a mount or its ancestors is busy, and
-cross-volume moves and links return EXDEV. No host flags change. Tests check
-real path and fd APIs and a real directory walk with the flagged inode
-injected. Android linked. No casefold-enabled host volume or Mac boot tested.
-
-## Guest audit record submission
-
-[iDroid #3807](https://github.com/tiann/iDroid/commit/c580108d) fixes macOS
-`shutdown` stopping at `au_close` before contacting launchd. With no guest
-audit trail configured, syscall 350 accepts a guest root record of up to
-32,767 bytes. It checks the effective identity before the length, never reads
-the payload and never contacts Android's audit or power services. The host
-test covers the limit, oversized records and an assumed non-root identity.
-Guest restart has not been tested on a phone.
-
-## Process birth and guest arguments
-
-[iDroid #3838](https://github.com/tiann/iDroid/commit/d6b1fdd0) fixes `ps` and
-`pkill -f`. The Rust process slot takes a wall-clock timestamp at creation once.
-Fork and spawn get a new timestamp. Exec preserves it. `kinfo_proc` and
-`PROC_PIDTBSDINFO` return the same seconds and microseconds. Each exec publishes
-its path, UUID and up to 1 KiB of complete initial arguments together. Fork copies
-that image. `KERN_PROCARGS2` is read-only for root or a matching effective UID,
-excludes exited processes and never returns environment variables. Linux tests
-exercise the real sysctl copyout, 8-byte path padding, size-only and short reads,
-exec replacement and identity checks. `abi-psinfo` is built, unbooted.
-
-## Sealed linker scans and VM reset
-
-[iDroid #3890](https://github.com/tiann/iDroid/commit/bdfd9def) limits work repeated
-on exec. For sealed macOS dyld, the Rust loader indexes at most 16,384 candidate
-instruction offsets in a segment. The file identity includes device, inode, size,
-mtime, ctime, slice offset and length. Other segments, mutable files and larger
-indexes keep the full scan. The guest always gets fresh writable mappings, checked
-instructions and branches computed for the current slide. Ordinary exec also
-clears allocator bits only through the highest range touched outside the permanent
-commpage reservation. It rebuilds the bound from the retained read-only cache.
-Host tests compare fresh and indexed mappings and changes in file identity. An
-isolated VM test exercises both halves of the address space and the retained range.
-No device speedup has been measured.
-
-## Mac directory descriptors
-
-[iDroid #3895](https://github.com/tiann/iDroid/commit/f60582e2) avoids walking a
-sealed System directory again for `fchdir`, `__pthread_fchdir` and
-`getattrlistbulk`. The descriptor must identify an in-root parent. Truncated
-descriptor paths fail. Deleted and writable paths including `/usr/local`,
-`/System/Volumes` and `/System/Library/Caches` stay on the component walker.
-An immutable directory's inode is read once per bulk call that requests the
-parent. A thread-local cwd keeps checking inode and device on relative lookups.
-Linux tests cover both current-directory scopes, bulk results and rejection
-outside the root. Android linked. Not booted.
-
-## Optional direct Mac lookup
-
-The second part of [iDroid #3895](https://github.com/tiann/iDroid/commit/f60582e2)
-is `--direct-lookup` for standalone macOS guests. Use it only where host
-syscall filters permit `openat2`. It validates an absolute path below
-`/Applications`, `/Users`, `/Library` or `/private/var` on each use.
-A lookup never follows links. Dot components, trailing slashes, failures and
-descriptor or fork contention fall back to the guest walker. Directory changes
-reuse the resulting stat where available. Host tests cover replacement by a
-guest-absolute symlink, current directory checks and the fork and dup gates.
-Android linked. The option stays off by default.
-
-## Guest platform categories
-
-[iDroid #3961](https://github.com/tiann/iDroid/commit/b52b9ca3) distinguishes
-migrated system apps from third-party apps in both iOS bundle directory
-spellings. A teamless app there must have a `com.apple.` signing identifier
-to receive the guest platform bit. Status and validation category share this
-decision and preserve entitlement flags. Non-platform ad hoc and IDROIDAPPS
-builds report development. Category 4 is the fallback for other non-platform
-binaries. These are guest ABI classifications, with no CMS verification or
-effect on host permissions. Linux tests cover the path boundaries, identifiers,
-teams and flags. Android linked. Not booted.
-
-## Mac profile vaults
-
-[iDroid #3992](https://github.com/tiann/iDroid/commit/eb82bd14) lets macOS
-Shortcuts verify its sandbox. Even a root guest process that has entered a
-profile receives `EPERM` for a directory-open or either listing call on a
-storage class ending in `sandbox_profile`. Check the descriptor, including
-one opened before sandbox entry. Quick Look's cache and other classes stay
-available. Linux tests exercise real directory attributes, including a long
-class, on both sides of sandbox entry. Pair this kernel with the
-[Mac agent refresh](../../docs/port-handoff/fwprep.md#mac-shortcuts).
-
-## Guest container identity and temporary exceptions
-
-[iDroid #3996](https://github.com/tiann/iDroid/commit/6325c3eb) and
-[#4021](https://github.com/tiann/iDroid/commit/d17ee410) apply to the Rust
-Sandbox syscall path. The first matching targeted token may set the process's
-own container. Subsequent offers extend access to their complete subject (up
-to 1,023 bytes) until handle release or exec. Read-only and read-write
-absolute-path exceptions in the executable's XML operate on path components,
-survive fork, and cannot be revoked as handles. Even a root path exception
-excludes the keychain and keybag directories.
-
-This is guest file-query compatibility for `sandbox_check` in a container.
-An unrelated process cannot query a private handle table. OneiOS still uses
-guest mode checks and profile vaults for actual file access. It has no general
-SBPL evaluator, and this code grants no host permissions. Host tests cover
-the real issue, consume, query, release and exec transitions, truncation,
-the XML byte budget and protection of credential stores. Android linked.
-Mac widgets and file access on a device remain untested.
-
-## ARMv8 signal-frame compatibility
-
-[iDroid #3808](https://github.com/tiann/iDroid/commit/22bd755c) handles a
-WebContent SIGILL at `frint32z d31, d0` on older ARM cores. The Rust SIGILL
-path decodes the scalar FRINT32/64 Z and X forms only where Linux reports
-no FRINTTS. It rounds the saved bits directly and preserves FPCR, exception
-traps and sticky FPSR flags. CPUs without SB use a full barrier. CPUs without
-DIT read it as clear and ignore writes. No software timing guarantee is
-implied, and the commpage still reflects hardware capabilities.
-
-The host suite checks both precisions and widths, all rounding modes, random
-encodings, boundary cases and full signal frames. Android linked. An older
-phone still needs a Safari run with no corresponding WebContent SIGILL.
-
-## Mach matching notifications for hotplug services
-
-The CarPlay digitizer in [iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663)
-needs live IOService iterators. A matching iterator now has its own tagged
-wake port in Rust IPC. Message 53 carries the iterator right and 72-byte
-header. A general-interest notification still carries its provider descriptor.
-Registration copyout activates both kinds, and releasing the last right
-withdraws unread callbacks. Registry object rights use both slot and generation.
-
-Host tests check the kernel and guest header sizes, coalescing, right cleanup
-and object replacement, alongside the existing modem and battery tests.
-Android linked. No receiver or phone was used.
-
-## External CarPlay digitizer
-
-[iDroid #4217](https://github.com/tiann/iDroid/commit/b9405663) runs in
-[IOHIDResource](src/iokit/car_touch.rs) behind the existing iPhone CarPlay
-gate. Only `/usr/libexec/airplayd` can publish a validated receiver. Keep the strict
-109-byte two-finger layout and its 12-byte reports. [OEM HID](https://github.com/tiann/iDroid/commit/c1d26048)
-adds packed and split touch reports with up to five contacts and a separate
-controls service for keys, dials, hats and joystick directions.
-[Report ID and range hardening](https://github.com/tiann/iDroid/commit/1a612fa1)
-binds all six touch fields to one Report ID (leaving unrelated vendor Input
-reports allowed) and widens logical range, axis, selector and 32-bit coordinate
-math to 64 bits. Parse descriptors
-in the producer. Only bounded snapshots with monotonic timestamps cross the fork.
-The consumer service's shared futex wakes backboardd for hotplug and input.
-The reader owns the HID mapping, registry generation and contact state.
-Ordinary phone touches never select this service.
-
-Run `cargo test --locked -- iokit::car_touch::` from this directory for
-the descriptor, fork, Mach notification, event queue and replacement tests.
-See [CarPlay](../../docs/carplay.md#receiver-touch) for remaining receiver checks.
-
-## Wireless CarPlay networking (`bsd_if`, `bsd_net`)
-
-[iDroid `d0697505`](https://github.com/tiann/iDroid/commit/d0697505) is adapted
-in [bsd_if.rs](src/bsd_if.rs): `UplinkHint` parses `wifi_ifname=` from
-`uplink.state`, deterministically selects the live Wi-Fi station lease on `en0`
-beside a cellular default route (`prefer_wifi`), and scopes `wifi_gateway`,
-`wifi_mtu`, and `wifi_meta` to the matching station (`matches_station`).
-[iDroid `64dd7a24`](https://github.com/tiann/iDroid/commit/64dd7a24) is adapted
-in [bsd_net.rs](src/bsd_net.rs) for the compatible `en0`/Bonjour paths:
-per-datagram Darwin `IP_TTL` cmsg translation (`1..=255`), `IPV6_PKTINFO`
-embedded link-local zone reconciliation (`link_local_zone`), and unscoped
-`224.0.0.251:5353` NECP `NecpScope::Wifi` routing without changing explicit
-bindings or `utun`. Android panel `WifiNetworkSpecifier`/`Network.bindSocket()`/`IDWF`
-CarPlay links, auxiliary mDNS senders, and media-daemon scoping remain
-incompatible with root takeover. Host `bsd_if::tests::` (18/18), `bsd_net::tests::`
-(74/74, 4 netns ignored), and Android ARM64 checks passed; phone not booted.
+through `SCAN_REQ` (10). Decode v1 as follows.
+
+| Offset | Field |
+|---|---|
+| 16 | Inline SSID length followed by 32 name bytes |
+| 4,884 | For zero inline length in a 5,528-byte request, count up to ten rows |
+| 4,888 | Each 56-byte row contains version, byte length, 32 name bytes and 16 security bytes |
+
+Forward the inline or first usable list name byte-for-byte as a directed
+probe alongside the wildcard. Otherwise wildcard reuse can miss the
+target. Short SSID hashes and request 86 remain wildcard.
+
+[First scan delivery](https://github.com/tiann/iDroid/commit/ea2d3cec) uses per-subscriber `SCAN_DONE` on real and reused
+completion. `CURRENT_NETWORK` has a separate record. Each of eight
+Apple80211 readers pins its own list through final EIO. Control Center
+disconnect preserves cursors. Local or observed radio-off clears them.
+A changed power-cycle counter at `GET_STATE` offset 100 also invalidates
+views after unnoticed off/on cycles.
+
+If `SCAN_RESULT` sees cached off, recheck before EIO in case another client
+powered on. Share the powered snapshot for subsequent records. Discard
+mixed generations and retry once. `wifi::tests` covers interleaving, empty
+cache, two rollovers and external power-on. BSD replay sends wildcard,
+GET 29, a directed 5 GHz WPA2 scan and a 656-byte simulated association.
+
+S24 Ultra [#643](https://github.com/akshaynexus/OneiOS/issues/643), [#645](https://github.com/akshaynexus/OneiOS/issues/645) and [#646](https://github.com/akshaynexus/OneiOS/issues/646) showed scans without JOIN. Requested fields
+and the reason wifid stopped remain unknown.
 
 ## Wi-Fi guest buffers and events (`wifi.rs`)
 
-[iDroid `3ff985c3`](https://github.com/tiann/iDroid/commit/3ff985c3) validates
-full Apple80211 guest buffer spans (`vm::range_in_guest`) in
-[wifi.rs](src/wifi.rs) before reading fields, truncating outputs, or advancing
-scan cursors, and rejects null `req_data` with non-zero `req_len` on scan and
-associate ioctls with `EFAULT`.
-[iDroid `ffb5af58`](https://github.com/tiann/iDroid/commit/ffb5af58) keeps
-fixed-size `supported_channels()` replies with 4 KiB checked zero-tail
-streaming (`out_channels()`) and serializes `kev_ioctl`, `open_event_socket`,
-and `fd_closed` under `KEV_FILTERS` with `Acquire`/`Release` fd tracking and
-nonblocking `CTL_OP_FILTER` sends.
-[iDroid `703ba772`](https://github.com/tiann/iDroid/commit/703ba772) adds
-`WifiState::clear_unassociated()` in both `WifiState::decode` and
-`apply_guest_power` to strip stale BSSID, frequency, SSID, RSSI, tx-rate, and
-security fields whenever `!powered || link < LINK_AUTH` (preserving
-`assoc_result` and associated `[0; 6]` BSSID sentinels), complementing
-`xnuhost` `net_uplink.rs`'s existing `LINK_UP`-gated KEV events. Host
-`wifi::tests::` + `bsd_if` Wi-Fi tests (23/23), `net_uplink::tests::` (42/42),
-and Android ARM64 checks passed; phone not booted.
+- [wifi.rs](src/wifi.rs) uses `vm::range_in_guest` to check whole spans before field reads,
+  truncation or cursor changes. Null `req_data` with nonzero `req_len` on
+  scan or associate gives EFAULT ([iDroid `3ff985c3`](https://github.com/tiann/iDroid/commit/3ff985c3)).
+- Stream checked 4 KiB zero tails for fixed-size `supported_channels()`
+  replies. Serialize `kev_ioctl`, `open_event_socket` and `fd_closed` with
+  `KEV_FILTERS`, acquire/release tracking and nonblocking `CTL_OP_FILTER`
+  sends ([iDroid `ffb5af58`](https://github.com/tiann/iDroid/commit/ffb5af58)).
+- In decode and `apply_guest_power`, clear BSSID, frequency, SSID, RSSI,
+  tx rate and security when off or below `LINK_AUTH`. Preserve `assoc_result`
+  and associated zero-BSSID sentinels. xnuhost gates KEV on `LINK_UP`
+  ([iDroid `703ba772`](https://github.com/tiann/iDroid/commit/703ba772)).
+
+Host checks passed 23 Wi-Fi and 42 uplink tests. Run the latter with
+`cargo test --manifest-path runtime/Cargo.toml --locked -p xnuhost --lib -- net_uplink::`.
 
 ## AirPlay display encoder (`ftvc`)
 
-[iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c) is adapted to the
-native `OCDC` v1 VideoToolbox link in [codec.rs](src/codec.rs),
-[codec/display.rs](src/codec/display.rs), [codec/avc.rs](src/codec/avc.rs), and
-[codec/bits.rs](src/codec/bits.rs). When the host advertises hardware AVC encode,
-iPhone `/usr/libexec/airplayd` receives a hardware-rated `ftvc` encoder
-registration without requiring `--carplay` or enabling wireless CarPlay
-networking. Frame packing converts `420f` full-range and `420v` video-range NV12
-surfaces across `StripPool::parallel_rows`, `display_sps` injects nominal
-variable-rate VUI timing when absent, eager hardware open preserves clean
-software fallback on refusal, and coded samples report `avc1` format
-descriptions. [Mode 11 low-latency AVC](https://github.com/tiann/iDroid/commit/0406b499)
-reserves `AIRPLAY_DISPLAY_AVC_GOP` (`u32::MAX - 2`) on the existing `OCDC` v1
-and encoder helper open messages, configures BT.709 limited-range SDR CBR
-(2.5–5.5 Mbps, VBR fallback), 30 fps `operating-rate`, 5 s fallback IDR, and
-zero B-frames, feeds clamped `[1 ms, 250 ms]` real-time microsecond PTS to
-MediaCodec while preserving guest `CMTime`, and logs close summaries (`avgFps`,
-`avgKbps`, `idr`). Host `codec::`, `oneencoder`, `codec_link`, clippy, and
-Android ARM64 checks passed; phone not booted.
+[iDroid #4521](https://github.com/tiann/iDroid/commit/9960640c) registers hardware-rated `ftvc` for iPhone airplayd when
+the host advertises hardware AVC. This is independent of `--carplay`
+and wireless CarPlay networking. [OCDC v1](src/codec.rs) eagerly opens
+hardware so refusal permits software fallback. Pack full-range `420f`
+and video-range `420v` NV12 with `StripPool::parallel_rows`.
+[AVC](src/codec/avc.rs) and [bitstream](src/codec/bits.rs) helpers inject
+missing variable-rate VUI timing and return `avc1` descriptions.
+
+[Mode 11 low-latency AVC](https://github.com/tiann/iDroid/commit/0406b499) uses `AIRPLAY_DISPLAY_AVC_GOP`
+(`u32::MAX - 2`) in OCDC and helper open messages.
+[Display controls](src/codec/display.rs) request BT.709 limited-range SDR,
+2.5–5.5 Mbps CBR with VBR fallback, 30 fps operating rate, 5 s fallback
+IDR and zero B-frames. Clamp real-time PTS steps to 1–250 ms in microseconds
+for MediaCodec. Preserve guest `CMTime`. Check `avgFps`, `avgKbps` and `idr`
+at close. Host coverage includes `codec::`, `oneencoder` and `codec_link`.
 
 ## Mac panel motion
 
-The [iDroid pointer pacer](https://github.com/tiann/iDroid/commit/8487278c)
-now runs in the Mac guest's panel reader. `IDPT` reports a five-button mask, an
-absolute flag and two floats. `IDTP` and the Mac `IDTC` fallback feed the existing
-trackpad. Only a button-free absolute hover can replace an older sample. Drags
-and trackpad moves retain times and order in groups of up to eight. An idle
-reader with queued motion waits for bytes or the refresh deadline. A transition,
-another source or disconnect flushes the group. Button changes include HID button
-children, and disconnect releases only that source. Untimed taps use nanoseconds
-for the 300 ms drag threshold. The iPhone digitizer stays unpaced.
+The [iDroid pointer pacer](https://github.com/tiann/iDroid/commit/8487278c) runs in the Mac panel reader. `IDPT` carries
+five button bits, an absolute flag and two floats. `IDTP` and Mac `IDTC`
+feed the trackpad. Replace only button-free absolute hover. Preserve drag
+and trackpad order and times in groups of eight. Wait for bytes or refresh
+deadline. Flush on transition, source change or disconnect.
 
-The Rust display path has no separate cursor image channel or WindowServer
-cursor sample clock. Image comparisons and tick alignment need such a producer.
-Linux passed 67 panel, pointer and IOKit tests including a socket disconnect
-and multi-source ownership. Android arm64 linked. No guest boot.
+Button changes include HID children. Disconnect releases only that source.
+Untimed taps use nanoseconds for the 300 ms drag threshold. iPhone digitizer
+input stays unpaced. Host tests passed 67 cases including disconnect and
+multi-source ownership. Cursor image and tick comparisons require an image
+channel and WindowServer sample clock, both absent.
 
 ## IPC checks
 
-The POSIX named semaphore counter counts permits. After incrementing it, wake futex
-waiters without another increment ([iDroid #478](https://github.com/tiann/iDroid/pull/478)).
-Work-interval and audit-session handles own no permanent kernel reference. Their
-ports retire with the last send right ([iDroid #1748](https://github.com/tiann/iDroid/pull/1748)).
-The [signed IPC check](tests/ipccheck.c) exercises both paths in the installed Rust runtime
-through `oneios-tool phone ikernel ipccheck` with the V54 root stopped.
-
-The [backport suite](tests/backportcheck.c) checks the wait and signal rights
-together, exercises an aligned VM mapping and task headroom, sends a loopback
-UDP batch and cycles 6,000 queues after using an alias. The command
-`oneios-tool phone ikernel backportcheck` also runs iDroid's `workgroup`,
-`once`, `kqclear` and `exitquiet`. See [the second pass](../../docs/port-handoff/idroid-next.md)
-for the exact upstream changes and the phone results.
+The [signed IPC check](tests/ipccheck.c) verifies one permit per POSIX
+post (wake without increment, [iDroid #478](https://github.com/tiann/iDroid/pull/478)) and work interval and audit
+session retirement on last send right ([iDroid #1748](https://github.com/tiann/iDroid/pull/1748)).
+The [backport suite](tests/backportcheck.c) covers handoff rights, VM
+alignment, headroom, UDP and 6,000 queue cycles after alias use.
+`oneios-tool phone ikernel backportcheck` adds workgroup, once, kqclear
+and exitquiet. See the [stopped-root procedure and results](../../docs/port-handoff/idroid-next.md#s24-ultra-verification).
 
 ## Native media I/O
 
-For [AirPlay HEVC](../../docs/port-handoff/airplay-mirroring.md),
-[the loader](src/loader/airplay.rs) applies iDroid's
-[phone-11](https://github.com/tiann/iDroid/commit/2ec513e1) rate-control
-selection only in the verified AVConference sender. The private cache
-write forces remapping on the next exec. Cameras, ReplayKit and the
-on-disk firmware retain their original code.
-
-[Datagram controls and watermarks](../../docs/port-handoff/airplay-mirroring.md#video-datagrams)
-follow XNU for Network.framework sends. Per-descriptor socket kinds avoid
-extra host calls per packet. TCP keeps autotuning and UDP keeps its buffer floor.
-[NECP delegation](src/bsd_net/delegation.rs) preserves policy bytes and
-unread results across descriptor transfers. Cross-process offers occupy
-one bounded slot in the session's existing shared arena.
-
-The [file worker](src/bsd_aio.rs) implements the positional regular-file subset used by
-MediaToolbox with `SIGEV_NONE`. A running operation owns its buffer until completion.
-Close, descriptor replacement and exec drain outstanding work. Forked children start
-with an empty queue. Mach receive notifications carry the registration generation
-through the IPC watcher so stale callbacks cannot activate a recycled knote.
-See [playback validation](../../docs/port-handoff/boot45-playback.md).
+- For [AirPlay HEVC](../../docs/port-handoff/airplay-mirroring.md), [the loader](src/loader/airplay.rs) applies
+  [phone-11](https://github.com/tiann/iDroid/commit/2ec513e1) rate control only to the verified AVConference sender.
+  Private cache writes force remap on next exec. Camera, ReplayKit and
+  on-disk firmware stay unchanged.
+- [Datagram controls and watermarks](../../docs/port-handoff/airplay-mirroring.md#video-datagrams) follow XNU. Cache kinds per descriptor,
+  keep TCP autotuning and UDP buffer floor. [NECP delegation](src/bsd_net/delegation.rs) retains
+  policy bytes and unread results. Cross-process offers use one bounded
+  shared arena slot.
+- The [file worker](src/bsd_aio.rs) supports positional regular-file I/O with
+  `SIGEV_NONE`. Keep buffers until completion. Drain on close, replacement
+  and exec. Fork starts empty. Carry registration generation through Mach
+  IPC watches to exclude stale knotes. See [playback validation](../../docs/port-handoff/boot45-playback.md).
 
 ## GNSS at fork
 
-OneiOS adapts [iDroid #4162](https://github.com/tiann/iDroid/pull/4162) to the
-[guest GNSS transport](../../docs/port-handoff/idroid-gnss-fork.md). Guest fork
-and spawn take the socket, descriptor and fix locks across the host fork. The
-child keeps its inherited descriptors and starts with an empty fix and status cache.
-
-## Conventions
-
-- One Rust module per C++ file pair: `kernel/foo.cpp` + `kernel/foo.h` -> `src/foo.rs`. C++ namespaces
-  (`idroid::foo`) are the module; names are kept (snake_case functions, `kConstant`, `g_global`), so the lints for
-  case are off crate-wide.
-- Log text is byte for byte the C++'s: `logf!`, `ilog!`, `fatal!` take the same printf format and C-typed arguments
-  and format with the C library's snprintf (`src/log.rs`).
-- C++ globals: an aggregate (`char buf[N]`, a struct) is `global::Global<T>` with the C++ rule for who writes it
-  (start-up only, or under the lock that guards it); a scalar is an atomic with Relaxed loads and stores. A C++
-  global with a dynamic initialiser that runs before main uses `.init_array`.
-- The Linux arm64 ABI that the C++ takes from system headers (ucontext_t, sigcontext records, HWCAP bits, errno, and
-  what the libc crate does not export on Android: `dup3`, the `_PRIVATE` futex ops, `FUTEX_WAITERS`,
-  `FUTEX_TID_MASK`, `SCHED_OTHER`) is in `src/sys.rs`. Use `crate::sys::X` there, not `libc::X`.
-- `unsafe` is fine where the C++ does raw memory, system calls or shared memory; each block says why it holds.
-- A function is ported in full or is `todo_port!("file.cpp: name", args...)` and listed in its part's handoff note.
-  No stubs that pretend to work.
-- `src/entry.S` adapts `kernel/entry.S` with [RCpc2 guest memory helpers](../../docs/port-handoff/idroid-rcpc2.md).
-  The build script assembles it with the NDK clang for Android arm64.
-- `src/gen.rs` holds the trap and MIG name tables that build.rs generates from `gen/*.inc` (copies of
-  `kernel/gen/*.inc`).
-- `main()` (main.cpp) is built with `--features main` until every module it calls is ported.
-
-## Build and test
-
-```sh
-cd runtime/ikernel
-cargo fmt --all --check
-cargo check --target aarch64-linux-android            # the groups' base
-cargo check --target aarch64-linux-android --features main
-cargo test                                            # host unit tests (x86_64)
-cargo build --release --target aarch64-linux-android --features main   # the static ikernel binary
-```
-
-The linker is `runtime/ndk-cc` (the NDK's aarch64-linux-android30-clang), linked static (`.cargo/config.toml`).
+[Guest GNSS](../../docs/port-handoff/idroid-gnss-fork.md) locks socket
+path then descriptor table across fork and spawn. Children keep descriptors
+and clear per-open fix and status. See [iDroid #4162](https://github.com/tiann/iDroid/pull/4162).

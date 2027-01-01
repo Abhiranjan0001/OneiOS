@@ -1,97 +1,62 @@
 # Native Wi-Fi auto-join
 
+iOS controls association. The bridge starts disconnected, imports no
+Android networks and respects disconnect, forget, power and Auto-Join.
+A completed radio scan alone cannot establish what CoreWiFi accepted.
+
 ## S26 Ultra on 24C69
 
-In [#623](https://github.com/akshaynexus/OneiOS/issues/623), the SM-S948B with
-Android 17 and native runtime 0.1.121 logged an unsupported Apple80211 request
-390 before the first scan. The radio completed 17 scans with 7–10 networks
-and no join request. The session contains no Wi-Fi daemon log showing which
-results iOS accepted.
+In [#623](https://github.com/akshaynexus/OneiOS/issues/623), SM-S948B on Android 17 and 0.1.121 reported unsupported
+Apple80211 request 390 before 17 scans of 7–10 networks with no join.
+The report lacks raw records and wifid’s decision.
 
-Request 390 drains background results. Like [iDroid](https://github.com/tiann/iDroid/commit/d0164e724a70c95b6572281a09f2d697e2cabe48),
-iKernel now ends this empty list with Darwin `EIO` (5). It leaves the
-foreground reader alone. BSD requests on `en0` also avoid rebuilding the
-host interface and route list for each scan record when the control is live.
-
-The host replay returned `EOPNOTSUPP` (102) before the fix. It now passes
-through an empty batch, a foreground result, another batch query, the live
-end marker and a simulated 27.3 association. Both BSD request sizes also pass.
-Run `cargo test --locked -- wifi::tests bsd_if::tests` in `runtime/ikernel`.
-
-The 24C69 IO80211 scan reader allocates a 2,280-byte result and offers
-2,048 bytes for information elements at offset 140. On the host, the old
-1,024-byte limits in both xnuhost and iKernel split a test network's RSN
-element starting at byte 1,018. The new encoder preserves the complete field.
-Short buffers and malformed tails stop at the last complete element. A buffer
-too small for the header no longer consumes a result. The phone report contains
-no raw scan records, so the affected network's element lengths are unknown.
-The native paging and event socket tests passed with
-`cargo test --locked -p xnuhost --lib -- ikernel_host::net_uplink::tests` in `runtime`.
-
-Phone not booted. Stage matching native `ikernel` and `xnuhost`. Check the
-network list and try a known network with cellular enabled. Look for the BSD
-`first SCAN_RESULT delivered` line, `first JOIN request`,
-`wifi control: join done: associated` and
-`wifi control: DHCP lease`. A successful scan alone does not demonstrate a join.
-
-## Evidence before the fix
-
-The S24 Ultra's saved 2026-12-14 boot 35 return log shows an idle, iOS-controlled radio, eight
-successful scans and no join request. Boot 36 shows four successful scans before a join, then
-`wifi control: join done` without an address and a DHCP lease about 15 seconds later. The logs
-do not establish what triggered the join or which scan results CoreWiFi accepted. Address
-acquisition happens after association and is separate from scan filtering.
+- End the empty background batch (390) with Darwin `EIO` (5) like
+  [iDroid](https://github.com/tiann/iDroid/commit/d0164e724a70c95b6572281a09f2d697e2cabe48). The old replay returned `EOPNOTSUPP` (102).
+  Leave the [foreground reader](../../runtime/ikernel/PORTING.md#wi-fi-scan-generations)
+  intact and avoid rebuilding en0 interfaces and routes per live result.
+- 24C69 allocates 2,280 bytes including up to 2,048 bytes of information
+  elements at offset 140. Both 1,024-byte limits cut a test RSN element
+  starting at 1,018. Keep complete elements only. A malformed tail or short
+  buffer stops at the last boundary. A short header cannot advance the cursor.
 
 ## Scan age
 
-[CoreWiFi's filter](../hardware.md) subtracts the record's TIMESTAMP at offset `0x8d0` from
-Darwin continuous time in nanoseconds. Linux `CLOCK_MONOTONIC_RAW` has a different epoch.
-In the failing host socket test a record implied roughly 304,131 seconds of uptime while
-the guest was just over one second old. Such a timestamp is in the guest's future.
+[CoreWiFi](../hardware-wifi.md) subtracts TIMESTAMP (`0x8d0`) from
+Darwin continuous nanoseconds. A host socket fixture used
+`CLOCK_MONOTONIC_RAW` uptime of 304,131 s with a one-second-old guest,
+placing the record in the future.
 
-- [xnuhost](../../runtime/xnuhost/src/ikernel_host/net_uplink.rs) adds the time since the radio
-  dump to the reported age on each GET_SCAN page. Reusing a scan within eight seconds advances
-  its generation without restarting its clock or modifying the stored ages. If nl80211 omits
-  the age, the dump is the first known observation. Wire ages saturate at `u32::MAX - 1` to
-  reserve `u32::MAX` for unknown.
-- [iKernel](../../runtime/ikernel/src/wifi.rs) timestamps each received page using
-  [guest absolute time](../../runtime/ikernel/src/commpage.rs) at 24 MHz, scaled by 125/3 to
-  nanoseconds. The continuous offset is zero. Subtracting the wire age gives a fixed TIMESTAMP,
-  floored at zero if the observation predates the guest epoch. AGE at `0x84` retains the full
-  millisecond age plus only the time since receipt, saturating at the field limit. For an older
-  host's unknown age, receipt is the first observation. CURRENT_NETWORK reports a live link
-  with age zero.
-
-The control socket format is unchanged. iOS still decides whether to join. The bridge starts
-unassociated, imports no Android network and leaves disconnect, forget and Wi-Fi power decisions
-to iOS.
+- [xnuhost](../../runtime/xnuhost/src/ikernel_host/net_uplink.rs) adds time since dump on every GET_SCAN page. Reuse advances
+  generation without resetting stored ages. The ordinary window is 8 s,
+  extending to 120 s for joined wildcard scans in cache mode. A missing
+  nl80211 age starts at dump. Saturate at `u32::MAX - 1` and reserve
+  `u32::MAX` for unknown.
+- [iKernel](../../runtime/ikernel/src/wifi.rs) samples [guest absolute time](../../runtime/ikernel/src/commpage.rs) on receipt (24 MHz,
+  125/3 ns per tick, zero continuous offset). Subtract wire age once,
+  flooring TIMESTAMP at boot. AGE (`0x84`) carries the full millisecond
+  age plus time since receipt, saturating at field width. Unknown legacy
+  age starts at receipt. CURRENT_NETWORK has age zero.
 
 ## Validation
 
-The scan timestamp may legitimately be zero if the cached observation
-predates guest startup. The socket regression now subtracts its 125 ms
-fixture age from both guest-clock bounds, saturating each at boot. A
-standalone run starting after just 59 ms exposed the old test's assumption.
-The production clock and the scan age are unchanged.
-
-Both socket regressions failed before the fix. The guest test brackets SCAN_RESULT and
-CURRENT_NETWORK with guest clock reads. The host test requires age to advance through the
-reuse completion delay with one radio scan. Fixed-time tests cover paging, repeated reads,
-missing ages, saturation and delayed guest readers.
-
-From the repository root, these checks passed on Linux.
+[S24 Ultra Boot 35](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/wifi-autojoin.md#evidence-before-the-fix) had eight scans
+without join. Boot 36 had four before joining and received DHCP about
+15 s later. Neither log shows what triggered selection.
 
 ```sh
-(cd runtime/ikernel && cargo test --locked)
-(cd runtime && cargo test --locked -p xnuhost --lib)
-(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)
-(cd runtime && cargo check --locked -p xnuhost --target aarch64-linux-android)
+bash runtime/ikernel/test-host.sh -- wifi::tests bsd_if::tests
+cargo test --locked --manifest-path runtime/Cargo.toml -p xnuhost --lib ikernel_host::net_uplink::tests
 ```
 
-**Not booted with this fix.** Stage matching rebuilt `ikernel` and `xnuhost` on the S24 Ultra
-with a retained iOS data store and a known network in range with Auto-Join enabled. On a fresh
-session, leave Settings and Control Center untouched. Look for `wifi control: scan done`, then
-`wifi control: join:`, `wifi control: join done` and a DHCP lease. Where available, verify
-`AUTO-JOIN: Scan Results` and `Found matching network` in wifid's log. Repeat after a return
-to One UI. Check that disabling Auto-Join, disconnecting, forgetting the network or powering
-Wi-Fi off is respected according to iOS policy. Keep network identifiers out of reports.
+Host tests cover paging, event sockets, both BSD sizes, foreground results
+between empty batches, simulated 27.3 association, reuse delay and saturation.
+A 59 ms startup exposed the need to subtract the fixture’s 125 ms from both
+guest bounds with a floor of zero. Device impact remains unverified.
+
+For an approved [paired update](../build/v54.md#choose-the-component),
+keep iOS Data and a known Auto-Join network in range. Leave Settings and
+Control Center untouched. Check `first SCAN_RESULT delivered`, wifid’s
+`Found matching network` if available, `first JOIN request`,
+`join done: associated` and `DHCP lease`. Repeat after return with
+cellular enabled. Test [manual controls](wifi-control-center.md)
+separately. Keep network identifiers private.

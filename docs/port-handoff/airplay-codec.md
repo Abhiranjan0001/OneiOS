@@ -1,274 +1,164 @@
 # Native VideoToolbox streaming for AirPlay
 
-## Evidence and scope
+S24 Ultra Boot 36 showed a 96×96 HEVC warm-up and VMM 0 for `airplayd`,
+without a mirror-sized session. [Batch 12](https://github.com/akshaynexus/OneiOS/commit/0cc96d48) added MediaCodec controls.
+[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) connected the native OCDC v1 transport to them. For later
+device results see [route verification](../airplay-todo.md).
 
-The S24 Ultra capture `out/session-logs/2026-12-14/boot36/after-return.log`
-lines 796–797 shows HEVC 96×96 and the helper warm-up. Line 1235 shows
-`kern.hv_vmm_present -> 0 (/usr/libexec/airplayd)`. The capture has no
-mirror-sized encode session. It cannot establish which properties AirPlay
-will request or why mirroring did not start.
+## Encoder contract
 
-[Batch 12](https://github.com/akshaynexus/OneiOS/commit/0cc96d48) added
-streaming controls to the shared MediaCodec helper. Native iKernel already
-had an OCDC v1 transport for them. It advertised only the hardware boolean,
-acknowledged property sets without storing them, opened the helper at
-`esta`, and requested sync only for tiles.
+The [native VideoToolbox driver](../../runtime/ikernel/src/codec.rs) follows [hosted edit 13](https://github.com/akshaynexus/OneiOS/blob/778b3a5a/kernel/patches/oneios-hosted/codec/OneiOSCodecProps.h) and
+[24B156 message handling](https://github.com/akshaynexus/OneiOS/blob/b7b7d65e/tools/oneios-tool/crates/oneios-kernel/src/staged/codec_props.rs). See Reims [wire names](https://github.com/steelbrain/reims-vgpu/blob/3c238910546502c46dae06ccaaacdd9289b8034b/crates/reims-vgpu-video/src/paravirt/names.rs) and [encoder](https://github.com/steelbrain/reims-vgpu/blob/3c238910546502c46dae06ccaaacdd9289b8034b/crates/reims-vgpu-video/src/paravirt/encoder.rs).
 
-## Changes in [PR 275](https://github.com/akshaynexus/OneiOS/pull/275)
+| Message | Behavior |
+| --- | --- |
+| `esup` | List supported properties |
+| `eset`, `emul` | Read `,key` and `,val` or a `,pro` dictionary |
+| `ecop` | Return stored value or default |
+| `esta` | Send `Epba`. Ordinary sessions open on first surface with its actual depth and current properties. Cache refusal until restart. |
+| `efrm` | Read `EncoderForceKeyframe` from `,fpr`. Request sync for first feed, explicit requests and recovery. |
+| `ecfr` | Preserve order and allow 128 ms for output before draining within the two-second deadline. Tiles and all-intra drain immediately. Wait for EOS or report failure. |
 
-- **Configuration.** The guest implements the encoder property dictionary
-  and readback from [hosted edit 13](https://github.com/akshaynexus/OneiOS/blob/778b3a5a/kernel/patches/oneios-hosted/codec/OneiOSCodecProps.h)
-  and its [24B156 message handling](https://github.com/akshaynexus/OneiOS/blob/b7b7d65e/tools/oneios-tool/crates/oneios-kernel/src/staged/codec_props.rs).
-  `esup` lists the controls. `eset` reads `,key` and `,val`, `emul` reads
-  `,pro`, and `ecop` returns the stored value or hosted default.
-  `esta` still sends `Epba`. The first frame opens the helper with the actual
-  surface depth and the properties received by then. A refused open is
-  remembered until the next start.
-- **Rates.** Constant bitrate takes precedence over average bitrate.
-  The tightest positive byte/time pair in `DataRateLimits` caps either.
-  Expected fps rounds to at most 240. The smaller positive keyframe
-  interval in frames or seconds wins, using 30 fps when unset. Disabling
-  temporal compression requests all-intra. Only a changed positive
-  bitrate goes to a running session, ordered before its next frame.
-  Mode, fps and GOP apply at open. MediaCodec retains its own bounds,
-  whole-second interval rounding and vendor fallback. Profile, entropy,
-  speed, power and real-time properties are hints. Frame reordering
-  reads false. HEIC tiles keep the all-intra still settings. Both Main10
-  and the helper's 10-to-8-bit fallback take packed P010 input.
-- **Sync and delivery.** The pinned Reims [wire names](https://github.com/steelbrain/reims-vgpu/blob/3c238910546502c46dae06ccaaacdd9289b8034b/crates/reims-vgpu-video/src/paravirt/names.rs)
-  and [encoder](https://github.com/steelbrain/reims-vgpu/blob/3c238910546502c46dae06ccaaacdd9289b8034b/crates/reims-vgpu-video/src/paravirt/encoder.rs)
-  identify `efrm`'s `,fpr` dictionary and `EncoderForceKeyframe` boolean.
-  The first feed, an explicit request and recovery after delivery failure
-  request sync. Output sync metadata still follows the coded packet.
-  A refused format description returns its error with no sample.
-  Encoder backend errors use `-12912`. An outstanding drain waits for EOS
-  or reports failure. The helper protocol cannot confirm that a vendor
-  honored a sync or bitrate request.
-- **Scope.** No changes to discovery, VMM reporting, authentication,
-  protected content, decoding, or the parallel surface conversion path.
+The [ftvc display encoder](idroid-1a7bdada.md#camera-and-playback)
+opens eagerly for hardware fallback before pixel callbacks. It has
+a separate low-latency AVC profile. HEIC tiles keep independent intra
+frames. Both Main 10 and the helper's 10-to-8 fallback consume P010.
 
-## Validation on 2026-12-14
+- Prefer constant over average bitrate. Apply the tightest positive
+  byte/time pair in `DataRateLimits`. Send changed positive bitrates
+  before the next frame. Mode, fps and ordinary GOP apply at open.
+- Round fps to the nearest integer and cap at 240. Use the smaller positive frame or
+  duration interval, converting seconds at 30 fps if unset. Disabling
+  temporal compression forces all-intra. MediaCodec rounds intervals
+  to whole seconds and can fall back to vendor defaults.
+- Profile, entropy, speed, power and real-time values are hints. Read
+  reordering as false. A rejected format returns its error without
+  a sample. Backend malfunction returns `-12912`. Only coded output
+  determines sync status. Vendor acceptance cannot be inferred from
+  the request.
 
-Host-tested only, **not booted**. In the shared worktree these commands
-passed. The renderer path points to the enclosing checkout.
+## S24 Ultra on 24C69, 16 December 2026
 
-```sh
-(cd runtime/ikernel && cargo test --locked)
-(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android)
-export VIRGL="$(realpath ../../external/virglrenderer)"
-(cd runtime && cargo test --locked -p xnuhost --lib ikernel_host::codec_link)
-(cd runtime && cargo test --locked -p oneencoder)
-(cd runtime && cargo check --locked --target aarch64-linux-android -p xnuhost -p oneencoder)
-```
+[Original measurements](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/airplay-codec.md#s24-ultra-on-24c69-2026-12-16)
+distinguish encoder delivery from receiver progress. An empty
+[TCP queue](media-waits.md#airplay-tcp-queues) cannot establish video quality.
 
-The 259 iKernel tests include the synthetic AVC stream, property parsing,
-format refusal, recovery, failed drain and a P010 HEVC tile. All 11 host
-link tests and 60 shared encoder tests passed. Library Clippy passed with
-warnings. Including xnuhost tests in Clippy hits an unrelated redundant
-comparison in `ikernel_host/touch.rs` at line 910.
+| Stage | Encoder evidence | Receiver evidence |
+| --- | --- | --- |
+| Per-picture completion forced fresh sync | 324 requests at 498×1080 and 414 at 1920×886, one per picture | 23,378 bytes in second window, then 24/24 and 25/25 drops with zero bytes. GPU host exited later. |
+| Grace before drain | 498×1080 at 8 Mbit/s and 60 fps. 3,108 delivered, three IDRs and three sync requests, zero failed acknowledgments | Frozen. In 19 s `fvdp_statsReport` recorded 565 drops in 567 encodes, bytes only in first window, no sink or queue drops. |
+| AVC reference tracking | 128 pictures before writes stalled. One later interval dropped 25 of 50 encodes. | Reconnect showed Control Center with severe block corruption. |
+| IDR recovery | 805 delivered, 450 IDRs, 448 restores, zero failed submissions | Clear image with severe lag, encoder drops and separate sink overflows |
 
-## S24 Ultra on 24C69, 2026-12-16
+### AVC reference tracking and pacing
 
-In the failed session, iOS activated the receiver and reported 23,378 bytes
-in the second one-second window. In the next two windows it dropped 24 of 24
-and 25 of 25 encodes with zero bytes sent. The helper saw a sync request for
-every picture, 324 at 498×1080 and 414 at 1920×886. A later GPU host exit
-occurred after the freeze.
+The 24C69 legacy H.264 completion handler can discard successive
+identical `DecodedPictureBuffer` snapshots. The [AVC parser](../../runtime/ikernel/src/codec/avc.rs) reads
+parameter sets and the first slice of each low-delay picture. Track
+short and long references, frame-number wrap and marking. Attach the
+current picture, prior references and timestamps without inventing
+surface IDs or decoding pixels. Omit unsupported or incomplete state
+until valid IDR. Decode time equals presentation time. Keep the format
+until parameter sets change.
 
-VideoToolbox can request completion after each frame. iKernel now lets pending
-pictures finish in order without immediately ending the stream and forcing a
-fresh keyframe. It waits up to 128 ms for normal output before draining within
-the existing two-second deadline. Tiles and all-intra streams still drain
-immediately. Session summaries use the reserved runtime log descriptor even
-when a daemon redirects stderr.
+A lost reference can corrupt later predicted pictures. For valid AVC
+`SetDPB` dictionaries request IDR because MediaCodec cannot import
+old references. Apply per-frame `AverageBitRate` within session limits.
 
-### First retest
-
-The session opened at 498×1080, 8 Mbit/s and 60 fps. The bridge delivered
-3,108 pictures with three IDRs, three sync requests and no failed guest
-acknowledgments. The receiver still froze. In the first 19 seconds,
-`fvdp_statsReport` recorded 567 encodes and 565 encoder drops. Only the
-first interval sent bytes. No sink or queue drops were reported.
-
-### H.264 reference information
-
-On 24C69 the outer encoder uses the legacy H.264 path. Its completion
-handler compares the decoded-picture buffer with the previous snapshot
-and can mark a frame dropped if the two match. Previously every sample
-lacked the `DecodedPictureBuffer` attachment.
-
-The [AVC parser](../../runtime/ikernel/src/codec/avc.rs) reads the parameter
-sets and first slice header of each low-delay picture. It tracks short-
-and long-term references, frame number wrap and reference marking. The
-sample carries the current picture and its prior references with their
-timestamps. No guest surface ID is invented for MediaCodec's private
-buffers. An incomplete or unsupported sequence omits the attachment
-until a valid IDR. The parser never decodes pixels.
-
-The AVC sample also carries decode time equal to presentation time for
-this no-reordering stream. Its format description persists until the
-parameter sets change. The timing, reference tracking and wire dictionary
-tests run with `cargo test --locked` in `runtime/ikernel`. The host run
-passed 450 tests with five ignored. The Android arm64 build passed.
-
-### Second retest and recovery
-
-With the reference information, the S24 Ultra delivered 128 pictures
-in the first connection before writes stalled. On reconnect, bytes kept
-moving and the TV showed Control Center. The owner saw severe block
-corruption. During motion, one interval had 50 encodes and 25 encoder
-drops. A subsequent inter picture can depend on a picture the receiver
-never got. An empty [TCP queue](media-waits.md#airplay-tcp-queues) alone
-does not establish usable mirroring.
-
-For AVC, a valid per-frame `SetDPB` dictionary requests recovery from
-an older reference set. MediaCodec cannot reload those pictures. The
-bridge requests an IDR, coalesces outstanding restore requests until
-output and retries if the output is still predicted. A per-frame
-`AverageBitRate` can also adjust the stream within session rate limits.
-
-### Third retest and pacing
-
-After recovery was added, the owner saw a clear image with severe lag.
-The session closed with 805 delivered pictures, 450 IDRs, 448 restores
-and zero failed submissions. The virtual display still reported encoder
-drops during motion and separate sink overflows. Sending an IDR in
-response to each discarded picture can itself exceed the frame budget.
-
-The next build asks MediaCodec for CBR pacing on `airplayd` AVC streams
-with an average bitrate. A session with at least three restore requests
-in a window of 24 to 120 pictures lowers its target by a quarter, down to
-one quarter of the guest rate or the encoder minimum. Each clean window
-of 120 pictures regains one sixteenth of the guest rate. The controller
-obeys lower guest limits immediately. It skips explicit constant bitrate,
-all-intra, HEVC and other senders. The vendor can fall back to VBR.
-The regression test is `mirror_rate_backs_off_on_repeated_restores_and_recovers_gradually`.
-The build booted on the S24 Ultra and ran Safari. Its effect on mirroring
-latency still needs a receiver test.
-
-For rollback use the matching pre-test iKernel and encoder from
-`phone ikernel backup`. Keep the active image and guest data intact.
+Repeated large IDRs can consume the frame budget. For `airplayd`
+`avc1` average-rate streams, request CBR with optional vendor VBR
+fallback. Three restores within 24–120 pictures reduce the current
+limit by 25%, bounded below by one quarter of guest target or 64 kbit/s,
+never exceeding the target. Each clean 120-picture window regains
+1/16 of target. Honor lower guest limits immediately. Exclude explicit
+CBR, all-intra, HEVC and other senders. The adaptive build ran Safari.
+Receiver latency remains unmeasured.
 
 ### Receiver reports of missing slices
 
-[iDroid's mirroring change](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1)
-identifies a second kind of recovery request. When a receiver loses part
-of a picture, `avconferenced` can send the first macroblock of each slice
-it kept in `EncoderFirstMbInRecvSlices`. Even an empty list is a request.
-OneiOS previously ignored the field. The older S24 Ultra recordings above
-do not identify which options the sender supplied.
-
-The [native VideoToolbox driver](../../runtime/ikernel/src/codec.rs)
-now asks the existing MediaCodec session for a whole independent picture.
-It coalesces requests while one is pending and asks again if the encoder
-returns a predicted picture. HEVC can start again at a clean random-access
-picture (CRA). AVC reference restoration still needs an IDR. The encoded
-sample determines `DependsOnOthers` and `NotSync`, so a request alone cannot
-turn a dependent picture into a sync sample. The sender can still update
-the bitrate without reopening the encoder.
-
-Host-tested only, phone not booted. Run
-`runtime/ikernel/test-host.sh codec:: -- --test-threads=4`.
-The regression failed before the fix. The new HEVC test submits six pictures
-through the guest queue and a mock codec socket. It checks a live bitrate
-change, an ignored request, a successful retry, another loss and a return
-to normal inter frames. The host receives the correct luma and interleaved
-chroma bytes from a padded video-range red surface. The separate AVC test
-still exercises BGRA conversion, format changes and completion. These tests
-do not establish that an AirPlay receiver plays the stream or that ReplayKit
-saves a playable recording.
+In [iDroid's mirroring change](https://github.com/tiann/iDroid/commit/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1), `avconferenced` reports retained
+first macroblocks via `EncoderFirstMbInRecvSlices`. Even an empty
+list requests recovery. Request a whole independent picture, coalesce
+until output and retry predicted output. HEVC accepts CRA while AVC
+reference restoration needs IDR. Set `DependsOnOthers` and `NotSync`
+from the packet itself. Earlier recordings omit sender options.
 
 ### Negotiated HEVC frames
 
-[iDroid's receiver notes](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/airplay/README.md)
-also describe a cause of black video. If the two ends negotiate features,
-the receiver reads and removes the final byte as field flags. Omitting it
-can cost the picture its last byte.
+As described in [iDroid's receiver notes](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/airplay/README.md), a negotiated receiver
+strips the last byte as flags. Omitting it truncates the picture.
+When HEVC is available advertise
+`com.apple.videotoolbox.videoencoder.hevc` to `/usr/libexec/avconferenced`.
+A nonempty `NegotiationDetails` feature list enables one zero byte
+(no extra fields). Empty string, `FLS` alone or non-string clears it.
 
-When the host offers HEVC, the native bridge advertises that encoder to
-`/usr/libexec/avconferenced` under the identifier VideoProcessing requests.
-This client can set `NegotiationDetails` on its HEVC session. An empty
-string, `FLS` alone or a non-string clears the flags. A nonempty feature
-list enables a zero flags byte, meaning no additional fields. Each submitted
-frame keeps the setting it had at submission. Only the last NAL unit gains
-the byte, and both its length and the sample size include it.
-
-The same host test runs a common six-picture sequence through the AVConference
-and ReplayKit client paths. It checks the advertised identifiers, property
-updates, a two-slice picture, the end of negotiation and the original
-ReplayKit bytes. HEIC tiles, AVC sessions and clients outside AVConference
-retain their existing framing. Host-tested only, phone not booted.
+Snapshot this state at submission. Append only to the last NAL and
+include it in NAL and sample lengths. Keep ReplayKit, HEIC tiles,
+AVC and other clients' framing unchanged.
 
 ### Screen rate and keyframes
 
-The [iDroid screen sender](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/camera/encoder.m)
-starts at 60 fps and 10 Mbit/s. A host regression reproduced both
-properties reading back as zero on OneiOS. The helper then chose its own
-30 fps rate and a periodic keyframe every two seconds.
+Match the [iDroid screen sender](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/guest/camera/encoder.m) defaults of 60 fps and 10 Mbit/s.
+Previously zero readback triggered helper defaults of 30 fps and
+two-second keyframes. Preserve the last usable rate on invalid input.
+Respect explicit bitrate changes and caps.
 
-AVConference HEVC now reads and opens at the screen rate until the sender
-provides its own. Zero or invalid fps leaves the last usable rate in place.
-The live bitrate still follows guest changes and the tighter data rate cap.
-The [Android encoder](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/VideoEncoderLink.java)
-requests CBR and no B frames. The native bridge uses the same requests.
-For video-range NV12 and HD BGRA converted to NV12, it asks for BT.709 SDR,
-zero encoder latency, real-time codec priority and a
-[negative keyframe interval](https://developer.android.com/reference/android/media/MediaFormat#KEY_I_FRAME_INTERVAL).
-This leaves refreshes to the sender. A positive guest interval is counted
-in submitted frames, including a change made after the session opened.
-Guest all-intra mode at open, P010, full-range input and SD BGRA keep
-their previous interval and color handling.
-
-If the vendor rejects CBR, the helper tries VBR with the same screen
-settings before falling back to ordinary streaming. No second device,
-codec process or per-frame format conversion was added. Host tests exercise
-the guest defaults, a two-frame interval and its removal, the two OPEN
-messages, and vendor retry parameters. The nine AVConference pictures
-and six ReplayKit pictures use a mock codec. Phone not booted.
+As in the [Android encoder](https://github.com/tiann/iDroid/blob/2ec513e1971d42efa8d1fbec820fa7d23a3f06e1/app/src/dev/idroid/panel/VideoEncoderLink.java), request CBR and no B frames. For
+video-range NV12 and HD BGRA converted to NV12, request BT.709 SDR,
+zero latency, real-time priority and a [negative keyframe interval](https://developer.android.com/reference/android/media/MediaFormat#KEY_I_FRAME_INTERVAL).
+Count positive guest intervals in submitted frames, including live
+updates. All-intra at open, P010, full-range input and SD BGRA retain
+their original interval and color treatment. Retry refused CBR with
+VBR at the same settings before ordinary streaming fallback.
 
 ### HEVC format descriptions
 
-The native encoder advertised 8-bit luma and chroma even when the coded
-picture was Main 10. A host test using an x265 stream reproduced
-`f8 f8` at offsets 17 and 18 in `hvcC` where the file used `fa fa`.
-The old phone logs do not establish whether this affected a receiver.
+An x265 Main 10 fixture exposed `f8 f8` at `hvcC` offsets 17–18
+instead of `fa fa`. Read coded chroma format, both depths, temporal
+layers and nesting from the SPS, including vendor 8-bit output from
+P010. AVC and HEVC share a bounded reader skipping emulation prevention
+bytes. Reject incomplete headers and sets exceeding their length field.
 
-The guest now reads the HEVC sequence parameter set from the encoder
-when creating a format description. It preserves the coded chroma format,
-both bit depths, temporal layer count and nesting flag. This also handles
-a P010 session that the vendor actually encoded in 8 bits. AVC and HEVC
-share a bounded header reader that skips emulation prevention bytes.
-An incomplete header or a parameter set too large for its length field
-fails the description instead of sending a malformed sample.
+## Host validation
 
-Run `runtime/ikernel/test-host.sh -- codec::`. The mock encoder uses the
-parameter sets from 128×128 Main and 96×96 Main 10 test streams. The tests
-compare the entire description in the guest replies with the corresponding
-records from [FFmpeg](https://ffmpeg.org/doxygen/trunk/hevc_8c_source.html).
-Two additional 192×108 streams exercised cropping. With the rebuilt
-records in all four MP4s, FFmpeg decoded all 24 frames with the same pixel
-hashes as the source streams. These synthetic videos test the format
-description only. No vendor encoder or receiver was involved.
+Use the [runtime prerequisites](../build/runtime.md).
+
+```sh
+bash runtime/ikernel/test-host.sh codec:: -- --test-threads=4
+(cd runtime && cargo test --locked -p xnuhost --lib ikernel_host::codec_link)
+(cd runtime && cargo test --locked -p oneencoder)
+```
+
+- Initial suites passed 259 iKernel, 11 link and 60 encoder tests.
+  Later AVC timing, reference and dictionary coverage passed 450 with
+  five ignored. `mirror_rate_backs_off_on_repeated_restores_and_recovers_gradually`
+  checks pacing.
+- Mock HEVC covers padded red luma/chroma, loss, ignored request,
+  successful retry, inter frames, two slices, negotiation, live rate
+  and interval changes. Later fixtures used nine AVConference and six
+  ReplayKit pictures, both OPEN messages and vendor fallback. AVC
+  covers BGRA, format changes and completion.
+- Compare complete descriptions with [FFmpeg](https://ffmpeg.org/doxygen/trunk/hevc_8c_source.html) for 128×128 Main and
+  96×96 Main 10. Two 192×108 streams added cropping. All 24 decoded
+  frames across four rebuilt MP4s preserved pixel hashes. No vendor
+  encoder or receiver participated in these fixtures.
 
 ## Phone verification
 
-Stage the rebuilt native runtime with matching `bin/ikernel`,
-`bin/xnuhost` and `bin/oneios-encoder`. No guest image change is required.
-Start Screen Mirroring to a real receiver with unprotected content, move
-through several screens, stop, reconnect, and verify the return to One UI.
-Collect the host and guest logs for the same session.
-
-- Look for `codec: session N open: encode` at the negotiated dimensions
-  and `requested ... bps=... fps=... gop=...`. Zero rates or `None`
-  mean helper defaults. `gop=Some(4294967294)` identifies sender-timed
-  HEVC mirroring. These are requests, not proof of vendor acceptance.
-- Compare `closed: encode ... fed ..., coded ..., sync requests ..., bitrate changes ...`
-  with `ikernel: codec: encode session N closed: delivered ..., IDR ..., failed ...`.
-  Coded packets can include parameter sets. Delivered counts guest-acknowledged
-  samples. IDR counts acknowledged H.264 type 5 or HEVC type 19/20 pictures.
-  Expect sustained delivery, at least one IDR, and zero failures.
-- Verify moving video and recovery on the receiver. A warm-up, an open
-  session, or a sync request alone cannot prove playback.
-- Separately record a moving screen with distinct red and blue regions.
-  Stop recording, open the result in Photos and check color, duration,
-  motion and audio. Repeat with microphone input enabled and disabled.
+1. For authorized runtime changes [back up and update matching components](../build/v54.md#update-a-stopped-native-v54-root)
+   (iKernel, xnuhost, oneios-encoder). Restore the saved versions together
+   on regression. Keep image and guest data.
+2. Mirror unprotected content to an authorized receiver. Collect
+   [matching host and guest logs](native-pull-log.md). Verify
+   `codec: session N open: encode` at negotiated dimensions. Zero
+   rates or `None` select defaults. `gop=Some(4294967294)` identifies
+   sender-timed HEVC.
+3. Compare fed, coded, sync requests and bitrate changes with delivered,
+   IDR and failed counts. Session summaries use the reserved log
+   descriptor even with redirected stderr. Coded includes parameter sets.
+   Require sustained acknowledged samples, at least one H.264 type 5
+   or HEVC type 19/20 IDR and zero failures.
+4. Verify motion, recovery, stop, reconnect and return to One UI.
+   Separately record moving red and blue regions in ReplayKit. Check
+   color, duration, motion and audio in Photos with microphone input
+   enabled and disabled.

@@ -1,63 +1,36 @@
-# AirPlay route change and pending workloop requests
+# AirPlay route changes and pending workloop requests
 
-The S24 Ultra native trace on 2026-12-16 and the corresponding host log show
-the following sequence in UTC. The trace came from the iKernel root and used
-the matching 24C69 shared cache. The hosted Data image covered another run.
+A stale dispatch owner can prevent thread activation and stall recovery.
+[The event queue](../../runtime/ikernel/src/kevent.rs) samples owner discovery and masked comparison
+together. Clear a discovered owner only on matching-address unlock.
+For a pending request without another change, the watchdog rechecks
+the word. Failed copies, stale requests, other addresses, explicit
+owners and live locks cannot trigger recovery. Request a worker
+after two stalled passes. Preserve CoreMedia's 100 s watchdog.
 
-- At 11:08:02.475, `mediaplaybackd` (239) started resynchronization for
-  `LatencyChanged`. Its audio queue stopped with last consumed PTS 47.974.
-  Following disposal and a client flush, at 11:08:02.527 the render synchronizer
-  entered its low-level rate-zero operation. The usual audio renderer rate
-  change for that player is missing.
-- At 11:09:25 the service processed another synchronizer's requests. At
-  11:09:42 the original service terminated on CoreMedia's 100-second
-  `samplebufferrendersynchronizer.xpc` watchdog for opcode `stra`
-  (SetRateAndAnchorTime) from WebKit GPU 267. PID 328 started a new listener.
-- At termination the host snapshot showed one enabled active event in
-  that process. Workloop 145 had a pending thread request with flags
-  `0x191`, zero deliveries, no requested worker and no servicer. Its cached
-  owner was serving workloop 225, where another thread was waiting.
-  The snapshot lacks the live dispatch lock word. It cannot confirm that
-  this owner had unlocked the queue or identify the queue as the renderer.
+## S24 Ultra native 24C69
 
-## Correction
+Use the [native log and matching cache](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/airplay-workloop.md), separate from
+the hosted Data image. Times are UTC on 16 December 2026.
 
-[The event queue](../../runtime/ikernel/src/kevent.rs) used to keep a
-discovered owner even after the same dispatch state word showed an unlocked
-queue. That prevented both activation and the existing stalled-workloop retry.
-Owner discovery and the change's masked comparison now use one sample.
-An unlocked word releases the recorded owner only when the address matches.
-If there is no further change, the existing watchdog checks that word on
-a pending thread request. A failed copy, stale request, other state word,
-explicit owner or live lock cannot trigger this recovery. The usual retry
-still requires two passes. CoreMedia's timeout is unchanged.
+| Time | Evidence |
+| --- | --- |
+| 11:08:02.475 | `mediaplaybackd` 239 resynchronized for `LatencyChanged` at PTS 47.974. After disposal and flush it entered rate zero at .527 without the usual renderer change. |
+| 11:09:25–42 | Another synchronizer progressed. WebKit GPU 267's `stra` (SetRateAndAnchorTime) hit the `samplebufferrendersynchronizer.xpc` watchdog. PID 328 replaced the listener. |
+| 11:28:47–11:30:27 | After the fix, TV connection again stalled at rate zero and `stra` timed out. The replacement timed out on renderer creation (`crea`) 100 s later. |
+
+At first termination workloop 145 had the one active enabled event,
+flags 0x191, no delivery, worker request or servicer. Its cached owner
+served workloop 225 with another thread waiting. No live lock word or
+renderer identity was available. The retest had no active undelivered
+knote. [Thread stacks](media-waits.md#playback-and-clock-thread-stacks)
+later showed a [clock service startup wait](boot42-clock.md#native-24c69-clock-daemon).
 
 ## Validation
 
-Run the event queue tests on Linux with self-process memory reads and
-loopback sockets available.
-
-```sh
-cd runtime/ikernel
-cargo fmt --all --check
-cargo test --locked kevent::tests
-```
-
-The host run passed 28 tests with one ignored. The regression exercises the
-pending request through a lock handoff and a stale state, then verifies one
-delivery after the matching unlock without another change. The baseline
-phone trace predates the fix. To verify on a receiver, use the
-[native log](native-pull-log.md) and confirm the same service completes
-the rate change, stays alive past 100 seconds and continues through a new
-track. Check playback on the receiver itself.
-
-### First retest on 24C69
-
-The same timeout recurred on the S24 Ultra after the workloop fix.
-At 11:28:47 UTC the TV accepted the connection, but the synchronizer
-stalled at rate zero. The original media daemon terminated at 11:30:27
-on `stra`. Its replacement terminated 100 seconds later while creating
-an audio renderer (`crea`). The first watchdog snapshot had no active
-undelivered knote. Workloop recovery alone does not resolve this stall.
-The [playback and clock thread stacks](media-waits.md#playback-and-clock-thread-stacks)
-later identified a [clock service startup wait](boot42-clock.md#native-24c69-clock-daemon).
+On Linux with self-process reads and loopback run
+`bash runtime/ikernel/test-host.sh kevent::tests`. The original 28
+passes and one ignored test included lock handoff, stale state and one
+delivery after matching unlock without another change. Verify the same
+service completes the rate change and survives past 100 s. Check
+[audible playback through a new track](../airplay-todo.md).

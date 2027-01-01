@@ -1,26 +1,25 @@
-# G6 battery and torch
+# Native battery and torch
 
 ## Battery
 
-Ported iDroid's shared battery reading, two-second first-report wait, full-charge estimate, IOKit interest message, notifier lifetime, and fork cleanup. Compile-time checks cover the 36-byte report and 84-byte packed interest body.
-
-The IOKit owner still needs to wire `current` into the registry property overlay and `add_interest` into registration. Keep the property names and conversions from iDroid's `read_battery`. The IPC owner still needs to implement the notifier helpers called by this module.
+[battery.rs](../../runtime/ikernel/src/battery.rs) shares the first reading across
+forks, waits up to two seconds, estimates full charge and notifies IOKit listeners.
+The `IDBT` transport includes a 36-byte report. The packed interest body is 84 bytes.
+[IOKit](g6.md) calls `battery::current` for registry properties and
+`battery::add_interest` for registrations. IPC manages notifier lifetime.
 
 ## Torch
 
-Ported the shared status and command generations, host status and disconnect handling, controller ownership and release, and `/dev/idroid-torch`. Read-only and write-only opens use packet-mode pipes. Read-write opens use a credential-checked sequenced-packet socket. Readable descriptors are seeded with the current status, then use an eventfd to wake for updates. Fork cleanup retains writable descriptor identities for the guest's inherited-write and descriptor-transfer checks. Compile-time checks cover the packed 12-byte request and 16-byte status.
+[torch.rs](../../runtime/ikernel/src/torch.rs) serves `/dev/idroid-torch`. One-way
+opens use packet-mode pipes. Duplex opens use a credential-checked sequenced-packet
+socket. Readers receive initial status, then `eventfd` wakeups. The host exchanges
+12-byte `IDTR` requests and 16-byte `IDTS` statuses, with separate command and
+status generations and explicit disconnect handling.
 
-The BSD owners still need to connect the torch path, inherited-write checks, and descriptor-transfer checks. Process lifecycle needs the battery and torch fork hooks and the torch exit and reaping hooks. The hostlink owner still needs to connect the battery reports and torch status, command, and disconnect calls. Both modules depend on the shared `signals::create_host_thread` implementation.
+[BSD](g1.md) checks inherited writable handles and rejects unsafe descriptor
+transfers. Fork cleanup preserves handle identity. Process exit, reaping and
+[host-link](g5.md) owner death release the controller.
 
-## Validation
-
-```sh
-cd runtime/ikernel
-cargo fmt --all
-cargo fmt --all --check
-cargo check --target aarch64-linux-android
-```
-
-All three commands passed in a temporary snapshot of the shared crate. The snapshot let crate-wide formatting run while preserving concurrent worktree edits. Earlier Android checks had failures in shared modules that were resolved in the final snapshot.
-
-A temporary Linux harness using the real shared arena, locks and device descriptors passed battery reading and charge estimation, interest message contents, all three torch open modes, status delivery and disconnect, release on close, and inherited descriptor tracking after fork. The harness used native pthread creation and an IPC double to inspect the notification. No phone boot was performed.
+The [Linux harness](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/g6-battery-torch.md) covered charge estimation, notifications, all
+open modes, disconnect, close and inheritance. It used an IPC double and native
+pthreads. Hardware behavior needs separate evidence.

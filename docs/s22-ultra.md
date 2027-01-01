@@ -1,49 +1,33 @@
-# Galaxy S22 Ultra (Snapdragon): experimental profile
+# Galaxy S22 Ultra (Snapdragon)
 
-This profile matches **SM-S908*** only when Android reports **`b0q`** and **`SM8450`**. The Exynos S22 Ultra is not covered.
-iKernel takeover boots iOS 27.2.1 (24B156) on an SM-S908U1. No other SM-S908 variant has been tested.
-
-## Device
-
-| Part | Value |
-|------|-------|
-| Ids | SM-S908U1 / b0q / SM8450 / taro |
-| Kernel | 5.10.236-android12 (no udmabuf) |
-| GPU | Adreno 730 (chip id 0x07030001) |
-| Panel | 1440x3088@120 (also 1080x2316, 720x1544) |
-| RAM | 12 GB variant (MemTotal 11473788 kB) |
-| Watchdogs | panic_on_rcu_stall=1, softdog.soft_panic=1 |
-
-The row defaults to `panel-fallback=1440x3088@120` and `gpu=auto`. Takeover is allowed and is not the default: start it with
-`session-mode=takeover`.
+[PR #633](https://github.com/akshaynexus/OneiOS/pull/633) reports iKernel takeover on **SM-S908U1**, iOS 27.2.1 (`24B156`).
+The [profile](../profiles/host-galaxy-s22-ultra-sm8450.toml) requires `SM-S908*`,
+`b0q` and `SM8450` (`taro`). Other variants remain unverified. Exynos and the
+[S22+](s22.md) are outside this profile.
 
 ## Contributor results on SM-S908U1
 
-These observations are from [#633](https://github.com/akshaynexus/OneiOS/pull/633) before integration.
-The updated GPU patches and shared Wi-Fi backend still need a phone boot together.
+- Display, touch, Turnip Metal, HIDL supplicant Wi-Fi, Treble haptics and
+  in-place return worked before integration. Retest the updated GPU and shared Wi-Fi code together.
+- The HIDL camera opened. Photo quality, audible speaker output and Bluetooth
+  accessories were unverified despite playback and Bluetooth-ready logs.
+- Cellular, GPS, S Pen and fingerprint were untested.
 
-| Part | State |
-|------|-------|
-| Display, touch, return to One UI | Works |
-| Metal through Turnip | Works |
-| Wi-Fi | Connects, through the HIDL supplicant |
-| Haptics | Works, through the vendor's Treble service |
-| Camera | Opens through the HIDL provider. Picture quality is not assessed |
-| Speaker | The log shows playback. Not confirmed by ear |
-| Bluetooth | Reports ready. No accessory tested |
-| Cellular, GPS, S Pen, fingerprint | Not tested |
+The 12 GB phone (11,473,788 kB MemTotal) has Adreno 730 (`0x07030001`) and kernel
+`5.10.236-android12` without `udmabuf`. Watch for `panic_on_rcu_stall=1` and
+`softdog.soft_panic=1`. The 1440×3088 at 120 Hz panel also supports 1080×2316 and 720×1544.
 
 ## GPU defaults for this row
 
-These are on for the S22 Ultra only. Other devices keep their settings.
+The [runtime](../runtime/bridges/hw/host_device.rs) sets `gpu=auto` and
+`panel-fallback=1440x3088@120`. It marks takeover tested without setting a session
+mode. [iKernel uses takeover](architecture.md#session-mode-and-display-ownership).
 
-| Setting | Effect |
-|---------|--------|
-| `METAL2VULKAN_PLAIN_TEXTURES=1` | Leaves out texture tests that no binding of a draw needs |
-| `METAL2VULKAN_FETCH_ONCE=1` | Reads a pass's own colour once, not at each use |
-| `METAL2VULKAN_RASTER_ORDER=all` | Orders every pipeline of an ordered subpass |
+| Translator setting | Effect |
+| --- | --- |
+| `METAL2VULKAN_PLAIN_TEXTURES=1` | Skip tests for unused texture bindings. |
+| `METAL2VULKAN_FETCH_ONCE=1` | Fetch a pass's own color once. |
+| `METAL2VULKAN_RASTER_ORDER=all` | Order every pipeline of an ordered subpass. |
 
-Together they cut the mean GPU time of a heavy job by 6 to 8% in the Today View, while opening apps and while swiping. That was
-measured on an earlier translator version. See [gpu.md](gpu.md).
-
-See also [s22.md](s22.md) for the S22+.
+Together these reduced mean GPU time per heavy job by 6–8% in Today View, app
+launches and swipes on the earlier translator at 1440×3088. See [graphics](gpu.md).

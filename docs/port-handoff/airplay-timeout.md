@@ -1,56 +1,31 @@
 # AirPlay TCP retransmission timeout
 
-S24 Ultra, 24B156, 2026-12-14. [PR 275](https://github.com/akshaynexus/OneiOS/pull/275)
+On [S24 Ultra Boot 41](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/airplay-timeout.md#boot-41) setting a 60 s TCP timeout
+returned Darwin ENOPROTOOPT (42) twice. In 24B156, CoreUtils
+`__HTTPClientConnectHandler` calls `_SocketSetTCPTimeout`. It passes
+the same signed four-byte seconds value to two IPPROTO_TCP setters
+and returns only the second result.
 
-## Boot 41
+| Option | [Native behavior](../../runtime/ikernel/src/bsd_net.rs) |
+| --- | --- |
+| `TCP_RXT_MINIMUM_TIMEOUT` (0x215) | ENOPROTOOPT. Linux lacks a drop-time floor. Substituting a deadline could shorten the connection. |
+| `TCP_RXT_CONNDROPTIME` (0x80) | Convert to Linux `TCP_USER_TIMEOUT` milliseconds for unacknowledged data. Zero restores the default. Reject negative, short or overflowing input with EINVAL. |
 
-The first connection attempt in the private `ht-try1` log reached the HTTP client.
-At guest times 13:53:11.929 and 13:53:11.942, setting a 60-second TCP timeout
-failed with Darwin `ENOPROTOOPT` (42). These errors concern the connected socket.
-The separate PTP clock failure and successful playback need their own verification.
-
-## Cause and fix
-
-In the local 24B156 shared cache, CoreUtils `__HTTPClientConnectHandler` calls
-`_SocketSetTCPTimeout`. The helper passes the same four-byte signed integer in
-seconds to two `IPPROTO_TCP` setters. It continues past an error from the first
-and returns the result of the second. Both previously reached the unsupported
-option path in [bsd_net.rs](../../runtime/ikernel/src/bsd_net.rs).
-
-- `TCP_RXT_MINIMUM_TIMEOUT` (`0x215`) sets a lower bound on how soon an established
-  connection may be dropped. Linux has no corresponding per-socket floor. Native
-  iKernel continues to return `ENOPROTOOPT` for this request. Treating it as a
-  deadline could shorten a connection that only asked for a minimum.
-- `TCP_RXT_CONNDROPTIME` (`0x80`) limits retransmissions of unacknowledged data.
-  Native iKernel now sets Linux `TCP_USER_TIMEOUT` in milliseconds. Zero restores
-  the Linux default. Negative inputs, short setters and intervals too large for
-  the host's signed millisecond field return `EINVAL`. Reads query the socket
-  directly and return whole seconds, limited to the caller's output capacity.
-  No per-descriptor timeout cache, connect timeout or send/receive timeout is involved.
-
-The option meanings and copy lengths were checked against `tcp_ctloutput`,
-`tcp_timers`, `sooptcopyin` and `sooptcopyout` in the local hosted XNU build
-from the [pinned source](../../kernel/pins.sh). Linux controls the retransmission
-schedule, so the two kernels need not expire a connection at the same instant.
+Read the socket directly and copy whole seconds up to output capacity.
+No per-descriptor cache, connect, send or receive timeout is involved.
+Linux controls retransmission timing. For XNU semantics see
+`tcp_ctloutput`, `tcp_timers`, `sooptcopyin` and `sooptcopyout` in the
+[pinned source](../../kernel/pins.sh).
 
 ## Verification
 
-The regression test reproduced Darwin 42 for `0x80` before the fix. On connected
-IPv4 and IPv6 loopback sockets, it now checks the Linux value of 60,000 ms, guest
-readback of 60 seconds, a short read, bad inputs, reset and an update through a
-duplicated socket. The unsupported minimum leaves the default unchanged.
+Run `bash runtime/ikernel/test-host.sh airplay_tcp_drop_timeout`.
+IPv4 and IPv6 loopback tests check 60,000 ms, short and full readback,
+invalid input, reset, duplicate sockets and unchanged defaults after
+0x215. [PR 275](https://github.com/akshaynexus/OneiOS/pull/275) passed 287 host tests with three ignored and Android
+arm64 checks.
 
-```sh
-cd runtime/ikernel
-cargo fmt --all --check
-cargo check --locked --offline --target aarch64-linux-android
-cargo test --locked --offline
-cargo test --locked --offline -- --test-threads=1
-```
-
-Both host suites passed with 287 tests and three existing throughput benchmarks
-ignored. The Android arm64 check passed. This change has not been phone-booted.
-Stage the rebuilt `bin/ikernel` with the matching runtime while iOS is stopped.
-Repeat a connection and verify that HTTPClientCore proceeds past the timeout
-setup without a 60-second timeout error. Check PTP and actual playback separately.
-Keep the raw log and receiver details private.
+After an [authorized iKernel update](../build/v54.md#update-a-stopped-native-v54-root)
+check private HTTPClientCore logs for progress without the 60 s setup
+error. No phone result isolates this fix. Verify [PTP](airplay-ptp.md)
+and playback separately.

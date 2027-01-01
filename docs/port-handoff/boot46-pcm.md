@@ -1,19 +1,15 @@
-# Boot 46 local speaker timing
+# Native speaker timing and reopen checks
 
-## What the phone recorded
+## S24 Ultra Boot 46
 
-Boot 46 on SM-S928 used native 48 kHz stereo PCM, exclusive MMAP, a 96-frame
-burst, 1,920 frames of prefill and a 32 ms target. In the private
-`boot46/paused.log`, lines 460–498 place the first PCM, stream open, prefill,
-speaker index report and writer startup in that order. The surrounding host
-timestamps bound the gap from prefill to the writer message to roughly
-0.44–0.69 s. This includes `requestStart`, scheduling and the policy call.
-Those calls have no individual timings. At 10 s the ring had peaked at 917 ms
-and already drained (line 584).
+[The original log](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/boot46-pcm.md#what-the-phone-recorded) shows 48 kHz
+stereo PCM, exclusive MMAP, 96-frame bursts, 1,920 prefill frames and a
+32 ms target. Prefill to writer startup took 0.44–0.69 s including
+`requestStart`, scheduling and policy lookup. By 10 s the ring had
+peaked at 917 ms and drained.
 
-During playback, the same log shows the following changes. The writer counts
-`played` when it takes frames from the ring, before the blocking write. The
-hardware queue is estimated separately using the AAudio timestamp.
+`played` counts frames taken before blocking writes. The AAudio timestamp
+estimates the hardware queue separately.
 
 | Speaker time | Lines | Input frames in interval | Frames taken | Ring at end | AAudio queue at end | New underruns |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -22,66 +18,37 @@ hardware queue is estimated separately using the AAudio timestamp.
 | 150–160 s | 1198–1244 | 480,256 | 477,120 | 242 ms | 42 ms | 0 |
 | 160–170 s | 1244–1302 | 480,256 | 480,000 | 247 ms | 41 ms | 0 |
 
-At 180 s the ring held 12,960 frames (270 ms). By 220 s all 7,995,904 input
-frames had left the ring. There were five cumulative helper underruns, zero
-reported AAudio xruns, zero overflows, drops, slips or silence cuts. The
-ten-second summaries cannot distinguish scheduling gaps from time spent in
-AAudio. They cannot establish audible output or explain an AirPlay receiver
-timeout. No stream reopen appears in this interval.
+At 180 s the ring held 12,960 frames (270 ms). All 7,995,904 frames
+drained by 220 s with five total underruns, zero xruns, overflows, drops,
+slips or silence cuts and no reopen. These intervals cannot separate
+AAudio waits from scheduling or explain sustained queue growth.
 
-## Fixes and limits
+## Startup and recovery
 
-- **Startup and route changes.** The read-only Android speaker index and
-  maximum used to block the helper's receive loop after AAudio start and
-  before spawning the writer. The native writer now starts independently.
-  A single outstanding report per helper may run across reopens. It holds
-  only the audio API and never writes a volume or keeps a stream or socket
-  alive. A late or absent index report does not prevent playback or shutdown.
-  Hosted volume setup and restoration are unchanged.
-- **Recovery.** If the speaker writer requested reconnect or mixer fallback
-  while the receive loop was waiting for messages, a guest START reusing the
-  lingering stream could erase the request after the writer had exited.
-  START now preserves the request until teardown joins the writer. The
-  existing recovery path handles outstanding frames.
-- **Scope.** Both defects reproduced on the host. Neither explains the
-  continuing queue growth on an already open stream. No change to gain,
-  sample rate, channel order, queue trimming, AAudio clock, thermal policy
-  or scheduler settings was made.
+The [original host regressions](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/boot46-pcm.md#verification) isolated two
+failures. In `native_passthrough_while_volume_query_waits`, a blocked
+read-only volume report held back all 512 stereo frames. Running it independently delivered every sample and allowed
+shutdown before reply. [Current takeover policy](boot39-audio.md)
+supersedes that report. Speaker open runs on a worker with bounded
+receive-loop wait and retries for unavailable services.
+
+Guest START on a lingering stream could also erase a reconnect or
+mixer fallback after writer exit. Retain the request until teardown
+joins the writer. `guest_start_cannot_cancel_a_pending_speaker_reopen`
+covers both modes and normal START. The original host run passed 29 tests
+and the Android ARM64 release build.
 
 ## Verification
 
-Run from `runtime/` with NDK r28c configured for the Android build.
+[Boot 47](boot45-playback.md#boot-47-on-the-s24-ultra) played both local
+tracks with distinct channel samples. All 8,636,928 frames drained,
+six underruns, zero xruns, drops, slips or trims. The ring still reached
+164 ms. No reconnect occurred.
 
-```sh
-cargo test --offline --locked -p onebridges --lib audio:: -- --test-threads=1
-cargo clippy --offline --locked -p onebridges --lib --tests -- -D warnings
-cargo fmt --all --check
-CARGO_TARGET_DIR=target/android cargo build --offline --locked --release --target aarch64-linux-android -p onebridges --bin oneios-audio
-```
-
-The final host run passed all 29 matching tests, including three call audio
-tests. Strict Clippy, formatting and the Android ARM64 release build passed.
-
-`native_passthrough_while_volume_query_waits` holds the policy reply open.
-Before the fix the fake server received zero of 512 stereo frames during
-that wait. Afterward it received all 512 samples per channel in order and
-the helper could shut down before the reply. The fake policy saw no write.
-`guest_start_cannot_cancel_a_pending_speaker_reopen` reproduced a lost
-reconnect request and now checks both recovery modes and a normal START.
-
-**Phone-tested on Boot 47.** Both local YouTube Music tracks advanced.
-At the pause, all 8,636,928 input frames had left the ring. The helper
-reported six cumulative underruns, zero AAudio xruns and zero dropped,
-slipped or trimmed frames. The channels had distinct samples. The ring
-still reached 164 ms. No actual reconnect was required in that interval.
-Hardware separation, stall recovery and remote playback need independent
-checks.
-
-To repeat, stage the rebuilt `bin/oneios-audio` in the matching
-runtime. No image change is required. Check the first audible sound, then
-pause, switch routes and resume. Compare `speaker running` input and played
-deltas, ring levels, AAudio queue, xruns, underruns and dropped frames.
-After an actual disconnect or stall, confirm a new speaker open and that
-played frames advance again. Verify both channels, unchanged One UI volume,
-`slips +0/-0` and zero frames of silence cut. Check streamed playback and
-receiver progress independently.
+After [helper validation](boot39-audio.md#verification), check first
+sound, pause, switch routes and resume. Compare `speaker running` input
+and played deltas, ring levels, AAudio queue, underruns and xruns.
+After a real stall require a fresh open, renewed progress, unchanged
+overflow and drop counts, no `speaker packet rejected`, zero slips and
+silence cuts, then equal totals at drain. Listen for channel separation
+and verify receiver output independently.

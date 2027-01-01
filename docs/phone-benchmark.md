@@ -1,6 +1,24 @@
-# Native-display benchmarks
+# Measure display and audio performance
 
-Build `oneios-tool`. Use an explicitly selected S24 Ultra, the same native 1440 × 3120 at 120 Hz, brightness, ambient temperature, network, charging state, page and app content for each build. Start close to the same case temperature. Do not change thermal protections.
+Use the [host CLI](building.md) and an authorized rooted test phone. The
+[runner](../tools/oneios-tool/crates/oneios-phone/src/benchmark.rs) accepts
+Galaxy S24 Ultra (SM-S928, 1440 × 3120 at 120 Hz) and S25 Ultra (SM-S938, display helper).
+Select the phone explicitly. Keep logs, screenshots and account data private.
+
+## Compare two builds
+
+1. Record the engine, image and plug-in hashes, settings, display path, page and app state.
+   Change only the component under test. Match coordinates, brightness, network, charge state
+   and ambient temperature. Cool back to comparable case, SoC and battery readings.
+2. Keep thermal controls enabled. The runner rejects invalid case readings and stops outside
+   15–55 °C. `--boot` requires 15–38 °C. Independently, **battery ≥55 °C** triggers
+   [takeover return and a latched CPU cap](hardware-power.md#takeover-clock-and-return-policy).
+3. For an authorized S24 Ultra boot, [verify the installed guest](build/phone.md#boot-an-installed-system)
+   first. `--boot` calls `switch`, supports only idle and lock/wake, and requests return on exit.
+   Check `return.txt` and [One UI recovery](../oneos/recovery.md) even on failure.
+4. Other runs require a live guest in portrait. Start Safari, apps and stutter on Home.
+   Preload the Safari page. Start audio on its play control. Replace coordinates with percentages
+   from 1 to 99. Select one command per run and give it a new output directory under an existing parent.
 
 ```sh
 oneios-tool phone --serial SERIAL benchmark run out/bench-lock lock-wake --boot
@@ -8,141 +26,109 @@ oneios-tool phone --serial SERIAL benchmark run out/bench-idle idle --boot
 oneios-tool phone --serial SERIAL benchmark run out/bench-safari safari X Y
 oneios-tool phone --serial SERIAL benchmark run out/bench-apps apps X1 Y1 X2 Y2 --app-dwell-ms 4000
 oneios-tool phone --serial SERIAL benchmark run out/bench-audio audio PLAY_X PLAY_Y
+oneios-tool phone --serial SERIAL benchmark run out/bench-stutter stutter X Y
+```
+
+Stutter alternates Home flicks and app launches. Apps uses a fixed tap-to-Home dwell
+(1,500–10,000 ms, default 4,000). Match `apps-workload.txt` across runs.
+This workload cannot measure when an app becomes usable.
+
+## Interpret the report
+
+```sh
 oneios-tool phone benchmark report xnuhost.log
 oneios-tool phone benchmark report xnuhost.log scroll 120.0 180.0 apps 190.0 250.0
 ```
 
-## Apple Account rejection check
+Use non-overlapping monotonic windows. Compare confirmed KMS flips over complete reporting
+intervals on the same atomic or page-flip path. The report gives the worst window's p95
+and p99. A 120 Hz mode, static content or mixed windows cannot establish sustained 120 FPS.
+Check per-frame timestamps throughout active motion to rule out missed refreshes.
 
-On the Galaxy S24 Ultra running native iKernel with the tested iOS 27.2.1 layout,
-open Settings > Apple Account > Sign in Manually and focus the empty email
-field on the phone. The command prompts privately for a test account email,
-then uses the keyboard link and the phone's sequence timing to submit one
-generated incorrect password. Use a test account you control.
+For a regression, align `frame-gap:` runqueue samples with `display:` copy, queue and flip
+timing, GPU fences, `thermal: 30 s:` and `oneios-tool phone --serial SERIAL cpu --trace 30 --out CPU_LOG`.
+Use `frame-gap-probe=1` only for authorized diagnostic runs alongside a fix. Restore the
+prior value afterward. Keep it off or identical across comparison runs.
+
+`frame-slow:` reports the worst guest flush over 8,333 µs per window at 120 Hz, split at
+the first GPU submission. Missing submissions or fences are unknown. A nearby fence
+alone cannot establish pixel ownership or GPU duration. Slow content can exceed budget
+without skipping a panel refresh.
+
+### Compare 1080 × 2340 guest rendering on S24 Ultra
+
+Keep the panel at 1440 × 3120 and the guest at 1080 × 2340, both 120 Hz. A scaled 720p
+guest is a separate mode. Before an authorized configuration change, save `conf show`
+and `sums`. With the guest stopped, apply the same settings to both legs.
 
 ```sh
-oneios-tool phone --serial SERIAL benchmark apple-account run out/private/account-check
-# Once Settings shows its response:
+oneios-tool phone --serial SERIAL conf set display=drm width=1080 height=2340 hz=120
+oneios-tool phone --serial SERIAL conf show
+```
+
+After a verified boot, confirm `KMS atomic modeset 1440x3120@120` (required by the runner)
+and the guest dimensions in `display: drm, guest frame 1080x2340 at 120 Hz`.
+Run the same Safari workload in separate baseline and candidate directories. Restore
+previous values with `conf set` or `conf unset KEY` for previously absent keys.
+
+`KMS ... by mode set` identifies legacy `SETCRTC`. Check centering and scaling separately.
+Neither `SETCRTC` nor `DIRTYFB` completion counts confirm presentations.
+[Native DMA-BUF scanout](native-supervision.md#zero-copy-dma-buf-kms-scanout) now supports
+imported buffers and `RMFB` (ioctl `0xAF`, `0xBB` is `CURSOR2`). The
+[earlier S25 capture](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/phone-benchmark.md#L97-L108)
+had zero DMA-BUF frames.
+
+## Safari background audio
+
+Use the phone speaker with Bluetooth and AirPlay disconnected. Start with owned,
+unprotected AAC or the [offline media fixture](../scripts/phone/safari-audio-control.html).
+It records playback and visibility locally. For YouTube Music, match a page, account
+and mode with background playback on stock iOS.
+
+Compare foreground, Home, Lock and wake captures. Align audible playback with WebKit
+state, media assertions and host PCM totals. Check SoC, case and battery separately.
+Missing samples, interrupted runs and host frames alone cannot prove audible playback.
+
+## Apple Account rejection check
+
+Keep this test separate from performance runs. It covers Settings on an S24 Ultra with
+native iKernel and the tested iOS 27.2.1 layout. Use only an authorized test account.
+`benchmark apple-account run` records the phone time and submits a single negative test.
+Keep the private prompt and response on the test systems. Inspect the Settings dialog.
+
+After the response, collect the saved attempt in the same session directory.
+
+```sh
 oneios-tool phone --serial SERIAL benchmark apple-account collect out/private/account-check
 ```
 
-The collector uses the saved phone UTC time and writes the Apple Account log,
-the text and JSON reports, and `xnuhost.log` in a new capture subdirectory.
-It can run during takeover or with `collect --stopped` after returning from that
-boot. If logd has yet to persist the response, collect again after it writes its
-trace. The sequence leaves the response in Settings for inspection.
+Add `--stopped` only after returning from that same boot. If logd has not persisted the
+response, collect again after the trace arrives. Each capture contains the account log,
+text and JSON reports and `xnuhost.log`. The report gives the AuthKit error chain.
+An SM-S928B capture took 8.8 s for 99 MB of traces and 47 KiB of selected text.
 
-On the Galaxy S24 Ultra (SM-S928B), an attempt-scoped export took 8.8 seconds
-after the relevant traces were available. It transferred 99 MB of native traces
-and wrote 47 KiB of selected text. The report records the AuthKit error chain
-observed in that window. Check the Settings dialog for the user-facing result.
+## Apple Music radio and streams
 
-## Apple Music radio and stream check
-
-On a live iKernel session with Apple Music open, `benchmark apple-music` runs a
-fast fix-and-verify check for Radio or catalog stream playback without pulling a
-full log archive:
+Start with Music open in a live iKernel session. Check the control positions first.
+`radio` is the default. Use `observe` without `--dismiss-alert` to avoid taps.
 
 ```sh
 oneios-tool phone --serial SERIAL benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19 --wait-secs 6
 oneios-tool phone --serial SERIAL benchmark apple-music out/bench-stream --mode stream --tap-xy 79,88.5 --wait-secs 6
 oneios-tool phone --serial SERIAL benchmark apple-music out/bench-obs --mode observe --wait-secs 4
-oneios-tool phone benchmark apple-music --analyze out/bench-radio [--json]
+oneios-tool phone benchmark apple-music --analyze out/bench-radio --json
 ```
 
-Options: `--mode radio|stream|observe` (default `radio`), `--tap-xy X,Y`
-(screen percentage; defaults `18,19` for `radio` and `79,88.5` for `stream`),
-`--dismiss-alert` (tap OK at `50,55.5` first), `--wait-secs N` (`1..=30`,
-default `4`), `--dyld-cache MAIN` (auto-detected if present), `--no-screenshots`
-(screenshots use the direct GPU framebuffer snapshot, never `--photos`), and
-`--json`.
+`--wait-secs` accepts 1–30 (default 4). `--dismiss-alert` first taps OK at 50,55.5%.
+`--dyld-cache MAIN` overrides cache detection. `--no-screenshots` skips the
+[direct GPU snapshot](phone-takeover-screenshot.md).
 
-Before tapping, the command batches the session PID, `oneios-sapd.log` and
-`xnuhost.log` byte offsets, phone UTC clock, and `sapd /health` into a single
-ADB call. After the wait window, it pulls only the newest `.tracev3` files from
-both `diagnostics/Persist` and `diagnostics/Special` and caches `uuidtext/`
-locally per live session PID under `<out_parent>/.oneios-uuidtext-cache/<pid>/`
-(symlinked into `native/db/uuidtext`), then decodes only Music, FairPlay,
-`lskd`, and audio processes since the start timestamp. It classifies
-`sapd_health`, `fairplay_mach`, `amd_headers`, `radio_get_tracks`, `lskd_drm`
-(`SIGILL` and premature `exit(...)`), and `playback_active` (excluding
-microphone-only audio lines).
+[Capture](../tools/oneios-tool/crates/oneios-phone/src/benchmark/apple_music.rs) batches
+PID, SAPD health, log offsets and phone UTC. It reads recent Persist and Special traces
+since that point, linking `native/db/uuidtext` to `<out_parent>/.oneios-uuidtext-cache/<pid>/`.
+Check `sapd_health`, `fairplay_mach`, `amd_headers`, `radio_get_tracks`, `lskd_drm`
+(`SIGILL` or early exit) and `playback_active` (excludes microphone-only activity).
 
-On the Galaxy S24 Ultra (`SM-S928B`, iKernel iOS 27.3 `24C69`), a cold run
-transferred ~90 MB in ~19 s; subsequent runs in the same boot session reused the
-cached `uuidtext/` tree and transferred ~6 MB in ~10.8 s total (including a 6 s
-playback wait). Host unit tests (`cargo test -p oneios-phone` `apple_music` and
-`pulllog::native`) cover the offline classifier and window-pull cache layout.
-
-`--boot` starts a verified staged guest for idle or lock/wake, only at 38°C case or cooler, and requests and verifies One UI restoration on exit. Runs stop above 55°C case (40°C before 2026-12-12, raised by the owner; the runtime thermal steps and CPU cap still apply). Other phases require a running guest and a known portrait initial screen: Safari and apps start on Home, and Safari must have the test page preloaded. Audio starts on the prepared Safari page. Coordinates are screen percentages. Use the actual built command; no shell wrappers.
-
-The `apps` phase waits four seconds after each tap before sending Home, instead of interrupting a slow launch at 1.5 seconds. Use `--app-dwell-ms` (1500–10000) to choose a longer dwell for slower apps or match an existing run. Keep it identical across A/B runs; the selected dwell is saved in `apps-workload.txt`. This workload does not detect when an app is ready or measure tap-to-content latency.
-
-The report uses confirmed KMS flips and reported window durations. It excludes partial windows. Its p99 is the worst included window, not pooled. Static, locked and mixed runs are not sustained-motion FPS. Proving no skipped refreshes requires per-frame active-workload timestamps. Native 120 Hz is not proof of 120 FPS.
-
-Keep raw run artifacts private. Never upload raw device logs without redaction.
-
-### Finding what made an animation slow
-
-For a short diagnostic run, set `frame-gap-probe=1` before boot (or enable it in Switches), reproduce one workload, and save the runtime log. Turn the probe off afterward. It samples host scheduling and should be off for final comparison runs unless both legs use it.
-
-- `frame-slow:` summarizes guest flush intervals over the 8,333 µs reference budget for 120 Hz. It prints the single worst interval each reporting window, split into time before first GPU submission and time from submission to the guest flush. A missing submission or fence is reported as unknown, not zero. A render fence observed inside that interval is a timing hint, not proof that it belongs to those pixels or measures GPU execution alone.
-- Pair the monotonic timestamp with nearby `frame-gap:` host runqueue and `display:` copy, queue, and confirmed KMS flip statistics. An over-budget guest flush can be caused by intentionally slower content; it is not itself a missed panel refresh. Diagnose during a known active scroll or animation, not at idle.
-
-## S24 Ultra: 1080×2340 guest render at 120 Hz
-
-This is a separate comparison from the generic native 1440×3120 protocol above. Keep the **guest framebuffer at
-1080×2340 and the S24 Ultra panel in its native 1440×3120 mode at 120 Hz in both baseline and candidate runs**. This
-measures the requested 1080×2340 guest render; a 720p guest image stretched to fill the screen is a separate, opt-in
-performance mode and is not a resolution fix or a passing result for this comparison.
-
-DMA-BUF scanout is outside this change. The current `display=drm` path copies guest pixels into panel-sized DRM dumb
-buffers; `runtime/xnuhost/src/display.rs` has no imported DMA-BUF scanout or RMFB ioctl path. The S25 capture with zero
-DMA-BUF frames therefore does not validate such a path. Keep any DMA-BUF scanout implementation separate until a
-compatible device reports successful scanned-out frames. If that code is added later, DRM's RMFB ioctl number is
-`0xAF`; `0xBB` is CURSOR2.
-
-Use DRM for both runs when evaluating the KMS `SETCRTC` fallback. Hold the display backend and selected presentation
-path (`atomic`, `PAGE_FLIP`, or `SETCRTC`) constant; if the selected path differs, the runs do not isolate the candidate
-change. Keep the image and guest plug-in hashes the same; the candidate runtime should be the only changed component.
-Keep the app, preloaded page, scroll sequence and coordinates, brightness, network state, unplugged charging state,
-ambient temperature, and thermal configuration identical. Start each run at comparable case, SoC, and battery
-temperatures, and allow the phone to cool back to those temperatures between runs. Do not disable or change thermal
-protections. The existing benchmark guard starts `--boot` runs only at 38°C case temperature or cooler and stops runs
-above 55°C (40°C before 2026-12-12).
-
-The session config keys `width`, `height`, `hz`, and `display` are accepted by `phone conf set`. For this comparison,
-the intended values are `display=drm width=1080 height=2340 hz=120`; apply the same values for baseline and candidate.
-For example, the documented command shape is:
-
-```sh
-oneios-tool phone --serial SERIAL conf set display=drm width=1080 height=2340 hz=120
-oneios-tool phone --serial SERIAL conf show
-oneios-tool phone --serial SERIAL sums
-oneios-tool phone --serial SERIAL benchmark run out/s24-1080-baseline safari X Y
-oneios-tool phone --serial SERIAL log --save out/s24-1080-baseline/xnuhost.log
-oneios-tool phone benchmark report out/s24-1080-baseline/xnuhost.log
-oneios-tool phone --serial SERIAL benchmark run out/s24-1080-candidate safari X Y
-oneios-tool phone --serial SERIAL log --save out/s24-1080-candidate/xnuhost.log
-oneios-tool phone benchmark report out/s24-1080-candidate/xnuhost.log
-```
-
-Use the same Safari page and coordinates for both active-scroll runs. Record the actual modes and selected paths, not
-just the requested config: `xnuhost.log` must report `display: KMS 1440x3120@120` and `display: drm, guest frame
-1080x2340 at 120 Hz`. The periodic `display: 10 s: KMS ... by mode set` line identifies the legacy `SETCRTC` path.
-`SETCRTC` and `DIRTYFB` have no confirmed flip count, so their `completed` counters are not proof of panel presentations
-and the benchmark report cannot establish their FPS. For a presentation-rate A/B, use the same DRM path with flip events
-or signalled out-fences in both runs; evaluate the `SETCRTC` centering/scaling fallback separately and do not infer its
-FPS from the mode-set counters. The benchmark report excludes partial windows. The panel's 120 Hz mode and the guest's
-configured 120 Hz are not by themselves proof of 120 presented frames per second. Compare active-workload frame timing,
-CPU traces (`oneios-tool phone cpu --trace 30 --out ...`), GPU/fence timing, and `thermal: 30 s:` SoC, case, and
-battery readings across the matched runs.
-
-No benchmark was run for this update: `adb devices -l` listed no connected phone, and the prescribed build host
-(`ssh -o BatchMode=yes -o ConnectTimeout=7 akshay@100.76.16.53 exit`) timed out.
-
-## Safari background audio
-
-Use the phone speaker, disconnect AirPlay and Bluetooth, and use the same page and account as on stock iOS. Test owned/unprotected AAC or the included `scripts/phone/safari-audio-control.html` fixture before YouTube Music. The fixture uses a standard media element, makes no network requests and logs play/pause and visibility locally. For YouTube Music use an account and playback mode that support background playback on stock iOS.
-
-Test foreground, Home and Lock separately. Compare timestamps, audibility, WebKit playback state, media assertions and host PCM totals; host frames alone do not prove the audio was audible. Compare case, SoC and battery readings separately. A stopped run or missing measurement is not a pass.
+SM-S928B on iKernel 24C69 transferred about 90 MB in 19 s cold and 6 MB in 10.8 s
+with cached UUID text, including a 6 s playback wait. Host tests `apple_music` and
+`pulllog::native` in `oneios-phone` cover classification and cache layout.

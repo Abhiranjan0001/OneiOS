@@ -1,25 +1,46 @@
-# External references: kernels and drivers that fit OneiOS's hardware
+# External references
 
-Survey date: 2026-11-10. Owner of this file: the references agent. Fetch the pinned repos with
-`scripts/setup/get-references.sh` (`-l` lists them and their state; `external/` is git-ignored).
+[Port credits](../CREDITS.md) · [Graphics engines](gpu-paths.md) · [Hardware](hardware.md) · [Licenses](#5-licences-and-rules)
 
-Scope: the Galaxy S24 Ultra (SM8650 "pineapple", Cortex-X4/A720/A520 with PAC, Adreno 750, GKI 6.1) running
-iOS 27.0.1 (iPhone18,2, 24A446) under xnuhost. xnuhost is a process on One UI's kernel that gives XNU a
-virtio-mmio board, so the "drivers that fit" are of two kinds: the **guest drivers** in the kernel collection
-(they speak virtio) and the **host side** in xnuhost (it turns virtio into `/dev/kgsl-3d0`, SurfaceFlinger, evdev,
-AAudio and sockets). Bare-metal drivers (GMU, SMMU, UFS, DSI, Wi-Fi radios) are not needed: Linux keeps the hardware.
+## Find the active revision
 
-Marks: **[F]** read in the named repo at the pinned commit. **[I]** this survey's inference. **[U]** unknown until
-tried on the phone. Nothing here was run on the S24 Ultra; states are what each repo's own records say.
+| Source of truth | Scope |
+| --- | --- |
+| [Kernel pins](../kernel/pins.sh) | XNU `ac9718f` (`xnu-12377.121.6`), the four source repositories, Linux toolchain pins and the AppleKeyStoreState override |
+| [Reference tables](../scripts/setup/get-references.sh) | Main build inputs and research checkouts under `external/`. Extra entries are optional. |
+| [Submodules](../.gitmodules) and `git ls-files --stage` | `app` (akshaynexus/OneOS `f09d403`), `userland/OneInstaller` (denis0001-dev/OneInstaller `30a127f`), [iDroid](#native-runtime-reference-pin), [AppleAuthStore and iOSStore](#account-and-store-sources) |
+| [Guest builders](build/guest.md), [iKernel](#native-runtime-reference-pin) and [Gunyah](../tools/oneios-tool/crates/oneios-tool/src/build_gunyah/mod.rs) | Backend-specific pins. Gunyah uses separate crosvm `da64725`, virglrenderer `b6c49d3`, virtio-media `3fe8fb5` and host-module revisions. |
 
-## 1. The finding that changes the plan
+Use the reference script for sources and `oneios-tool build fetch PROFILE` for image inputs.
 
-One published stack already runs **iPadOS 27.0.1 with Metal on an SM8650 / Adreno 750 phone**: Droid-VM's
-guest, on a OnePlus Pad Pro ("5567", OPD2404, kernel 6.1.118, KGSL chip `0x43051401`, gpu id 6770) [F]
-(`droidvm-meta-repo/PROGRESS.md`: 2026-11-04 "iPadOS 27 on 5567 (8 Gen 3, Adreno 750): Metal, hardware decode
-and encode work"; 2026-11-08 "MetalCheck 41/41, GFXBench completes, UI and blur correct";
-`plans/IOS_DRM2KGSL_MIGRATION.md` section 0). Same SoC, same GPU, same kernel generation and the same 24A446
-build as ours. Its GPU path is:
+1. From a Git checkout, run `scripts/setup/get-references.sh -l` to compare pins.
+2. Fetch missing entries by name (`scripts/setup/get-references.sh XnuPrelink`),
+   without arguments for the main table or with `-a` for both tables.
+3. Recheck with `-l`. Existing directories stay untouched. For `differs`,
+   preserve local work and fetch into an empty `REF_DIR`. The script also
+   verifies the KB fixture commit and blob in existing directories.
+
+## Apple Music compatibility
+
+- [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) reports Apple Music via MusicBridge (EME)
+  on macOS 27.3, Xiaomi Pad 6S Pro 12.4 (SM8550). It lists native FairPlay separately.
+- [cheditx/apple-music-rust](https://github.com/cheditx/apple-music-rust) covers Apple Music, FairPlay and SAP in Rust.
+
+## Kernel and driver survey
+
+The [November 10, 2026 survey](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/references.md#kernel-and-driver-survey)
+targeted hosted XNU on Galaxy S24 Ultra (SM8650 “pineapple”, Cortex-X4/A720/A520
+with PAC, Adreno 750, GKI 6.1), iPhone18,2 iOS 27.0.1 `24A446`.
+Linux owns GMU, SMMU, UFS, DSI and radios. The guest uses virtio-mmio to
+reach KGSL, SurfaceFlinger, evdev, AAudio and sockets through xnuhost.
+
+## 1. Why hosted XNU uses virtio-gpu
+
+Droid-VM ran iPadOS 27.0.1 `24A446` on a OnePlus Pad Pro (“5567”, OPD2404,
+6.1.118, KGSL `0x43051401`, GPU ID 6770). Its `droidvm-meta-repo/PROGRESS.md`
+reported Metal and hardware video encode/decode on November 4, then
+MetalCheck 41/41, GFXBench completion and correct UI blur on November 8.
+`plans/IOS_DRM2KGSL_MIGRATION.md` sections 0 and M6 describe the path.
 
 ```text
  Metal app -> NativeMetal plug-in -> metal2vulkan -> Turnip (darwin backend, tu_knl_darwin_virtgpu)
@@ -29,226 +50,279 @@ build as ours. Its GPU path is:
    -> /dev/kgsl-3d0
 ```
 
-Two consequences for OneiOS:
+Droid-VM retired its `crosvm --droidvm-gpu` KGSL proxy (`0x4147`) on
+October 25. With the same MetalCheck result, GFXBench ALU 2 rose from
+about 22 to 50 fps. `UniXNU-droidvm/package/DroidVMGpu.cpp` stubs the
+hardware classes. OneiOS added the 3D transport to its former 2D device.
+[Hosted XNU](gpu-paths.md#hosted-xnu-graphics) now defaults to
+NativeAdrenoMetalV2 on Adreno. The optional [native iKernel driver](gpu-paths.md#native-ikernel-graphics)
+uses `0x4147` for a different ABI.
 
-1. **Do not build on the KGSL proxy** (`crosvm --droidvm-gpu`, NativeAdreno's own 0x4147 user client). Droid-VM
-   retired it on 2026-10-25: `UniXNU-droidvm/package/DroidVMGpu.cpp` says the proxy "is gone", and the virtio-gpu
-   path measured about twice its speed (GFXBench ALU 2: about 50 fps against about 22) with the same 41/41
-   MetalCheck [F] (`IOS_DRM2KGSL_MIGRATION.md`, M6). NativeAdreno's hardware classes are stubs in that guest.
-2. **xnuhost's virtio-gpu device needs the 3D half**, and the host half already exists as one MIT file.
-   xnuhost's device (then `virtio_gpu.c`) was 2D only on 2026-11-10 and said Metal "goes another way" (since then the 3D half is in: `runtime/xnuhost/src/virtio_gpu.rs` and `src/gpu3d_kgsl.rs` on drm2kgsl, Rust since 2026-11-23, [gpu.md](gpu.md)); the proven way is the
-   one above. With it, the guest's GPU drivers, the plug-in and Turnip are taken unchanged.
-
-## 2. Use this for ...
+## 2. Component sources
 
 ### GPU (Metal on the Adreno 750)
 
-| Layer | Take | From (pin in `get-references.sh` unless noted) | Licence | Fit |
+| Layer | Upstream files | Pin | License | OneiOS use |
 | --- | --- | --- | --- | --- |
-| Host: KGSL | `src/drm/drm2kgsl/drm2kgsl_renderer.c` (3081 lines), `msm_kgsl.h`, with virglrenderer's `drm_context`, `drm_fence`, `msm/msm_proto.h` | `virglrenderer` 7e17c8e (Droid-VM, `wip/hackintosh`) | MIT | **Direct**: runs on SM8650 KGSL today. Link it (or the whole library with only the drm renderer) into xnuhost and feed it from the virtio-gpu device |
-| Host: device model | `devices/src/virtio/gpu/{protocol.rs,virtio_gpu.rs,boot_pool.rs}`, `rutabaga_gfx/src/virgl_renderer.rs`, `aarch64/src/fdt.rs` (the drm-host pool node) | `crosvm` f82707d | BSD-3-Clause | Reference for the device in xnuhost (`runtime/xnuhost/src/virtio_gpu.rs`; C until 2026-11-23): capset 6, `CTX_CREATE`, `RESOURCE_CREATE_BLOB` (HOST3D, HOST3D_GUEST + `CREATE_GUEST_HANDLE`), `MAP_BLOB` answered with `MAP_INFO_POOL`, `SUBMIT_3D` with ring fences |
-| Guest kernel: transport and user client | `package/DroidVMVirtioGpu.cpp`, `DroidVMVirtioGpu3D.cpp`, `DroidVMVirtioGpuDisplay.cpp`, `DroidVMGpu.cpp`; `ipados27/scripts/build-droidvm-gpu.py`, `link-droidvm-gpu-sources.py` | `UniXNU-droidvm` f9121cd (already in `kernel/pins.sh`) | BSD-2-Clause-Patent | **Direct**: unchanged if xnuhost's device behaves as crosvm's |
-| Guest kernel: accelerator | `NativeAdrenoUserClient.cpp`, `NativeAdrenoPublish.cpp`, `NativeAdrenoSubmit.cpp`, `NativeAdrenoMemory.cpp`, `NativeAdrenoAccelerator.cpp`, `DroidVMVirtgpuABI.h`, `NativeAdrenoABI.h` | `NativeAdreno` 627836d (= `drivers/Adreno740` of the kernel base 62d0b11) | MIT | **Direct** (only these files; the GMU, SMMU, ring and firmware files are sheng's hardware) |
-| Guest kernel: policy | `droidvm-gpu-sandbox-first.patch`, `droidvm-gpu-grant-apps.patch`, `droidvm-surface-gpu-wait.patch`, `droidvm-osmetaclass-adopt-superclass.patch`, `zzw-native-sandbox-grant-patterns.patch` | `UniXNU-droidvm` | BSD-2-Clause-Patent | Already in `kernel/device/patches/xnu-12377/series` |
-| User space: default hosted Metal runtime (`NativeAdrenoMetalV2`) | `objc/NativeAdrenoMetalV2`, `cpp/air-to-nir`, `cpp/pm4-a740`, `rust/metal-plan`, `rust/backend-xnu-adreno`, `rust/native-metal-v2-ffi` + `userland/metal/nativemetal/patches/` | `UniXNU-NativeMetal` `24d15979` ([UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)) | BSD-2-Clause-Patent | **Direct** standalone Metal -> Adreno 740/750 driver (`AIR -> NIR -> IR3` + PM4, zero `metal2vulkan`/Turnip/`libLLVM`). Default hosted Metal runtime for `xnuhost` via `0001-xnuhost-virtgpu-transport.patch` (`0x4149` / `drm2kgsl`); host-tested and `arm64e-apple-ios27.0` cross-built, not yet phone-booted |
-| User space: static NIR/IR3 compiler libs | `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a` | `mesa-unixnu` `85fda3b36405` ([Mesa](https://gitlab.freedesktop.org/mesa/mesa)) | MIT | Exact Mesa commit pinned by `UniXNU/NativeMetal` for `cpp/air-to-nir`; no Vulkan/Turnip runtime built |
-| User space: plug-in (fallback `rt`/`624bab3`) | `NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`, `bridge/`, `shaders/`, `tools/` | `NativeMetal` b0d6a07 (= `drivers/AdrenoMetal` of the kernel base) | MIT | **Direct** for the API; its QuartzCore and RenderBox hooks are found per shared cache, so they must be re-found in the iPhone18,2 cache (`macOS-DroidVM/docs/TODO-gpu.md`) |
+| Host: KGSL | `src/drm/drm2kgsl/drm2kgsl_renderer.c`, `msm_kgsl.h`, with virglrenderer's `drm_context`, `drm_fence`, `msm/msm_proto.h` | `virglrenderer` 7e17c8e (Droid-VM, `wip/hackintosh`) | MIT | [drm2kgsl-sys](../runtime/xnuhost/drm2kgsl/build.rs) patches copies and builds the renderer with selected virglrenderer and Mesa utilities. [Rust adapter](../runtime/xnuhost/src/gpu3d_kgsl.rs). |
+| Host: device model | `devices/src/virtio/gpu/{protocol.rs,virtio_gpu.rs,boot_pool.rs}`, `rutabaga_gfx/src/virgl_renderer.rs`, `aarch64/src/fdt.rs` (the drm-host pool node) | `crosvm` f82707d | BSD-3-Clause | [virtio_gpu.rs](../runtime/xnuhost/src/virtio_gpu.rs) follows capset 6, `CTX_CREATE`, `RESOURCE_CREATE_BLOB` (HOST3D, HOST3D_GUEST + `CREATE_GUEST_HANDLE`), `MAP_BLOB` / `MAP_INFO_POOL` and `SUBMIT_3D` ring fences. |
+| Guest kernel: transport and user client | `package/DroidVMVirtioGpu.cpp`, `DroidVMVirtioGpu3D.cpp`, `DroidVMVirtioGpuDisplay.cpp`, `DroidVMGpu.cpp`; `ipados27/scripts/build-droidvm-gpu.py`, `link-droidvm-gpu-sources.py` | `UniXNU-droidvm` f9121cd (already in `kernel/pins.sh`) | BSD-2-Clause-Patent | [The kernel builder](../tools/oneios-tool/crates/oneios-kernel/src/build_oneios_gpu.rs) adapts the transport and user client. The scripts describe the upstream build. |
+| Guest kernel: accelerator | `NativeAdrenoUserClient.cpp`, `NativeAdrenoPublish.cpp`, `NativeAdrenoSubmit.cpp`, `NativeAdrenoMemory.cpp`, `NativeAdrenoAccelerator.cpp`, `DroidVMVirtgpuABI.h`, `NativeAdrenoABI.h` | `NativeAdreno` 627836d (= `drivers/Adreno740` of the kernel base 62d0b11) | MIT | Use the virtio subset. The GMU, SMMU, ring and firmware sources target sheng. |
+| Guest kernel: policy | `droidvm-gpu-sandbox-first.patch`, `droidvm-gpu-grant-apps.patch`, `droidvm-surface-gpu-wait.patch`, `droidvm-osmetaclass-adopt-superclass.patch`, `zzw-native-sandbox-grant-patterns.patch` | `UniXNU-droidvm` | BSD-2-Clause-Patent | [Ordered patch series](../kernel/device/patches/xnu-12377/series) |
+| Hosted default (`NativeAdrenoMetalV2`) | `objc/NativeAdrenoMetalV2`, `cpp/air-to-nir`, `cpp/pm4-a740`, `rust/metal-plan`, `rust/backend-xnu-adreno`, `rust/native-metal-v2-ffi` + `userland/metal/nativemetal/patches/` | `UniXNU-NativeMetal` `24d15979` ([UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal)) | BSD-2-Clause-Patent | Standalone Adreno 740/750 AIR → NIR → IR3 + PM4 via `0001-xnuhost-virtgpu-transport.patch` (`0x4149` / drm2kgsl). No metal2vulkan, Turnip or libLLVM. The initial `arm64e-apple-ios27.0` cross-build had host tests only. |
+| Static NIR/IR3 | `libnir.a`, `libfreedreno_ir3.a`, `libir3encode.a`, `libir3decode.a`, `libisaspec.a`, `libcompiler.a`, `libfreedreno_common.a`, `libmesa_util*.a`, `libblake3.a` | `mesa-unixnu` `85fda3b36405` ([Mesa](https://gitlab.freedesktop.org/mesa/mesa)) | MIT | Static compiler dependencies of `cpp/air-to-nir`. Excludes the Vulkan driver. |
+| Plug-in (fallback `rt`/`624bab3`) | `NativeAdrenoMetalPlugin.mm`, `NativeBridgeMetalFrontend.mm`, `bridge/`, `shaders/`, `tools/` | `NativeMetal` b0d6a07 (= `drivers/AdrenoMetal` of the kernel base) | MIT | Re-identify QuartzCore and RenderBox hooks per [iPhone shared cache](gpu-metal.md#quartzcore-hook-identity). Upstream method in `macOS-DroidVM/docs/TODO-gpu.md`. |
 | Native iKernel translator | metal2vulkan `2d78d33a` | [steelbrain/metal2vulkan](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a) | GPL-2.0 / LGPL-3.0 parts | Built by `oneios-tool build ikernel gpu` from the [iDroid GPU lock and manifests](#native-runtime-reference-pin). |
-| User space: translator | metal2vulkan `624bab3` (`development`) + `patches/metal2vulkan/0001..0038` | steelbrain/metal2vulkan, patches in `Droid-VM-UniXNU` 62d0b11 (pin: `scripts/data/gpu-metal-vulkan-inputs.json`) | GPL-2.0 / LGPL-3.0 parts | Direct. In the table as `metal2vulkan` since 2026-11-11 (`userland/metal/build.sh` builds it; the shallow clone is 1.8 GB with its fixtures). Never linked into the kernel. Kept at `624bab3` on 2026-11-23: upstream `development` (`6462199fa`) replaced this runtime with a new one (`5d725aeec`), 1 of the 51 bridge patches applies there and the bridge names 47 types it has not (`docs/gpu.md` 7, "metal2vulkan's upstream"); OneiOS adds `userland/metal/m2v-spare-command-pools.patch` and `m2v-idle-memory.patch` |
-| User space: translator, the rt port | metal2vulkan `d8735b75` (`development`, 2026-12-02) + `userland/metal/rt/patches` | steelbrain/metal2vulkan (the same clone: `userland/metal/rt/build.sh source` fetches `development` and makes a worktree in `out/m2v-rt/src`) | GPL-2.0 / LGPL-3.0 parts | Direct. The port of the bridge to `metal2vulkan-runtime` 0.2 (`userland/metal/rt/README.md`, patches 0001-0038) |
-| User space: Vulkan driver | Mesa: Droid-VM/mesa `cecc0e9` (`droidvm`; the pin of `scripts/data/adreno-compiler-inputs.json`, in the table as `mesa-droidvm`; `gpu-metal-vulkan-inputs.json` names upstream `c823a83e` as the reference) + `patches/mesa/*` (the 30 that file lists: `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, `-virtgpu-resets`, `-lazy-bos`, `-bo-slot-before-reuse`, A8xx backports); built by `scripts/build-turnip-darwin.py`, plug-in by `build-adreno-metal-plugin.py`, `build-adreno-metal-bridge.py`, staged by `add-gpu-plugin-data.py` | Mesa upstream, patches in `Droid-VM-UniXNU` | MIT | Direct: A750 (`0x43051400` family) is in upstream Mesa's device table. Check that the build has the A750 fix Droid-VM carries in its phone-side Turnip (BR-only `RB_CCU` registers, 9452b5e9090: without it KGSL logs `CP: AHB bus error` every frame, `plans/ACCEPTANCE_REPORT_20260816.md`) |
-| Tests | `package/metalcheck`, `package/gfxprobe`, `package/gfxbench` | `UniXNU-droidvm` | BSD-2-Clause-Patent | The acceptance tests of docs/plan.md M5 |
+| Legacy translator | metal2vulkan `624bab3` (`development`), initial `patches/metal2vulkan/0001..0038` | steelbrain/metal2vulkan, `Droid-VM-UniXNU` 62d0b11 `scripts/data/gpu-metal-vulkan-inputs.json` | GPL-2.0 / LGPL-3.0 parts | `external/metal2vulkan` (~1.8 GB with fixtures). OneiOS adds `userland/metal/m2v-spare-command-pools.patch` and `m2v-idle-memory.patch`. |
+| `rt` translator | `metal2vulkan-runtime` 0.2, `userland/metal/rt/patches` (initially 0001–0038) | steelbrain/metal2vulkan `d8735b75` (`development`) | GPL-2.0 / LGPL-3.0 parts | `oneios-tool build guest metal-rt source` uses the same clone and a worktree in `out/m2v-rt/src`. See [rt](../userland/metal/rt/README.md). |
+| Turnip | `patches/mesa/*`, including `turnip-darwin-kmd`, `turnip-darwin-virtgpu`, `-virtgpu-resets`, `-lazy-bos`, `-bo-slot-before-reuse` and A8xx backports | [Droid-VM/mesa](https://github.com/Droid-VM/mesa) `cecc0e9` (`mesa-droidvm`, `droidvm`), `scripts/data/adreno-compiler-inputs.json`. `gpu-metal-vulkan-inputs.json` references upstream `c823a83e` and 30 patches in `Droid-VM-UniXNU`. | MIT | Mesa lists A750 (`0x43051400` family). Check for phone-side `9452b5e9090` (BR-only `RB_CCU` writes) if KGSL reports `CP: AHB bus error` each frame. See `plans/ACCEPTANCE_REPORT_20260816.md`. |
+| Tests | `package/metalcheck`, `package/gfxprobe`, `package/gfxbench` | `UniXNU-droidvm` | BSD-2-Clause-Patent | Upstream acceptance tools for Metal and GFXBench. See [hosted GPU tests](gpu-kernel.md). |
+| NativeAdreno compile checks | PM4 encoding and page-table types from the kernel base's `kits/` | [AdrenoPM4](https://github.com/UniXNU/AdrenoPM4) `282606b`, [ArmSmmu4K](https://github.com/UniXNU/ArmSmmu4K) `83969cd` | AdrenoPM4 MIT. Check ArmSmmu4K separately. | Compile [hosted GPU sources](../kernel/patches/oneios-hosted/gpu/). |
 
-What xnuhost has to supply for drm2kgsl, as crosvm does [F] (`drm2kgsl_renderer.c` header and lines 300-1020,
-2419, 2821, 2880):
+Use [oneios-tool](build/guest.md) for builds. Upstream scripts
+`scripts/build-turnip-darwin.py`, `build-adreno-metal-plugin.py`,
+`build-adreno-metal-bridge.py` and `add-gpu-plugin-data.py` document the fallback.
+After `5d725aeec` replaced the runtime, `6462199fa` lacked 47 types and accepted
+only 1 of 51 bridge patches. See [legacy and rt](gpu-metal.md#legacy-translation-and-mobile-rendering).
 
-- one KGSL **VBO** per context covering the guest's whole GPU VA range (`KGSL_MEMFLAGS_VBO`,
-  `IOCTL_KGSL_GPUMEM_BIND_RANGES`); on SM8650 the probe gets 128 GiB, cut into 64 slices of 2 GiB (one per GPU client);
-- guest pages as dma-bufs: **`/dev/udmabuf`** windows over the guest RAM memfd (sealed `F_SEAL_SHRINK`), imported
-  with `GPUOBJ_IMPORT` (`KGSL_USER_MEM_TYPE_DMABUF`); host-allocated BOs from `/dev/dma_heap/system`;
-- the guest's fence numbers passed through as KGSL timestamps (`KGSL_CONTEXT_USER_GENERATED_TS`);
-- the 8 MiB "drm-host" pool for the contexts' 16 KiB response shmems, published in the device tree as
-  `/arm-io/virtio-gpu` `drm-host-pool` (`UniXNU-droidvm/ipados27/scripts/make-droidvm-adt.py`, crosvm `--pre-alloc drm-host-mb=8`);
-- environment switches worth keeping: `DRM2KGSL_PRIORITIES=3` (render server on its own ringbuffer),
-  `DRM2KGSL_PWR_CONSTRAINT`, `NCTX_NO_WAITTS`.
+| Resource | Upstream contract in `drm2kgsl_renderer.c` (header, lines 300–1020, 2419, 2821, 2880) and crosvm |
+| --- | --- |
+| VBO per context | `KGSL_MEMFLAGS_VBO`, `IOCTL_KGSL_GPUMEM_BIND_RANGES`. Droid-VM's SM8650 returned 128 GiB in 64 client slices of 2 GiB. [Samsung needs import headroom](gpu-kernel.md#41-why-the-first-s24-ultra-import-ran-out-of-memory). |
+| DMA buffers | Seal guest RAM memfd with `F_SEAL_SHRINK`. Import `/dev/udmabuf` windows via `GPUOBJ_IMPORT` (`KGSL_USER_MEM_TYPE_DMABUF`). Host BOs use `/dev/dma_heap/system`. |
+| Fences | Guest fence numbers become `KGSL_CONTEXT_USER_GENERATED_TS` timestamps. |
+| Responses | 16 KiB per context from 8 MiB in `/arm-io/virtio-gpu` `drm-host-pool` (`UniXNU-droidvm/ipados27/scripts/make-droidvm-adt.py`, crosvm `--pre-alloc drm-host-mb=8`). |
+| Controls | `DRM2KGSL_PRIORITIES=3` (separate render-server ring), `DRM2KGSL_PWR_CONSTRAINT`, `NCTX_NO_WAITTS`. |
 
-### Frame rate and camera code taken from other ports (fix/s24-fps-heat-camera, 2026-11-25)
+### Frame rate and camera sources
 
-| Ours | Taken from | Licence of the file | What |
+| Ours | Taken from | File license | Adaptation |
 |---|---|---|---|
 | `userland/metal/DisplayLinks.inc` | [qiumochen/UniXNU-zizhan](https://github.com/qiumochen/UniXNU-zizhan) 42629e5 `userland/ui_compat18.c` `display_link_rates` (itself from hakios 7caa457) | SPDX MIT in the file (the repo's LICENSE is BSD-2-Clause-Patent) | the in-process animation manager's display links at the panel's rate; matched by part of the class name for iOS 27's AnimationKit, all three link makers hooked |
-| `userland/metal/SnapshotFormat.inc` | [rafsanbasunia/ios-garnet](https://github.com/rafsanbasunia/ios-garnet) f6276db `userland/src/inject_sb.c` `snapshot_output_format` | MIT (the HakiOS authors; `userland/src/` of its two-licence LICENSE) | SpringBoard's app snapshots JPEG or PNG, not ATX |
+| `userland/metal/SnapshotFormat.inc` | [rafsanbasunia/ios-garnet](https://github.com/rafsanbasunia/ios-garnet) f6276db `userland/src/inject_sb.c` `snapshot_output_format` | MIT (the HakiOS authors; `userland/src/` of its two-licence LICENSE) | SpringBoard saves app snapshots as JPEG or PNG instead of ATX. |
 | `userland/camera/OneiOSCaptureDevice.c` `post()` | [jesvi-eulah/Jesvi-iOS](https://github.com/jesvi-eulah/Jesvi-iOS) a13e406 `userland/src/camera_device.c` `post()` | MIT (the HakiOS authors) | the stream's Start and Stop notifications |
 
-Ideas only, no code: zizhan's ASTC on (`73df2a4`, `e3be892`; ours is the loader's `astc=` with NativeMetal's own
-layout) and its 60..120 reading of Core Animation's rates (our `sheng-vsync-min`).
+The zizhan ASTC changes (`73df2a4`, `e3be892`) and 60–120 Hz Core Animation
+interpretation informed `astc=` with NativeMetal's layout and `sheng-vsync-min`.
+No code came from those changes.
 
-### GPU (Metal on the Galaxy A56's Xclipse 540, iOS 16.5; added 2026-11-24)
+### Galaxy A56 Xclipse 540
 
-The A56 port's design and what each stage takes: [a56-gpu.md](a56-gpu.md) section 1. In short:
+[Hosted iOS 16.5](a56-gpu.md) uses an experimental Radeon path.
+Galaxy A-series iKernel remains unsupported.
 
-| Layer | Take | From (pin in `get-references.sh`) | Licence | Fit |
+| Layer | Source | Pin | License | OneiOS use |
 | --- | --- | --- | --- | --- |
-| Metal on Gallium, no Vulkan | `tools/mesa/air/` (AIR frontend, `air_metal.c`), `userland/src/redwoodmetal.m`, `metal_plugin.plist` | `Jesvi-iOS` a13e406 (main table) | MIT (outside `xnu/`; `xnu/` is APSL) | Ported onto radeonsi instead of Panfrost; its notices kept. Its CoreAnimation render server stayed off Metal (a56-gpu.md 1). No `prebuilt/`, no `.py` |
-| Host: amdgpu native context | `runtime/xnuhost/amdgpu/src/amdgpu_renderer.c`, `src/gpu3d_xclipse.c` (commit `e7d56f2`) | `OneiOS-A56` c83b9ca (main table) | MIT per file (the repository states none) | Rewritten in Rust as `runtime/xnuhost/src/gpu3d_amdgpu.rs`; nothing copied as is |
+| Metal on Gallium, no Vulkan | `tools/mesa/air/` (AIR frontend, `air_metal.c`), `userland/src/redwoodmetal.m`, `metal_plugin.plist` | `Jesvi-iOS` a13e406 (main table) | MIT (outside `xnu/`; `xnu/` is APSL) | Adapted to radeonsi from Panfrost with notices preserved. The source port kept CoreAnimation off Metal. Exclude `prebuilt/` and upstream tools. |
+| Host: amdgpu native context | `runtime/xnuhost/amdgpu/src/amdgpu_renderer.c`, `src/gpu3d_xclipse.c` (commit `e7d56f2`) | `OneiOS-A56` c83b9ca (main table) | MIT per file (the repository states none) | Rust rewrite in [gpu3d_amdgpu.rs](../runtime/xnuhost/src/gpu3d_amdgpu.rs). |
 | Guest: amdgpu virtio, radeonsi, ACO | `src/amd/common/virtio`, `src/virtio/vdrm`, `src/gallium/drivers/radeonsi`, `src/gallium/winsys/amdgpu` | `mesa-droidvm` cecc0e9 | MIT | Built for Darwin arm64 (iOS 16.5) with a Darwin vdrm backend over `DroidVMVirtgpuABI.h` |
 | Guest: libdrm for Darwin | `xf86drm.h`, `include/drm`, `amdgpu/` (the VA manager) | libdrm 2.4.133, the release Mesa's `subprojects/libdrm.wrap` pins (sha256 checked; fetched by `userland/metal-amd/build.sh`, not by `get-references.sh`) | MIT | Headers and libdrm_amdgpu built for iOS 16.5; the DRM calls are `src/oneios/oneios_drm.c` of the Mesa patches (a56-gpu.md 3) |
-| Ideas only | Panfrost on Darwin (Pixel 6a); a HakiOS XNU; a Mali driver for XNU | `pixelios-kernel` f084ce5, `pixelios-userland` d5b2079 (MIT); `hakios-xnu-kernel` 62e09f8 (no licence); `mapple_gpu_mali` f893fed (GPL-3.0) (extra table) | as said | read only; nothing of the last two goes into our files |
+| Research only | Pixel 6a Panfrost on Darwin, HakiOS XNU, Mali for XNU | [pixelios-kernel](https://github.com/PixOS-Project/pixelios-kernel) `f084ce5`, [pixelios-userland](https://github.com/PixOS-Project/pixelios-userland) `d5b2079`, `hakios-xnu-kernel` `62e09f8`, [mapple_gpu_mali](https://github.com/open-mapple/mapple_gpu_mali) `f893fed` | Pixel sources MIT. GitHub detected no HakiOS license. See row 18 for the README terms. Mali GPL-3.0. | No code copied. |
 
 ### Display
 
-| Take | From | Licence | Fit |
+| Upstream files or settings | Source | License | OneiOS use |
 | --- | --- | --- | --- |
-| `NativeLegacyDisplay.cpp`, `NativeMobileDisplay.cpp`, `NativeGOPPresenter.cpp`, `OriginalMobileFramebufferABI.h` under the original `IOMobileFramebufferLegacy`; built by `ipados27/scripts/build-droidvm-legacy-display.py` with `legacy-display-24A446.json` | `NativeMobileDisplay` ed08bd4 (fork of UniXNU/GopFramebuffer; = `drivers/GopFramebuffer` of the kernel base) | BSD-2-Clause-Patent | **Direct** |
-| `package/DroidVMVirtioGpuDisplay.cpp` (scanout client: retains each IOSurface's pages until `RESOURCE_UNREF`), `LegacyDisplayProbe.cpp` | `UniXNU-droidvm` | BSD-2-Clause-Patent | **Direct**; xnuhost's `virtio_gpu.rs` (`virtio_gpu.c` until 2026-11-23) is its device |
-| Boot arguments `offline-legacy-*`, `droidvm-display-hz=120`, `ca-triple-buffer=1`, `offline-legacy-unit-scale` | `UniXNU-droidvm/ipados27/board.toml` `[payload] kernel_args` | | Direct; the scale is the iPad's @2x rule, an iPhone18,2 wants @3x (userland's `device-iphone18,2.toml`) |
-| Host scanout without a copy: `plans/SCANOUT_INPUT_REWIRE.md`, `DISPLAY_PIPELINE_DECOUPLING.md`; the guest frame is a dma-buf the host presents | `droidvm-meta-repo` a18ec72 | GPL-2.0-or-later (docs) | Design reference for the SurfaceControl layer: with drm2kgsl the frame is already a KGSL-imported buffer, so an AHardwareBuffer/SurfaceControl present needs no CPU copy [I] |
+| `NativeLegacyDisplay.cpp`, `NativeMobileDisplay.cpp`, `NativeGOPPresenter.cpp`, `OriginalMobileFramebufferABI.h` under `IOMobileFramebufferLegacy`. Upstream `ipados27/scripts/build-droidvm-legacy-display.py` with `legacy-display-24A446.json`. | `NativeMobileDisplay` ed08bd4, UniXNU/GopFramebuffer fork (`drivers/GopFramebuffer`) | BSD-2-Clause-Patent | [Display generator](../tools/oneios-tool/crates/oneios-kernel/src/build_oneios_display.rs) stages Legacy and GOP with per-build iPhone layouts. |
+| `package/DroidVMVirtioGpuDisplay.cpp` (scanout client: retains each IOSurface's pages until `RESOURCE_UNREF`), `LegacyDisplayProbe.cpp` | `UniXNU-droidvm` | BSD-2-Clause-Patent | `virtio_gpu.rs` handles scanout. |
+| Boot arguments `offline-legacy-*`, `droidvm-display-hz=120`, `ca-triple-buffer=1`, `offline-legacy-unit-scale` | `UniXNU-droidvm/ipados27/board.toml` `[payload] kernel_args` |  | Use the iPhone18,2 @3x scale (`device-iphone18,2.toml`). The iPad rule is @2x. |
+| Host scanout without a copy: `plans/SCANOUT_INPUT_REWIRE.md`, `DISPLAY_PIPELINE_DECOUPLING.md`; the guest frame is a dma-buf the host presents | `droidvm-meta-repo` a18ec72 | GPL-2.0-or-later (docs) | Design reference only. The original zero-copy AHardwareBuffer/SurfaceControl proposal assumed a directly presentable KGSL import. See [actual display paths](../runtime/display/README.md). |
 
 ### Input
 
-| Take | From | Licence | Fit |
+| Upstream files or settings | Source | License | OneiOS use |
 | --- | --- | --- | --- |
-| `NativeHidInput.cpp` (digitizer, Home/side buttons, keyboard, pen) under the original IOHIDFamily; `ipados27/scripts/build-droidvm-hid-input.py`, `hid-device-24A446.json`, `package/HidInputProbe.cpp` | `NativeHidInput` 24f1f3f (UniXNU/ShengHidInput at the commit UniXNU-droidvm's `build-droidvm-hid-input.py` pins for iPadOS 27: its arm64e source; the feed's 5f3a37c is the arm64 iOS 17 one) | BSD-2-Clause-Patent | **Used**: `kernel/patches/oneios-hosted/hid` stages it for the phone; the layout of the original class is that folder's `OriginalHidDeviceABI.h` (the iPad fixture's addresses do not apply; its discriminators are the same) |
-| `IOHIDFamily/IOHIDDevice.h`, `IOHIDDeviceTypes.h`, `IOHIDDevice.cpp`, `IOHIDEventDriver.cpp`: the declarations `OriginalHidDeviceABI.h` is reduced from, and what the family does with a report | `IOHIDFamily` e31e90a (apple-oss-distributions, tag IOHIDFamily-2238.120.5, the OS profile's pin) | APSL-2.0 | Reference: read while writing the header and when a HID boot stops; nothing is compiled from it |
-| `package/DroidVMVirtioInput.c` (virtio-input: multi-touch protocol B, pen, trackpad, keys, motion sensors, vibrator), `DroidVMMotion.c`, `DroidVMSensorProcessor.cpp` | `UniXNU-droidvm` | BSD-2-Clause-Patent | **Direct**: evdev events map one to one onto virtio-input, so xnuhost's `virtio_input.c` forwards `/dev/input/event*` |
-| Boot arguments for iOS 27: `sheng-touch-split` (the touch screen must be a HID device of its own: backboardd takes digitizer events only from a Digitizer service) | `UniXNU-droidvm/ipados27/board.toml` | | Direct. Drop the iPad parts: `DroidVMTrackpadHid.inc`, `AppleTopCaseDriverV2` roots, pencil |
+| `NativeHidInput.cpp` (digitizer, Home/side buttons, keyboard, pen) under the original IOHIDFamily; `ipados27/scripts/build-droidvm-hid-input.py`, `hid-device-24A446.json`, `package/HidInputProbe.cpp` | `NativeHidInput` 24f1f3f (UniXNU/ShengHidInput arm64e for iPadOS 27). The feed's 5f3a37c targets arm64 iOS 17. | BSD-2-Clause-Patent | [Hosted HID](../kernel/patches/oneios-hosted/hid/README.md) uses `OriginalHidDeviceABI.h`. Only discriminators match the iPad fixture. Recompute addresses. |
+| `IOHIDFamily/IOHIDDevice.h`, `IOHIDDeviceTypes.h`, `IOHIDDevice.cpp`, `IOHIDEventDriver.cpp`: the declarations `OriginalHidDeviceABI.h` is reduced from, and what the family does with a report | `IOHIDFamily` e31e90a (apple-oss-distributions, tag IOHIDFamily-2238.120.5, the OS profile's pin) | APSL-2.0 | Reference for the header and HID boot failures. No compiled sources. |
+| `package/DroidVMVirtioInput.c` (virtio-input: multi-touch protocol B, pen, trackpad, keys, motion sensors, vibrator), `DroidVMMotion.c`, `DroidVMSensorProcessor.cpp` | `UniXNU-droidvm` | BSD-2-Clause-Patent | [virtio_input.rs](../runtime/xnuhost/src/virtio_input.rs) delivers events from `/dev/input/event*`. |
+| Boot arguments for iOS 27: `sheng-touch-split` (the touch screen must be a HID device of its own: backboardd takes digitizer events only from a Digitizer service) | `UniXNU-droidvm/ipados27/board.toml` |  | Separate from iPad-specific `DroidVMTrackpadHid.inc` and `AppleTopCaseDriverV2` roots. See [S Pen and Pencil recognition](hardware-input.md#7f-s-pen). |
 | Sensor, GNSS, haptics host notes | `droidvm-meta-repo/todo/input-sensors.md` | | Reference |
 
 ### Audio
 
-| Take | From | Licence | Fit |
+| Upstream design | Source | License | OneiOS use |
 | --- | --- | --- | --- |
-| `package/DroidVMAudio.cpp`: two `IOAudio2Device`s with UIDs "Speaker" and "Mic", which VirtualAudio turns into routable ports; `DroidVMVirtioSnd.c`: the virtio-snd transport (48 kHz S16, 240-frame periods) | `UniXNU-droidvm`, built by `ipados27/scripts/build-droidvm-devices.py` | BSD-2-Clause-Patent | **Direct**; the host side is new: a virtio-snd device in xnuhost over AAudio (crosvm's is `devices/src/virtio/snd/`; its AAudio helper is in the DroidVM app, GPL-3.0, not pinned here) |
+| `package/DroidVMAudio.cpp` publishes `Speaker` and `Mic` as routable `IOAudio2Device`s for VirtualAudio. `DroidVMVirtioSnd.c` carries 48 kHz S16 in 240-frame periods. | `UniXNU-droidvm`, built by `ipados27/scripts/build-droidvm-devices.py` | BSD-2-Clause-Patent | [Hosted XNU audio](hardware-audio.md#hosted-xnu-timing) has its own virtio-snd and AAudio bridge plus an [Actuator](hardware-haptics.md) device. Compare crosvm `devices/src/virtio/snd/` and the unpinned DroidVM app's GPL-3.0 AAudio helper. |
 | Why UID "Codec" is the wrong target, DSP chain notes | `droidvm-meta-repo/todo/audio-media.md`, `macOS-DroidVM/docs/k27-audio.md` | | Reference |
-| The speaker's volume curve, -36 x (1 - s)^2 dB (`kMinDb`, `toDb`): a third of full volume about -16 dB instead of -42.5 dB on our linear -64..0 dB range (half: -9 instead of -32 dB) | [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) c8f92b2 `hal/ShengAudioPlugIn.c` 204-210 (iPadOS 27.0.1 24A446) | BSD-2-Clause-Patent | **Taken** (2026-11-25, fix/audio-volume-rt): the staged `DroidVMAudio.cpp`'s gain per step (`staged/audio.rs` block "fix-audio-curve", `oneios-audio-curve`), docs/hardware.md 6 "The volume curve"; CREDITS.md |
+| `kMinDb`, `toDb` implement −36 × (1 − s)² dB. At ⅓ and ½ volume, about −16 and −9 dB versus −42.5 and −32 dB on the earlier linear −64…0 dB range. | [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) c8f92b2 `hal/ShengAudioPlugIn.c` 204-210 (iPadOS 27.0.1 24A446) | BSD-2-Clause-Patent | [Speaker curve](hardware-audio-capture.md#speaker-volume) in staged `DroidVMAudio.cpp` (`staged/audio.rs`, `fix-audio-curve`, `oneios-audio-curve`). |
 
 ### Network
 
-| Take | From | Licence | Fit |
+| Upstream design | Source | License | OneiOS use |
 | --- | --- | --- | --- |
-| `package/DroidVMVirtioNet.c` (virtio-net transport, interrupt-driven receive), `DroidVMVirtioEthernet.cpp` + `DroidVMVirtioNetIf.cpp` (IOEthernetController on IONetworkingFamily-177: `en0`, DHCP by iOS itself) | `UniXNU-droidvm` | BSD-2-Clause-Patent | **Direct**; host side: a virtio-net device in xnuhost on a tap (takeover) or user-mode NAT (overlay) |
-| `package/DroidVMWifi.inc`: an `IO80211Controller` with no radio so wifid and Settings have a Wi-Fi interface; `droidvm-wifi-ssid=NAME` shows one joined network | `UniXNU-droidvm`; request layouts from `UniXNU-sheng` `package/WifiNet.cpp` (extra table) | BSD-2-Clause-Patent | Direct. A real bridge to One UI's Wi-Fi state (SSID, signal) is new work |
-| IONetworkingFamily-188's headers (`IOEthernetController.h`, `IOEthernetInterface.h` and what they include), to compile subclasses of the kernelcache's original classes | [apple-oss-distributions/IONetworkingFamily](https://github.com/apple-oss-distributions/IONetworkingFamily) `bb910e2` (tag `IONetworkingFamily-188`), cloned by `oneios-tool kernel gen net` into `out/sources/IONetworkingFamily` | APSL 2.0 | Headers only; checked slot by slot against the kernelcache at each build (`kernel/patches/oneios-hosted/net/README.md`) |
-| The supplicant's stable AIDL interface, version 2 (method order = transaction codes, parcelables' fields), and libbinder's wire format (`Parcel.cpp`, `Status.cpp`, `Stability.cpp`) | AOSP `hardware/interfaces/wifi/supplicant/aidl/aidl_api/android.hardware.wifi.supplicant/2` (hash `5e5c6d9e...`, the one the phone's supplicant answers), `frameworks/native/libs/binder` | Apache 2.0 | Read, not copied: `runtime/bridges/wifi/supplicant.rs` holds the numbers, `runtime/bridges/hal/aidl.rs` and `hal/binder.rs` the format (`supplicant.h` and `aidl_parcel.c` until 2026-11-23) |
+| `package/DroidVMVirtioNet.c` (virtio-net transport, interrupt-driven receive), `DroidVMVirtioEthernet.cpp` + `DroidVMVirtioNetIf.cpp` (IOEthernetController on IONetworkingFamily-177: `en0`, DHCP by iOS itself) | `UniXNU-droidvm` | BSD-2-Clause-Patent | [Stage the transport](../tools/oneios-tool/crates/oneios-kernel/src/build_oneios_net.rs) with multicast receive. OneiOS supplies its own controller for `en0`. |
+| `package/DroidVMWifi.inc`: an `IO80211Controller` with no radio so wifid and Settings have a Wi-Fi interface; `droidvm-wifi-ssid=NAME` shows one joined network | `UniXNU-droidvm`; request layouts from `UniXNU-sheng` `package/WifiNet.cpp` (extra table) | BSD-2-Clause-Patent | Reference. The [hosted station](hardware-wifi.md#hosted-radio-and-frame-path) uses real SSID, signal, scan results and `AF_PACKET`. Private subnet modes use tap and NAT. |
+| IONetworkingFamily-188's headers (`IOEthernetController.h`, `IOEthernetInterface.h` and what they include), to compile subclasses of the kernelcache's original classes | [apple-oss-distributions/IONetworkingFamily](https://github.com/apple-oss-distributions/IONetworkingFamily) `bb910e2` (tag `IONetworkingFamily-188`), cloned by `oneios-tool kernel gen net` into `out/sources/IONetworkingFamily` | APSL 2.0 | Compare each vtable slot with the [kernelcache layout](../kernel/patches/oneios-hosted/net/README.md) at build time. |
+| The supplicant's stable AIDL interface, version 2 (method order = transaction codes, parcelables' fields), and libbinder's wire format (`Parcel.cpp`, `Status.cpp`, `Stability.cpp`) | AOSP `hardware/interfaces/wifi/supplicant/aidl/aidl_api/android.hardware.wifi.supplicant/2` (hash `5e5c6d9e...`, the one the phone's supplicant answers), `frameworks/native/libs/binder` | Apache 2.0 | Independent implementation in `runtime/bridges/wifi/supplicant.rs` and `runtime/bridges/hal/{aidl,binder}.rs`. |
 | 24A446's association request (656 bytes) and ASSOC_DONE event (540 bytes), the ASSOCIATE_RESULT codes 9 and 21, the key ciphers 6 and 10 | `UniXNU-sheng` `package/WifiNet.cpp` (6bc0ce1), a driver that joins real networks on this OS build | BSD-2-Clause-Patent | Layouts and numbers taken into `kernel/patches/oneios-hosted/net/OneiOSWifi.cpp` |
-| The Skywalk UART pipe iOS 27's bluetoothd opens (`com.apple.uart.sk.bluetooth`: the control's options, the kernel pipe provider, the ring rules) | [UniXNU/QcaBluetooth](https://github.com/UniXNU/QcaBluetooth) `986d631` `src/qbt_transport.c` (from daimile2's Renoir XNU Bluetooth); `native-ios27.md` for what its bluetoothd adapter changes | APSL-2.0 (that file; the repository's Linux parts are GPL-2.0 and are not used) | Adapted into `drivers/bluetooth/oneios_bt_sk.c` (APSL-2.0) with the UART owner replaced by the bridge's transport core. Its GENI UART, firmware and bluetoothd patches are not used: the phone's HAL owns the controller |
-| Clean-room AWDL protocol core (`drivers/SwitchWLAN/awdl/*`), `awdl0` driver (`SwitchWLANAwdl*.{cpp,c,h}`), Bluetooth LE scan 3-mode 5 GHz / 2.4 GHz coex shaping (`drivers/SwitchBluetooth/SwitchCoex.h`, `fcb9e9c885`, `f9dfdec090`, `a841150da5`), RFC 1042 jumbo MPDU handling (`0b26efb5b8`), and XNU NECP `SIGNING_IDENTIFIER` drop-flag `0x08` retry (`0150b66424`) | [brunostjohn/ios-on-switch-lmao](https://github.com/brunostjohn/ios-on-switch-lmao) `fdf962b832` (`main`; audited commits `0150b66424`, `fcb9e9c885`, `0b26efb5b8`, `d2895be2d8`, `689af8c5a9`, `9e92dc2526`, `b215cb3f18`, `f9dfdec090`, `a841150da5`) | Mixed: repo-level `LICENSE` is `GPL-2.0-only`; ported driver modules (`SwitchAppleID`, `SwitchLocation`, `NativeKeyStoreEvents`, `NativeMobileDisplay`, `SwitchBluetooth/SwitchCoex.h`, `SwitchWLAN/awdl/*`) carry explicit per-file `SPDX-License-Identifier: BSD-2-Clause-Patent` headers (and `test/switch_apple_frames.h` `MIT`). Only `BSD-2-Clause-Patent` files are ported; no `GPL-2.0-only` files are copied | **Ported** (2026-11-28, 2026-11-29, & 2026-12-07, host-tested, not yet booted on phone): `drivers/net/awdl/`, `kernel/patches/oneios-hosted/net/OneiOSAwdl*.{cpp,c,h}`, `kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch`, and `drivers/bluetooth/oneios_bt_coex.h` (3-mode `NONE`/`AWDL_5G`/`2G` LE scan clamping wired to `oneios_awdl_active()` + `oneios_awdl_infra_freq()`, wildcard vs peer traffic registration coex split, `"wifip2pd,wifid"` grant, role-only election logging, compile-gated `SWITCH_AWDL_TCP_TRACE`, AirDrop/`_asquic` priority service packing, and clean-room `offload_af`/`offload_data` support; Broadcom/Switch-specific radio firmware hooks omitted and bridged to Samsung/Google Wonder 1.5/1.6 in `runtime/bridges/wifi/awdl.rs`; [hardware.md](hardware.md) section 4a) |
+| The Skywalk UART pipe iOS 27's bluetoothd opens (`com.apple.uart.sk.bluetooth`: the control's options, the kernel pipe provider, the ring rules) | [UniXNU/QcaBluetooth](https://github.com/UniXNU/QcaBluetooth) `986d631` `src/qbt_transport.c` (from daimile2's Renoir XNU Bluetooth); `native-ios27.md` for what its bluetoothd adapter changes | APSL-2.0 (that file; the repository's Linux parts are GPL-2.0 and are not used) | [oneios_bt_sk.c](../drivers/bluetooth/oneios_bt_sk.c) (APSL-2.0) uses the bridge transport. The phone HAL owns the controller. Exclude GENI UART, firmware and bluetoothd patches. |
+
+#### Switch AWDL sources
+
+[brunostjohn/ios-on-switch-lmao](https://github.com/brunostjohn/ios-on-switch-lmao) `fdf962b832` (`main`)
+reports AirDrop on iOS 27, Nintendo Switch (Tegra X1 / BCM4356). The repository LICENSE is
+GPL-2.0-only. `SwitchAppleID`, `SwitchLocation`, `NativeKeyStoreEvents`,
+`NativeMobileDisplay`, `SwitchBluetooth/SwitchCoex.h` and `SwitchWLAN/awdl/*`
+carry per-file `SPDX-License-Identifier: BSD-2-Clause-Patent`.
+`test/switch_apple_frames.h` supplies [MIT fixtures](../drivers/net/awdl/test/apple_frames.h).
+OneiOS ported BSD-2-Clause-Patent driver files only. It copied no GPL-2.0-only sources.
+
+| Audited Switch changes | OneiOS integration |
+| --- | --- |
+| Clean-room C11 `drivers/SwitchWLAN/awdl/*`, `SwitchWLANAwdl*.{cpp,c,h}`, RFC 1042 jumbo MPDUs (`0b26efb5b8`) | [drivers/net/awdl](../drivers/net/awdl/) and `kernel/patches/oneios-hosted/net/OneiOSAwdl*.{cpp,c,h}` for `awdl0`. |
+| NECP `SIGNING_IDENTIFIER` drop-flag `0x08` retry (`0150b66424`) | [0113](../kernel/patches/oneios-hosted/0113-necp-signing-identifier-retry.patch) |
+| `drivers/SwitchBluetooth/SwitchCoex.h` (`fcb9e9c885`, `f9dfdec090`, `a841150da5`) | [Bluetooth LE scan limits](../drivers/bluetooth/oneios_bt_coex.h) select `NONE`, `AWDL_5G` or `2G` via `oneios_awdl_active()` and `oneios_awdl_infra_freq()` for 5 GHz / 2.4 GHz coexistence. |
+| Audit also included `d2895be2d8`, `689af8c5a9`, `9e92dc2526` and `b215cb3f18` | Wildcard versus peer registrations, `"wifip2pd,wifid"` grant, role-only election logs, compile-gated `SWITCH_AWDL_TCP_TRACE`, AirDrop/`_asquic` priority packing, clean-room `offload_af`/`offload_data`. |
+
+`runtime/bridges/wifi/awdl.rs` uses Samsung/Google Wonder 1.5/1.6 in place
+of Broadcom firmware hooks. The November 28–29 and December 7 imports had
+host coverage only. See [later device evidence](hardware-airdrop.md).
 
 ### Kernel, CPU, storage, power
 
-| Take | From | Licence | Fit |
+| Upstream component | Source | License | OneiOS use |
 | --- | --- | --- | --- |
-| XNU base and iPadOS 27 patch series | `Droid-VM-UniXNU` 62d0b11, `UniXNU-droidvm` f9121cd (both in `kernel/pins.sh`) | BSD-2-Clause-Patent | In use. The pins are the newest heads as of this survey |
-| PAC facts for this SoC: all three core types pass (`ID_AA64ISAR2` APA3=5, GPA3=1; SVE and SME hidden) | `droidvm-meta-repo/plans/IPADOS27_BUMP.md` | | Confirms the owner's rule: arm64e as Apple built it; no PAC-stripping port |
-| Disks: `NativeVirtioBlock` + patches `ipados27/patches/VirtioMmioBlock/0001..0006`, `DroidVMDataStore.c`, `DroidVMSourceStorage.cpp`, `build-droidvm-source-storage.py`, root policies (`build-droidvm-root-policies.py`) | `UniXNU-droidvm`; UniXNU/VirtioMmioBlock, RamBlock, VerifiedRoot | BSD-2-Clause-Patent | **Direct** against xnuhost's `virtio_blk.c` |
-| `DroidVMBattery.cpp` (goldfish battery -> `IOPMPowerSource`), `DroidVMCpufreq.c` (XNU's perf-control class -> host uclamp per vCPU thread) | `UniXNU-droidvm`; device side `crosvm/devices/src/bat.rs`, `virtcpufreq_v2.rs` | BSD-2-Clause-Patent / BSD-3-Clause | **Direct**; cpufreq is what lets the Linux governor follow the guest's bursts (0.2-7 ms instead of 40-116 ms) |
-| `AppleKeyStoreState`, `SoftwareAES` (`DroidVMSoftwareAES.cpp`, `SoftwareAES-24A446.S`), `KeyStoreProbe.cpp`, `KeyStoreWrap.inc` | UniXNU components + `UniXNU-droidvm`. Both components are submodules of the kernel base at its pin (`external/Droid-VM-UniXNU/drivers/AppleKeyStoreState` 25b0619 (`AKS_COMMIT` in `kernel/pins.sh`), `drivers/SoftwareAES` 4a45326), checked out by `kernel/lib/stage.sh`; no row of their own in `get-references.sh` | BSD-2-Clause-Patent | **In use**, no SEP: `kernel/patches/oneios-hosted/aes` and `keystore` (the service, state queries, native selector 31 configuration DER and selector 43 software ref keys are the 25b0619 component's, keyed by OneiOS's `native_aks_device_id`; the class keys and selectors 10/11 wrap/unwrap are OneiOS's RFC 5649 per-class keys; selector 23 bag UUID stays OneiOS's v8 UUID; migration replies 34/93 stay OneiOS's; where Droid-VM's `KeyStoreWrap.inc` only adds a header) |
-| Video codecs: `DroidVMVTHost.cpp`, `DroidVMVTParavirt.cpp`, `DroidVMVirtioMedia.c` over virtio-media | `UniXNU-droidvm`; Droid-VM/virtio-media `32d7366` | BSD-2-Clause-Patent | **In use** (hevc-encoder, 2026-11-15): the three files are staged into the `codec` archive (`kernel/patches/oneios-hosted/codec`); since 2026-11-25 `DroidVMVirtioMedia.c` with edit 7, its event queue on the device's interrupt, after UniXNU-droidvm `96e8c1f` (lateautumn233, completion interrupts instead of polling) and `2cd4c8e` (HuJK, either ADT name for the interrupt, polling where there is none), both read at origin, newer than the f9121cd pin (fix/codec-irq); the host side is OneiOS's own virtio-media device + MediaCodec helper (`runtime/bridges/encoder`), so iOS's paravirtualized VideoToolbox encodes HEVC and CMPhoto writes HEIC. Host done and PC-tested; the guest archive's generator and a kernel build are the next step (`docs/hardware.md` 7g) |
-| iPhone identity on iOS 27: `profiles/os/ios-27.0.1-24A446-iphone17,1/profile.toml` | `UniXNU-shennong` 363cc77 (extra table) | none stated: read only | The only other public iPhone iOS 27.0.1 profile; compare its prelink pins and root list with `kernel/unixnu/profiles/os/ios-27.0.1-24A446`. Its board stops in `_arm_init` |
+| XNU base and iPadOS 27 patch series | `Droid-VM-UniXNU` 62d0b11, `UniXNU-droidvm` f9121cd (both in `kernel/pins.sh`) | BSD-2-Clause-Patent | Kernel base and board patches. See [additional kernel notices](../kernel/NOTICE.kernel). |
+| PAC facts for this SoC: all three core types pass (`ID_AA64ISAR2` APA3=5, GPA3=1; SVE and SME hidden) | `droidvm-meta-repo/plans/IPADOS27_BUMP.md` |  | Preserve arm64e and PAC. |
+| Disks: `NativeVirtioBlock` + patches `ipados27/patches/VirtioMmioBlock/0001..0006`, `DroidVMDataStore.c`, `DroidVMSourceStorage.cpp`, `build-droidvm-source-storage.py`, root policies (`build-droidvm-root-policies.py`) | `UniXNU-droidvm`; UniXNU/VirtioMmioBlock, RamBlock, VerifiedRoot | BSD-2-Clause-Patent | [Rust virtio-blk](../runtime/xnuhost/src/virtio_blk.rs) |
+| `DroidVMBattery.cpp` (goldfish battery -> `IOPMPowerSource`), `DroidVMCpufreq.c` (XNU's perf-control class -> host uclamp per vCPU thread) | `UniXNU-droidvm`; device side `crosvm/devices/src/bat.rs`, `virtcpufreq_v2.rs` | BSD-2-Clause-Patent / BSD-3-Clause | [OneiOSBattery](../drivers/battery/README.md) receives bridge messages instead of polling goldfish. [Board cpufreq](booter-devices.md) adapts per-vCPU uclamp. Upstream governor response was 0.2–7 ms versus 40–116 ms. |
+| `AppleKeyStoreState`, `SoftwareAES` (`DroidVMSoftwareAES.cpp`, `SoftwareAES-24A446.S`), `KeyStoreProbe.cpp`, `KeyStoreWrap.inc` | UniXNU components in `external/Droid-VM-UniXNU/drivers/`, plus `UniXNU-droidvm`. `drivers/SoftwareAES` 4a45326. | BSD-2-Clause-Patent | `kernel/lib/stage.sh` and the Rust builder fetch `AKS_COMMIT` 25b0619 over the older `AppleKeyStoreState` gitlink. Neither driver has a reference-table entry. |
+| Video codecs: `DroidVMVTHost.cpp`, `DroidVMVTParavirt.cpp`, `DroidVMVirtioMedia.c` over virtio-media | `UniXNU-droidvm`; Droid-VM/virtio-media `32d7366` | BSD-2-Clause-Patent | [Codec archive](../kernel/patches/oneios-hosted/codec/) and [MediaCodec helper](../runtime/bridges/encoder/README.md) enable [VideoToolbox HEVC and CMPhoto HEIC](hardware-video.md). Edit 7 adapts `96e8c1f` (lateautumn233, completion interrupts) and `2cd4c8e` (HuJK, either ADT interrupt name and polling fallback), both after `f9121cd`. |
+| iPhone identity on iOS 27: `profiles/os/ios-27.0.1-24A446-iphone17,1/profile.toml` | `UniXNU-shennong` 363cc77 (extra table) | none stated: read only | Compare prelink pins and roots with `kernel/unixnu/profiles/os/ios-27.0.1-24A446`. The surveyed board stopped in `_arm_init`. |
 | Debug shell and tools in the guest | `ownervisor` 65fc2c7, `applebox` 6e3b471 | MIT / Apple open-source licences | Direct (userland overlay, owner trust bundle) |
+
+The [hosted software key store](../kernel/patches/oneios-hosted/keystore/README.md)
+provides compatibility without a SEP. `25b0619` supplies state, selector 31
+configuration DER and 43 software reference keys using `native_aks_device_id`.
+OneiOS retains RFC 5649 per-class [AES](../kernel/patches/oneios-hosted/aes/)
+wrap/unwrap (10/11), v8 bag UUID (23) and migration replies (34/93).
+Droid-VM's `KeyStoreWrap.inc` adds only a header.
 
 ## 3. Ranked survey
 
-Rank is usefulness for the S24 Ultra under xnuhost. "State" is the repo's own claim.
+Ranks reflect relevance to hosted S24 Ultra. Device results are upstream
+reports from 2026. Survey revisions can differ from build pins.
 
-| # | Repo and pin | Licence | Drives | SoC / GPU | State | Fit |
-| --- | --- | --- | --- | --- | --- | --- |
-| 1 | [Droid-VM/UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm) f9121cd `wip/hackintosh` | BSD-2-Clause-Patent | Guest drivers for GPU, display, input, audio, net, disks, battery, cpufreq, codecs; XNU patches; ADT | crosvm on Gunyah; hosts SM8650/A750 and SM8850/A840 | iPadOS 27.0.1 to the home screen with Metal, sound, network, persistent Data | Direct (the kernel base) |
-| 2 | [Droid-VM/virglrenderer](https://github.com/Droid-VM/virglrenderer) 7e17c8e `wip/hackintosh` | MIT | GPU: msm protocol on KGSL | A7xx and A8xx KGSL; measured on SM8650 | Works (daily path of the guest above) | Direct: host side of xnuhost's GPU |
-| 3 | [Droid-VM/NativeAdreno](https://github.com/Droid-VM/NativeAdreno) 627836d | MIT | GPU user client and memory in the guest kernel | any (virtio-gpu); native part A740/SM8550 | Works | Direct (four files and the ABI header) |
-| 4 | [Droid-VM/NativeMetal](https://github.com/Droid-VM/NativeMetal) b0d6a07 | MIT | Metal plug-in | Turnip targets | MetalCheck 41/41 on A750, WebGL 2, WebGPU samples | Direct; hooks re-found for the iPhone cache |
-| 5 | [Droid-VM/UniXNU](https://github.com/Droid-VM/UniXNU) 62d0b11 `wip/droidvm` | BSD-2-Clause-Patent | XNU arm64e series, Mesa and metal2vulkan patch sets, build scripts | | Builds the guest above | Direct (in `kernel/pins.sh`) |
-| 6 | [Droid-VM/NativeMobileDisplay](https://github.com/Droid-VM/NativeMobileDisplay) ed08bd4 | BSD-2-Clause-Patent | IOMobileFramebuffer backend, vsync, direct scanout | any framebuffer | Works | Direct |
-| 7 | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) 24f1f3f | BSD-2-Clause-Patent | HID digitizer, buttons, keyboard | any | Works on iOS 27 with `sheng-touch-split` | Direct |
-| 8 | [Droid-VM/crosvm](https://github.com/Droid-VM/crosvm) f82707d `wip/hackintosh` | BSD-3-Clause | The device side of every virtio device above | | Works | Reference for xnuhost's devices (C until 2026-11-23, Rust since) |
-| 9 | [Droid-VM/droidvm-meta-repo](https://github.com/Droid-VM/droidvm-meta-repo) a18ec72 `wip/hackintosh` | GPL-2.0-or-later with extra permissions | Plans, measurements, guest Mesa patches | SM8650, SM8750, SM8850 | Current to 2026-11-10 | Reference; `plans/IOS_SUBSYSTEM_ANDROID_FEASIBILITY.md` weighs our design (it advises a small ABI test bed first) |
-| 10 | [Droid-VM/macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) 77f7614 | none stated: read only | macOS 27 guest: xnu-12377 port notes, GPU TODO, vtpv contract, Linux toolchain layer | | Boots to the desktop | Reference |
-| 11 | [Droid-VM/gunyah_host_mod](https://github.com/Droid-VM/gunyah_host_mod) 44e8ae5 | GPL-2.0 | Host modules: `udmabuf` for GKI 6.1, Gunyah share | GKI 6.1/6.6/6.12 | Works on OPD2404 6.1.118 | Only if modules load on this phone [U] |
-| 11a | [UniXNU/XnuPrelink](https://github.com/UniXNU/XnuPrelink) 9b950f2 (`get-references.sh XnuPrelink`, `external/XnuPrelink`) | see repo | `kernel/prelink/build.sh`'s matcher and fileset emitter; from 2b7baca it retargets the hosted archives' `<stub>.original` branches | iPhone18,2 24A446 imports bound (f1d80d3, 9b950f2) | Builds the phone's `kernel.kc` | **Use it**: the kernel base's submodule (b74ed7c) leaves the 507 stubs pointing past the collection (`kernel/prelink/README.md`, "On the phone") |
-| 11b | [UniXNU/XnuPrelink](https://github.com/UniXNU/XnuPrelink/commit/e1b222b7403073fbfd79fedbcbbb2632a313abbd) e1b222b (`external/XnuPrelink-kb-fixtures`) | see repo | Supplies the reviewed 26C5035r matcher fixture absent from 9b950f2 | [KB staging checks](port-handoff/kb-fixtures.md) | Pairing files for 24A446 and 24B156 | Fetched with XnuPrelink. The engine remains at 9b950f2. |
-| 12 | [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) 1446f44 (head 00f47f6) | BSD-2-Clause-Patent | Upstream of 5: DarwinBoot, XnuPrelink, VerifiedRoot, AdrenoMetal, Adreno740, AirNir, AdrenoPM4 | SM8550/A740 native | Metal fully working on sheng | Reference; Droid-VM's forks carry what we use. No SM8650 or A750 component exists in the org |
-| 13 | [YX2748198202-lab/UniXNU-shennong](https://github.com/YX2748198202-lab/UniXNU-shennong) 363cc77 | none | Bare-metal port; an iPhone17,1 iOS 27.0.1 profile | SM8650 | Stops in `_arm_init` on iOS 27 | Profile comparison only |
-| 14 | [lonzzi/UniXNU-houji](https://github.com/lonzzi/UniXNU-houji) 99beb10 | mixed | Bare-metal A750: GMU, real command submission, desktop on iOS 16 | SM8650 / A750 | Partial (frame drops, colour faults) | Not needed (KGSL drives the GPU); proof that A740 code ports to A750 |
-| 15 | [tycykp/UniXNU-OnePlus-Ace5](https://github.com/tycykp/UniXNU-OnePlus-Ace5) aaa100d, [kerrinz/UniXNU-zorn](https://github.com/kerrinz/UniXNU-zorn) ef13dcc, [Asultop/UniXNU-NX769J](https://github.com/Asultop/UniXNU-NX769J) 2a265af, [loolooc/UniXNU-meizu21](https://github.com/loolooc/UniXNU-meizu21) f6b6aab, [Axiang-dev/UniXNU-caihong](https://github.com/Axiang-dev/UniXNU-caihong) 1e3d718, [SangLuoCN/UniXNU-Nubia-Z60U](https://github.com/SangLuoCN/UniXNU-Nubia-Z60U) df60483, [peiyuesheng666/UniXNU-PHY120](https://github.com/peiyuesheng666/UniXNU-PHY120) 0dfaf5f, [Fearless109/hakios-sm8650](https://github.com/Fearless109/hakios-sm8650) ea80367 | BSD-2-Clause-Patent or none | Bare-metal SM8650 boards (UEFI, UFS, touch, Wi-Fi on giulia) | SM8650 | iOS 16 / iPadOS 17 desktop at best, CPU-rendered; no Metal | Not useful under xnuhost |
-| 16 | [ediwiuwj/tahoe-on-linux](https://github.com/ediwiuwj/tahoe-on-linux) 2595c97 | MIT | macOS 26 x86_64 userland on Linux, BSD and Mach traps translated in user space | PC | launchd as pid 1, about 400 services, WindowServer starts | Design reference for the trap layer (approach 1a of docs/plan.md) |
-| 17 | [YahiaAngelo/vphone-linux](https://github.com/YahiaAngelo/vphone-linux) 9c75e88 | see repo | reims-vgpu + metal2vulkan for Apple's own ParavirtualizedGraphics | QEMU | Works on PCs | Fallback GPU path only |
-| 18 | [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) 63fc2b4 (read at 62e09f8, 2026-11-25) | MIT for its own work, APSL-2.0 for what extends XNU or came from HakiOS (its README "Licence"; GitHub detects none) | HakiOS: own loader, drivers and "hakios-metal" (a Metal driver without Vulkan: 110 fps page swipes on A642L) | SM7325 | iOS 16.5 | Watch: a second Metal design, bare-metal and xnu-8796 today. **Used (2026-12-03, docs/sapd.md): the storefront-signing kit** — `inject_mescal.m` / `inject_store.c` done and how `tools/sapd` is wired (the STOREFRONT switches), built from pin `63fc2b4` by `scripts/sapd/build.sh`; its own inject code (not Apple's) and the reference for the OneiOS-native port |
-| — | [majd/ipatool](https://github.com/majd/ipatool) v2.7.0 | MIT | `internal/sap`: the SAP/Mescal signing engine (Apple's CoreFP under Unicorn) | — | — | **Used (2026-12-03, docs/sapd.md)**: `tools/sapd` is a clean Rust re-implementation of its protocol state machine (not a copy); `patches/unicorn-ios.patch` and the pinned asset offsets come from it |
-| — | [EFForg/apkeep](https://github.com/EFForg/apkeep) 3356f13 (v1.1.0; `get-references.sh Apkeep`, `external/Apkeep`) | MIT | The APKPure download protocol (`src/download_sources/apkpure.rs`: the versions-page GET with `x-cv`/`x-sv`/`x-abis`/`x-gp` headers, the download-URL expression, newest builds first) | — | — | **Used (2026-12-11)**: the protocol `oneios-tool corefp fetch` re-implements (streaming GETs, no HEAD — APKPure's CDN answers HEAD with 405; the first build holding `lib/arm64-v8a/libCoreFP.so`, the rest deleted) to download Apple Music's APKs for `image corefp-place --apk` when Apple Music is not installed |
-| — | [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) `ceacc01` (`anisetted/`, `compat/`, `sapd/`, `kernel-pager/`, `patches/xnu/`, `scripts/`, `tests/`) | MPL-2.0 (per-file MIT on `anisetted/{unixnu_anisetted.mm,anisetted_http.h}`, `compat/*`, `kernel-pager/*`, `tests/*`) | Complete Apple ID / iCloud / App Store / FairPlay stack for iOS 27 without a Secure Enclave: loopback Anisette/ADI daemon + `fpdec`, Absinthe/NAC engine, Android CoreFP APK engine fetch, hardened AuthKit/FairPlay compat guards, XNU AMFI inject + `csops` + FairPlay kernel pager | — | iOS 27 Apple ID, iCloud, App Store and FairPlay | **Integrated (2026-12-25, host-tested only, not booted)**: vendored/adapted into `userland/anisette/`, `tools/sapd/corefp/absinthe_nac.{c,h}`, `tools/sapd/compat/`, `tools/sapd/fairplay_serve.c`, `kernel/patches/oneios-hosted/{0136..0139}-*.patch`, `kernel/patches/oneios-hosted/fairplay-pager/`, and Rust build steps (`build_anisette.rs`, `build_sapd_android.rs`); original per-file SPDX headers preserved verbatim |
-| — | [apple-auth/apple-auth](https://github.com/apple-auth/apple-auth/commit/e8d4002c6eb51944d5aa05b0f45d035205939e0b) v0.1.6 `e8d4002` (`get-references.sh apple-auth`, `external/apple-auth`) | MIT | The ADI / GrandSlam Anisette / Store-AMD / MD / KBSYNC core (`src/adi/*`, `src/store/core.cpp`, `src/crypto/crypto.cpp`) | — | — | **Used (2026-12-25, AppleAuthStore integration)**: `oneios-tool build guest anisette` cross-compiles this pinned commit into `libapple_auth_adi.a` (with `AppleAuthStore/anisetted/apple-auth-store-v1-md.patch` from the `userland/anisette/AppleAuthStore` submodule applied) and links it into the on-device `oneios-anisetted` provider; the clone is a build input and nothing is committed from it |
-| — | [tiann/iauth](https://github.com/tiann/iauth/commit/88c16e9be61b92914ad474b30f35a6ed5fa58670) `88c16e9` | GPL-3.0-or-later | The KernelSU author's standalone iDroid Apple-auth package: `src/idroid_nacd.mm` (on-device Absinthe/NAC, no Mac: arm64 `AppleAccount` run under Unicorn ARM64 with a synthetic Mac identity → `X-MMe-Nas-Qualify`) and `src/auth_compat.mm` (the iOS-27 sign-in/sign-out hooks) | Xiaomi 17 | iCloud/App Store sign-in with zero Mac and no `adb reverse` | **Ported (2026-12-25, host-tested only)**: the sign-in/sign-out hooks → `tools/sapd/compat/OneiOSSignInCompat.mm` (vendored GPL-3.0, verbatim per-file SPDX kept, never merged into the BSD shim); `Arm64NacEngine` + `NacExtraShims` → `tools/sapd/corefp/nac_arm64.{h,cpp}` (GPL-3.0-or-later); per-device NAC identity derivation → `tools/sapd/src/nac.rs`; IPSW locator & `oneios-tool sapd nac-fetch` bridge → `tools/sapd/src/ipsw.rs` |
-| — | [WindySha/iOSStore](https://github.com/WindySha/iOSStore/commit/9883225cbacb7af257477d009eaa2ef1dda2abba) `9883225` | MIT | Split dyld shared cache v5 slide decoding + `__LINKEDIT` export (`assets/{dyld_export,sap_system_os}.cpp`) and arm64e Mach-O loader / PAC stripping / prelinked trampolines / `SapShims` (`sap/{machimage,arm64_compat,sap_prelinked,sap_shims}.cpp`) | — | On-device HTTP Range IPSW/AEA/APFS/dyld extraction & arm64e Mach-O Unicorn loading | **Ported (2026-12-25, host-tested only)**: dyld shared cache export → `tools/oneios-tool/crates/oneios-sapd/src/nac_fetch.rs` (`oneios-tool sapd nac-fetch`, reusing `oneios-image`); arm64e Mach-O loader / PAC stripper / shims → `tools/sapd/corefp/nac_arm64.cpp` |
-| — | [WindySha/iOSStore](https://github.com/WindySha/iOSStore/commit/9883225cbacb7af257477d009eaa2ef1dda2abba) `9883225` (`userland/fairplay/iOSStore`, FairPlay engine submodule; `git submodule update --init userland/fairplay/iOSStore`) | MIT (per-file SPDX kept) | The FairPlay IPA decryption engine (`app/src/main/cpp/fairplay/*.cpp`, `fairplay/current/*`, `core/` subset: `plist`, `zip`, `crypto_*`, `der`, `json`, `bytes`, `compress`, `error`, `fmt`, `fs`, `io`, `operation`, `strings`, `timeutil`) and its public vectors (`tests/data/fairplay/`) | — | Offline decryption of App Store IPAs (`.fpauth` `IPATFPA1` and 16-byte credentials) | **Submodule (2026-12-29, host-tested only)**: gitlink `9883225` at `userland/fairplay/iOSStore` (`git submodule update --init userland/fairplay/iOSStore`); built by `oneios-tool build guest fairplayd` into `oneios-fairplayd` (`userland/fairplay/oneios_fairplayd.mm`, loopback `:6968`); host tests `userland/fairplay/tests/host-test.sh` (also run by `userland/anisette/tests/host-test.sh` and `kernel/tests/host.sh`) |
-| — | [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) PR [#12](https://github.com/UniXNU/AppleAuthStore/pull/12) (`39ff0b8`, `Allenwdk/AppleAuthStore`) `redwood_fp_enroll` (`userland/anisette/AppleAuthStore`, submodule; `git submodule update --init userland/anisette/AppleAuthStore`) | MPL-2.0 repo; `redwood_fp_enroll*` GPL-3.0-or-later from GIT-LINCC/nx789j-hakios-ios26, tables from hyperion-cs/appleseum (Apache-2.0) | Zero-VM FairPlay machine authorization (`kbsync` + `commerce/machine/authorize` + keybag -> 16-byte `.cred`) with no Mac or Configurator export, and `apple-auth-store-v1-md.patch` | — | On-device FairPlay credential without a Mac | **Submodule (2026-12-29, host-tested only)**: gitlink `39ff0b8` at `userland/anisette/AppleAuthStore` (`git submodule update --init userland/anisette/AppleAuthStore`); `oneios-anisetted` `/v1/fairplay/{auto_enroll,enroll_status}` compiles `AppleAuthStore/anisetted/redwood_fp_enroll.cpp`, `OneiOSFairPlayCompat.mm` trigger, `userland/anisette/tests/test_fp_enroll.cpp` |
-| — | [tiann/iauth](https://github.com/tiann/iauth/commit/dc9228b5911317964c0e497ba459767aba7d352a) `dc9228b` / [`9e2a1e3`](https://github.com/tiann/iauth/commit/9e2a1e3) (FairPlay daemon and install hooks) | GPL-3.0-or-later | `src/idroid_fairplayd.mm` (loopback `:6968` offline FairPlay IPA decrypt daemon: `IPATFPA1` `.fpauth` and 16-byte credential import, SINF injection, Range asset server, verified Mach-O SHA-256 registry, state under `/private/var/oneios/fairplay`) and `src/auth_compat.mm`'s offline install hooks (`AppInstallDownloadTask`/`AppInstallInstallTask` asset redirect, `installd` `MICodeSigningVerifier` fallback) | — | App Store install of decrypted apps with no Mac | **Ported (2026-12-29, host-tested only)**: `userland/fairplay/oneios_fairplayd.mm` (GPL-3.0-or-later) and `tools/sapd/compat/OneiOSFairPlayCompat.{h,mm}` (GPL-3.0-or-later, separate from the BSD shim); `installd` role in `OneiOSCompatLogic.h`; documented in `docs/sapd.md` ("Offline FairPlay decryption") |
-| — | Apple `UniversalMac_27.0.1_26A434_Restore.ipsw` (`updates.cdn-apple.com/2026FallFCS/59241290-5d51-4ca8-9df4-31624b9a4eac/`) | Apple (never committed; fetched into git-ignored `out/`) | The macOS 27.0.1 (`26A434`) arm64 `AppleAccount` Mach-O the no-Mac NAC runs, extracted on demand (CLAUDE.md: no Apple files in git) | — | — | **Pin (2026-12-25, Stream F, `tools/sapd/src/ipsw.rs`)**: the extracted `AppleAccount` (`/System/Library/PrivateFrameworks/AppleAccount.framework/Versions/A/AppleAccount`) is the real integrity gate — SHA-256 `3ce4f8abcfadbd1728983b7f55b23098ef2ac14a3ea6f821d43e47dd79bbd145`, size `4,771,992 B`. The CDN path may rotate; verification is by the Mach-O digest, not the IPSW mirror. Digest from `tiann/iauth@88c16e9` `docs/compatibility.md` |
-| 19 | [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) 45263be and its forks | MIT | xnu-8796 bare-metal, iOS 16, CPU-rendered | SM7150 and many others | Home screen | Not useful: no PAC userland, no GPU through Linux |
-| 20 | [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) 23019ab4 `main` (cefcd91 `redfin-int`) | MIT | `phone/sensors/`: a Qualcomm SEE client (QMI service 400 over QRTR, protobuf), sensors as SPU HID services (0971, 0972), auto-brightness's cached re-post and True Tone (1298); `phone/store/sapd/libmescal.m`: a native AppStore/accountsd/appstored shim (SSV/Mescal signing, store User-Agent, storefront, download path) | SM7250 Pixel 5 | iOS 16.7.16: every sensor, auto-brightness, cameras, 2-way audio; App Store sign-in and purchase/download | **Ported** (fix/sensors-als, 2026-11-25; not booted): `sns.c`, `pb.c`, `phone/wifi/qmi.c` and `sensor.c`'s sequence onto Linux's `AF_QIPCRTR` (`runtime/bridges/sensors`), `test_sensd.c`'s byte vectors (`sensors/tests.rs`), 1298's cached re-post (`drivers/brightness/OneiOSALSDevice.cpp`); [ports-2026-11-25-hw.md](ports-2026-11-25-hw.md) sections 1-2. **Ported** (2026-12-09, host-tested only): `phone/store/sapd/libmescal.m` (MIT, Copyright (c) 2026 dipa-studio) — the Apple ID sign-in and App Store hooks: SSV FairPlay SAP signing to OneiOS's loopback sapd, the iTunes 12.6.5 User-Agent on purchase and download endpoints, the storefront `,32`→`,29` normalization, the APSR reverse-push disable, and the opt-in STDRDL/STDQ `volumeStoreDownloadProduct` path with the iOS-version `externalVersionId` search (`tools/sapd/compat/OneiOSAppleID.mm`) |
-| 21 | [coreycusick/ios-guacamole](https://github.com/coreycusick/ios-guacamole) 53e6c5e `ios27` | MIT (camera files HakiOS MIT) | `userland/camera/`: an iOS 27.2 FigCaptureDevice plug-in and `capture_hooks.c` (the capture graph's start fixes) | SM8150 OnePlus 7 Pro | iOS 27.2: live preview and photos (2026-11-18), speakers | **Port** (2026-11-25): camera input for `fix/s24-fps-heat-camera`, [ports-2026-11-25-hw.md](ports-2026-11-25-hw.md) section 3 |
-| 22 | [brunostjohn/ios-on-switch-lmao](https://github.com/brunostjohn/ios-on-switch-lmao) `fdf962b832` `main` | Mixed: repo-level `GPL-2.0-only`, per-file `BSD-2-Clause-Patent` SPDX on `SwitchAppleID`, `SwitchLocation`, `NativeKeyStoreEvents`, `NativeMobileDisplay`, `SwitchBluetooth/SwitchCoex.h`, and `SwitchWLAN/awdl/*` (only `BSD-2-Clause-Patent` files ported) | Clean-room C11 AWDL core, `awdl0` driver, XNU NECP `SIGNING_IDENTIFIER` retry (`0150b66424`), 3-mode 5 GHz / 2.4 GHz Bluetooth LE scan coex (`fcb9e9c885`, `f9dfdec090`, `a841150da5`), jumbo AWDL MPDUs (`0b26efb5b8`), wildcard-traffic coex / role-only election logs / priority service packing (`f9dfdec090`, `a841150da5`) | Tegra X1 / BCM4356 (Nintendo Switch) | AirDrop working on iOS 27 | **Ported** (2026-11-28, 2026-11-29, & 2026-12-07; host-tested, not booted on phone): `drivers/net/awdl/`, `OneiOSAwdl*`, `0113-necp-signing-identifier-retry.patch`, `drivers/bluetooth/oneios_bt_coex.h` ([hardware.md](hardware.md) 4a) |
+| Rank | Upstream and revision | License | Result and relevance |
+| --- | --- | --- | --- |
+| 1 | [Droid-VM/UniXNU-droidvm](https://github.com/Droid-VM/UniXNU-droidvm) f9121cd `wip/hackintosh` | BSD-2-Clause-Patent | Gunyah/crosvm guest drivers for GPU, display, input, audio, net, disks, battery, cpufreq and codecs, plus XNU patches and ADT. SM8650/A750 and SM8850/A840 hosts. iPadOS 27.0.1 reached the home screen with Metal, sound, networking and persistent Data. |
+| 2 | [Droid-VM/virglrenderer](https://github.com/Droid-VM/virglrenderer) 7e17c8e `wip/hackintosh` | MIT | msm protocol over A7xx/A8xx KGSL. Measured on SM8650 and adapted for xnuhost. |
+| 3 | [Droid-VM/NativeAdreno](https://github.com/Droid-VM/NativeAdreno) 627836d | MIT | Guest user client, memory and ABI headers for virtio-gpu. Its native code targets A740/SM8550. |
+| 4 | [Droid-VM/NativeMetal](https://github.com/Droid-VM/NativeMetal) b0d6a07 | MIT | Turnip plug-in. MetalCheck 41/41 on A750, WebGL 2 and WebGPU samples. Recheck iPhone hooks. |
+| 5 | [Droid-VM/UniXNU](https://github.com/Droid-VM/UniXNU) 62d0b11 `wip/droidvm` | BSD-2-Clause-Patent | Build base for row 1. XNU arm64e series, Mesa and metal2vulkan patch sets and build scripts. |
+| 6 | [Droid-VM/NativeMobileDisplay](https://github.com/Droid-VM/NativeMobileDisplay) ed08bd4 | BSD-2-Clause-Patent | Working IOMobileFramebuffer backend, vsync and direct scanout. |
+| 7 | [UniXNU/ShengHidInput](https://github.com/UniXNU/ShengHidInput) 24f1f3f | BSD-2-Clause-Patent | iOS 27 digitizer, buttons and keyboard with `sheng-touch-split`. |
+| 8 | [Droid-VM/crosvm](https://github.com/Droid-VM/crosvm) f82707d `wip/hackintosh` | BSD-3-Clause | Working virtio models used as references for Rust devices in xnuhost. |
+| 9 | [Droid-VM/droidvm-meta-repo](https://github.com/Droid-VM/droidvm-meta-repo) a18ec72 `wip/hackintosh` | GPL-2.0-or-later with extra permissions | SM8650/8750/8850 plans, measurements and guest Mesa patches. `plans/IOS_SUBSYSTEM_ANDROID_FEASIBILITY.md` recommends a small ABI test bed. |
+| 10 | [Droid-VM/macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) 77f7614 | none stated: read only | macOS 27 desktop. xnu-12377 port notes, GPU TODO, vtpv contract and Linux toolchain layer. |
+| 11 | [Droid-VM/gunyah_host_mod](https://github.com/Droid-VM/gunyah_host_mod) 44e8ae5 | GPL-2.0 | GKI 6.1/6.6/6.12 Gunyah sharing and 6.1 `udmabuf`. OPD2404 6.1.118 worked. Module loading depends on the device. |
+| 11a | [UniXNU/XnuPrelink](https://github.com/UniXNU/XnuPrelink) 9b950f2 (`get-references.sh XnuPrelink`, `external/XnuPrelink`) | see repo | [Rust matcher and fileset emitter](../kernel/prelink/README.md) track this pin. `2b7baca` retargeted `<stub>.original` branches missed by submodule `b74ed7c` (507 stubs past the collection). `f1d80d3` and `9b950f2` bound iPhone18,2 24A446 imports. |
+| 11b | [UniXNU/XnuPrelink](https://github.com/UniXNU/XnuPrelink/commit/e1b222b7403073fbfd79fedbcbbb2632a313abbd) e1b222b (`external/XnuPrelink-kb-fixtures`) | see repo | [KB fixture](port-handoff/kb-fixtures.md) for 26C5035r, missing in `9b950f2`. Fetched alongside the engine for 24A446 and 24B156 pairing. |
+| 12 | [UniXNU/UniXNU](https://github.com/UniXNU/UniXNU) 1446f44 (survey head 00f47f6) | BSD-2-Clause-Patent | Upstream of row 5. DarwinBoot, XnuPrelink, VerifiedRoot, AdrenoMetal, Adreno740, AirNir and AdrenoPM4. Native Metal worked on sheng (SM8550/A740). The survey found no SM8650/A750 component. |
+| 13 | [YX2748198202-lab/UniXNU-shennong](https://github.com/YX2748198202-lab/UniXNU-shennong) 363cc77 | none | Bare-metal SM8650 stopped in `_arm_init`. Compare iPhone17,1 iOS 27.0.1 profile only. |
+| 14 | [lonzzi/UniXNU-houji](https://github.com/lonzzi/UniXNU-houji) 99beb10 | mixed | Bare-metal SM8650/A750 GMU and command submission ported from A740. iOS 16 desktop had frame drops and color faults. |
+| 15 | [SM8650 boards](#bare-metal-sm8650-boards) | BSD-2-Clause-Patent or none | UEFI, UFS, touch and Wi-Fi on giulia. At best a CPU-rendered iOS 16 or iPadOS 17 desktop. |
+| 16 | [ediwiuwj/tahoe-on-linux](https://github.com/ediwiuwj/tahoe-on-linux) 2595c97 | MIT | macOS 26 x86_64 on Linux. User-space BSD and Mach trap translation (original approach 1a) ran launchd as PID 1, about 400 services and WindowServer. |
+| 17 | [YahiaAngelo/vphone-linux](https://github.com/YahiaAngelo/vphone-linux) 9c75e88 | see repo | QEMU on PC ran Apple ParavirtualizedGraphics via reims-vgpu and metal2vulkan. Original fallback reference. |
+| 18 | [oosexgang/hakios-xnu-kernel](https://github.com/oosexgang/hakios-xnu-kernel) `62e09f8` | MIT for its own work, APSL-2.0 for what extends XNU or came from HakiOS (its README "Licence"; GitHub detects none) | HakiOS loader and drivers on SM7325, xnu-8796 and iOS 16.5. `hakios-metal` without Vulkan reached 110 fps in page swipes on A642L. See [separate storefront revisions](#account-and-store-sources). |
+| 19 | [dipa-studio/ios-sweet](https://github.com/dipa-studio/ios-sweet) 45263be and its forks | MIT | SM7150 and other bare-metal targets reached the iOS 16 home screen on xnu-8796. CPU rendering, no PAC userland or GPU via Linux. |
+| 20 | [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) 23019ab4 `main` (cefcd91 `redfin-int`) | MIT | Pixel 5 SM7250, iOS 16.7.16. Sensors, automatic brightness, cameras, two-way audio and App Store sign-in, purchases and downloads. See [sensor sources](#sensor-sources) and [store hooks](#account-and-store-sources). |
+| 21 | [coreycusick/ios-guacamole](https://github.com/coreycusick/ios-guacamole) 53e6c5e `ios27` | MIT (camera files HakiOS MIT) | SM8150 OnePlus 7 Pro speakers and November 18 live preview/photos. iOS 27.2 `userland/camera/` FigCaptureDevice plug-in and `capture_hooks.c` graph startup informed the [camera port](ports-2026-11-25-hw.md). |
+| 22 | [brunostjohn/ios-on-switch-lmao](https://github.com/brunostjohn/ios-on-switch-lmao) `fdf962b832` `main` | GPL-2.0-only repository with BSD-2-Clause-Patent driver files and MIT fixtures | [Switch AWDL sources](#switch-awdl-sources) |
 
-The per-area plan for sensors, auto-brightness, camera, audio and Bluetooth taken from these and from UniXNU-sheng
-(`hal/ShengAudioPlugIn.c`'s volume curve, iPadOS 27.0.1) and UniXNU-droidvm (its motion HID classes) is
-[ports-2026-11-25-hw.md](ports-2026-11-25-hw.md) (2026-11-25, research only: nothing ported then; the volume curve was taken
-the same day on fix/audio-volume-rt, section 2 "Audio" above).
+### Bare-metal SM8650 boards
 
-**Ported for the sensors (fix/sensors-als, 2026-11-25; host-tested and built, not booted):**
+- [tycykp/UniXNU-OnePlus-Ace5](https://github.com/tycykp/UniXNU-OnePlus-Ace5) aaa100d
+- [kerrinz/UniXNU-zorn](https://github.com/kerrinz/UniXNU-zorn) ef13dcc
+- [Asultop/UniXNU-NX769J](https://github.com/Asultop/UniXNU-NX769J) 2a265af
+- [loolooc/UniXNU-meizu21](https://github.com/loolooc/UniXNU-meizu21) f6b6aab
+- [Axiang-dev/UniXNU-caihong](https://github.com/Axiang-dev/UniXNU-caihong) 1e3d718
+- [SangLuoCN/UniXNU-Nubia-Z60U](https://github.com/SangLuoCN/UniXNU-Nubia-Z60U) df60483
+- [peiyuesheng666/UniXNU-PHY120](https://github.com/peiyuesheng666/UniXNU-PHY120) 0dfaf5f
+- [Fearless109/hakios-sm8650](https://github.com/Fearless109/hakios-sm8650) ea80367
 
-| Source @ commit, file | Licence | Here |
+### Sensor sources
+
+[The hardware survey](ports-2026-11-25-hw.md) covers camera, Bluetooth and audio too.
+See [sensor credits](../CREDITS.md#sensors-and-auto-brightness) and [later phone checks](hardware-input.md#7i-motion-ambient-light-pressure-and-proximity).
+
+| Source and file | License | Integration |
 | --- | --- | --- |
-| DenialOfGravity/ios-redfin 23019ab4 `phone/sensors/sns.c`, `pb.c`, `sensor.c`, `test_sensd.c`, `phone/wifi/qmi.c` (Copyright (c) 2026 dipa-studio) | MIT | `runtime/bridges/sensors/sns.rs`, `pb.rs`, `mod.rs`, `tests.rs` (MIT): the SEE client on Linux's QRTR |
-| ios-redfin 23019ab4 `xnu/patches/1298-redfin-auto-brightness-true-tone.patch` (the cached sample re-posted within 15 ms of a wake), `0971` (the SPU usage pairs, `setIntegerValue` of the illuminance) | MIT | `drivers/brightness/OneiOSALSDevice.cpp` (MIT), `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` |
+| DenialOfGravity/ios-redfin 23019ab4 `phone/sensors/sns.c`, `pb.c`, `sensor.c`, `test_sensd.c`, `phone/wifi/qmi.c` (Copyright (c) 2026 dipa-studio) | MIT | `runtime/bridges/sensors/sns.rs`, `pb.rs`, `mod.rs`, `tests.rs` (MIT): Qualcomm SEE client, QMI service 400 and protobuf over Linux `AF_QIPCRTR` |
+| ios-redfin `23019ab4`, `xnu/patches/1298-redfin-auto-brightness-true-tone.patch` and SPU HID `0971`/`0972` | MIT | `drivers/brightness/OneiOSALSDevice.cpp` (MIT) reposts within 15 ms of wake. `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` uses 0971's usage pairs and illuminance `setIntegerValue`. Upstream 1298 also covered True Tone. |
 | Droid-VM/UniXNU-droidvm f9121cd `package/DroidVMMotionHid.inc`, `DroidVMSensorProcessor.cpp`, `DroidVMMotion.c` (row 1, the pinned checkout) | BSD-2-Clause-Patent | staged into the HID archive by `oneios-tool kernel gen hid` (`staged/hid_motion.rs`: the compass kind, frame-driven ticks, the transport's magnetometer axes) |
 | UniXNU/ShengHidInput 24f1f3f `NativeHidInput.cpp` (row 7): the event driver's vtable copy with its 220 checked discriminators | BSD-2-Clause-Patent | `kernel/patches/oneios-hosted/hid/OneiOSALSEvents.cpp` wraps the light sensor's event driver the same way (the table exported from the staged copy) |
 | jesvi-eulah/Jesvi-iOS a13e406 `userland/src/inject_sensors.c` (pinned in `scripts/setup/get-references.sh`) | MIT (`userland/`) | what CoreBrightness checks on an ALS service (Built-In, VendorID 0x5ac, `ALSCurveInfo`, field 0xC000B): `drivers/brightness/OneiOSALSDevice.cpp` |
 
+### Account and store sources
+
+[Credits](../CREDITS.md#other-ports-code-taken-file-by-file) maps the files
+and SPDX headers. [SAPD](sapd.md) covers integration. December 2026 import
+checks were host-only.
+
+| Upstream and revision | License | Scope |
+| --- | --- | --- |
+| oosexgang/hakios-xnu-kernel (row 18) | MIT for its own injection code. See row 18 for XNU and inherited work. | `62e09f8` is the optional November 25 survey checkout. The December 3 storefront kit used `63fc2b4` (`inject_mescal.m`, `inject_store.c`, STOREFRONT switches). The [Rust builder](../tools/oneios-tool/crates/oneios-tool/src/build_sapd.rs) now defaults to `507298ae`. `scripts/sapd/build.sh` is a wrapper. |
+| DenialOfGravity/ios-redfin (row 20) | MIT, Copyright (c) 2026 dipa-studio | [Store hooks](../CREDITS.md#apple-id-sign-in-and-app-store-hooks) from `phone/store/sapd/libmescal.m` cover AppStore/accountsd/appstored, SSV/Mescal, purchases and STDRDL/STDQ downloads with iOS-version `externalVersionId` lookup. |
+| [majd/ipatool](https://github.com/majd/ipatool) v2.7.0 | MIT | `internal/sap` SAP/Mescal state machine (CoreFP under Unicorn) independently implemented in Rust for `tools/sapd`. Source of `patches/unicorn-ios.patch` and asset offsets. |
+| [EFForg/apkeep](https://github.com/EFForg/apkeep) 3356f13 (v1.1.0; `get-references.sh Apkeep`, `external/Apkeep`) | MIT | [oneios-tool corefp fetch](../tools/oneios-tool/crates/oneios-corefp/src/fetch.rs) follows `src/download_sources/apkpure.rs`. APKPure versions GET (`x-cv`/`x-sv`/`x-abis`/`x-gp`) yields URLs newest first. Stream GETs because HEAD returns 405. When Apple Music is absent, retain the first APK/XAPK with `lib/arm64-v8a/libCoreFP.so` for `image corefp-place --apk`. Discard other builds. Never install the mirror APK. |
+| [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) `ceacc01` (`anisetted/`, `compat/`, `sapd/`, `kernel-pager/`, `patches/xnu/`, `scripts/`, `tests/`) | MPL-2.0 (per-file MIT on `anisetted/{unixnu_anisetted.mm,anisetted_http.h}`, `compat/*`, `kernel-pager/*`, `tests/*`) | Original iOS 27 Apple ID, iCloud, App Store and FairPlay integration without a Secure Enclave. [File map](../CREDITS.md#native-apple-id-and-fairplay-with-appleauthstore-and-iauth) covers Anisette/ADI, `fpdec`, Absinthe/NAC, Android CoreFP, AuthKit, AMFI, `csops` and hosted pager patches 0136–0139. |
+| [apple-auth/apple-auth](https://github.com/apple-auth/apple-auth/commit/e8d4002c6eb51944d5aa05b0f45d035205939e0b) v0.1.6 `e8d4002` (`get-references.sh apple-auth`, `external/apple-auth`) | MIT | ADI / GrandSlam Anisette / Store-AMD / MD / KBSYNC (`src/adi/*`, `src/store/core.cpp`, `src/crypto/crypto.cpp`). `oneios-tool build guest anisette` applies the submodule patch `AppleAuthStore/anisetted/apple-auth-store-v1-md.patch` and builds `libapple_auth_adi.a` for `oneios-anisetted`. The clone stays outside Git. |
+| [tiann/iauth](https://github.com/tiann/iauth/commit/88c16e9be61b92914ad474b30f35a6ed5fa58670) `88c16e9` | GPL-3.0-or-later | KernelSU author’s iDroid `src/idroid_nacd.mm` and `src/auth_compat.mm` for iOS 27 sign-in/sign-out. Xiaomi 17 ran iCloud/App Store without Mac or `adb reverse`. The Unicorn ARM64 `AppleAccount` path uses a synthetic Mac identity for `X-MMe-Nas-Qualify`. |
+| [WindySha/iOSStore](https://github.com/WindySha/iOSStore/commit/9883225cbacb7af257477d009eaa2ef1dda2abba) `9883225` | MIT | HTTP Range IPSW/AEA/APFS and split dyld cache v5 `__LINKEDIT` export (`assets/{dyld_export,sap_system_os}.cpp`) → `tools/oneios-tool/crates/oneios-sapd/src/nac_fetch.rs` (`oneios-tool sapd nac-fetch`, `oneios-image`). arm64e Mach-O loader, PAC stripping, prelinked trampolines and `SapShims` (`sap/{machimage,arm64_compat,sap_prelinked,sap_shims}.cpp`) → `tools/sapd/corefp/nac_arm64.cpp`. |
+| WindySha/iOSStore `9883225`, `userland/fairplay/iOSStore` submodule | MIT (per-file SPDX kept) | The FairPlay IPA decryption engine (`app/src/main/cpp/fairplay/*.cpp`, `fairplay/current/*`, `core/` subset: `plist`, `zip`, `crypto_*`, `der`, `json`, `bytes`, `compress`, `error`, `fmt`, `fs`, `io`, `operation`, `strings`, `timeutil`) and its public vectors (`tests/data/fairplay/`). `oneios-tool build guest fairplayd` builds `oneios-fairplayd`. `userland/fairplay/tests/host-test.sh` also runs via `userland/anisette/tests/host-test.sh` and `kernel/tests/host.sh`. |
+| [UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) PR [#12](https://github.com/UniXNU/AppleAuthStore/pull/12) (`39ff0b8`, `Allenwdk/AppleAuthStore`) | MPL-2.0 repo; `redwood_fp_enroll*` GPL-3.0-or-later from GIT-LINCC/nx789j-hakios-ios26, tables from hyperion-cs/appleseum (Apache-2.0) | `userland/anisette/AppleAuthStore` submodule. Zero-VM FairPlay machine authorization (`kbsync`, `commerce/machine/authorize`, keybag, 16-byte `.cred`) without Mac or Configurator. `oneios-anisetted` compiles `AppleAuthStore/anisetted/redwood_fp_enroll.cpp`. |
+| [tiann/iauth](https://github.com/tiann/iauth/commit/dc9228b5911317964c0e497ba459767aba7d352a) `dc9228b` / [`9e2a1e3`](https://github.com/tiann/iauth/commit/9e2a1e3) (FairPlay daemon and install hooks) | GPL-3.0-or-later | `src/idroid_fairplayd.mm` and `src/auth_compat.mm` → `userland/fairplay/oneios_fairplayd.mm` and `tools/sapd/compat/OneiOSFairPlayCompat.{h,mm}`, separate from the BSD shim. Loopback `:6968`, `IPATFPA1` `.fpauth` and 16-byte credentials, state under `/private/var/oneios/fairplay`. `OneiOSCompatLogic.h` identifies `installd`. |
+
+For the two gitlinks, run `git submodule update --init userland/fairplay/iOSStore userland/anisette/AppleAuthStore`.
+The optional reference checkout for AppleAuthStore points to PR #10. The
+submodule uses Allenwdk's PR #12.
+
+**Apple input pin.** Apple `UniversalMac_27.0.1_26A434_Restore.ipsw` (`updates.cdn-apple.com/2026FallFCS/59241290-5d51-4ca8-9df4-31624b9a4eac/`)
+supplies the macOS 27.0.1 arm64 framework for `tools/sapd/src/ipsw.rs`.
+Keep Apple files in ignored `out/`, never in Git or a release. The CDN path
+can rotate. Verify `/System/Library/PrivateFrameworks/AppleAccount.framework/Versions/A/AppleAccount`
+by size (`4,771,992 B`) and SHA-256
+`3ce4f8abcfadbd1728983b7f55b23098ef2ac14a3ea6f821d43e47dd79bbd145`
+from `tiann/iauth@88c16e9` `docs/compatibility.md`.
+
 ### Apple sign-in updates (2026-12-26)
 
-- [AppleAuthStore #10](https://github.com/UniXNU/AppleAuthStore/pull/10)
-  ([`6721554`](https://github.com/UniXNU/AppleAuthStore/commit/6721554e9f47249c95f2895f1f7b8e636168aee5),
-  MIT file). The OneiOS adaptation in `OneiOSAppleID.mm` preserves the two-argument AuthKit callback and
-  uses the existing provider's paired iCloud web sign-in fields. The source reference is available with
-  `scripts/setup/get-references.sh AppleAuthStore`. Host-tested only.
-- [iAuth #6](https://github.com/tiann/iauth/pull/6)
-  ([`dc9228b`](https://github.com/tiann/iauth/commit/dc9228b5911317964c0e497ba459767aba7d352a),
-  GPL-3.0-or-later). The separate `OneiOSSignInCompat.mm` and `OneiOSSignInRetry.h` adapt the retry
-  limits for native resets and silent renewals (kept **off by default** and opt-in via
-  `ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT=1` because default throttling stalled Apple ID sign-in and triggered
-  "An Unknown Error Occurred"). They preserve AuthKit failures and never replay a cached success. Fetch the
-  source with `scripts/setup/get-references.sh iauth`. Host-tested only.
+- [AppleAuthStore #10](https://github.com/UniXNU/AppleAuthStore/pull/10) ([`6721554`](https://github.com/UniXNU/AppleAuthStore/commit/6721554e9f47249c95f2895f1f7b8e636168aee5), MIT file).
+  `OneiOSAppleID.mm` retains the two-argument AuthKit callback and paired iCloud web sign-in fields.
+  Use `scripts/setup/get-references.sh AppleAuthStore` for the reference.
+- [iAuth #6](https://github.com/tiann/iauth/pull/6) ([`dc9228b`](https://github.com/tiann/iauth/commit/dc9228b5911317964c0e497ba459767aba7d352a), GPL-3.0-or-later).
+  `OneiOSSignInCompat.mm` and `OneiOSSignInRetry.h` limit native resets and silent
+  renewals only with `ONEIOS_APPLEID_SIGNIN_RETRY_LIMIT=1`. Default throttling
+  stalled sign-in with “An Unknown Error Occurred”. Preserve failures and never
+  replay cached success. Use `scripts/setup/get-references.sh iauth` for the reference.
 
 ### The ios-sweet fork network
 
-492 forks listed on 2026-11-10 (the API's counter says 900). Filtered by description and by forks/stars:
+On November 10 the API counted 900 forks and listed 492. Filtering descriptions,
+forks and stars found no Galaxy S24, SM8650 or Adreno 750 target.
 
-- **SM8650, Adreno 750, Galaxy S24: none.** Nearest: `LumenMarch/ios-nuwa` (SM8550), `palazik/ios-dodge` (SM8750,
-  xnu-8796), `xNekom/ios-mondrian` and `vizPilot/ios-b4q` (SM8475).
-- **Samsung:** `syncmodz/ios-s9` 646570b (Galaxy S9, SDM845, MIT: home screen, CPU-rendered, flashed to `boot` from
-  TWRP), `tomaswarner/ios-dm3q` (S23 Ultra, SM8550) and `vizPilot/ios-b4q` (Z Flip 4): READMEs still the upstream
-  text, no recorded boot. `chenzikang/z3q-port`, `dmyslisz/ios-a71`, Exynos ports (`ios-great-exynos`, `ios-o1s`,
-  `ios-z3s-opus`). UniXNU side: `kmu1757/UniXNU-y2q` (Tab S7+/S20+, SM8250, iPadOS 18.7),
-  `RigoLigoRLC/unixnu-adreno6xx` (Tab S7 FE, A642L). All need an unlocked bootloader and replace Android; none
-  runs beside One UI.
-- **Emulator forks** (`lgrachov/ios-qemu`, `alxb421/ios-vm`, `MRHRTZ/ios-emulator`): iOS 16 on QEMU's virt board.
-- The ports iOSPlus10 lists (ios-flame, ios-sailfish, Bergamota/Chlorophyll, hackios, ios-topaz, ios-apollo,
-  UniXNU-pong, UniXNU-zeta) are pinned in `/home/akshay/Documents/GitHub/iOSPlus10/scripts/setup/get-references.sh`
-  and are not repeated here. For OneiOS: UniXNU-zeta is the non-PAC shared-cache rewrite the owner ruled out;
-  sailfish/flame/hackios GPU work is Mesa freedreno + EAGL shims for iOS 16 on bare metal (superseded by row 4);
-  UniXNU-pong (A730) and UniXNU-sheng (A740) are the native Turnip-on-XNU precedents the Droid-VM stack grew from.
+| Group | Survey findings |
+| --- | --- |
+| Nearby chips | `LumenMarch/ios-nuwa` (SM8550), `palazik/ios-dodge` (SM8750, xnu-8796), `xNekom/ios-mondrian` and `vizPilot/ios-b4q` (SM8475). |
+| Samsung | `syncmodz/ios-s9` 646570b (Galaxy S9, SDM845, MIT) reached a CPU-rendered home screen after TWRP flashed `boot`. `tomaswarner/ios-dm3q` (S23 Ultra, SM8550) and `vizPilot/ios-b4q` (Z Flip 4) retained upstream READMEs without boot evidence. Also `chenzikang/z3q-port`, `dmyslisz/ios-a71` and Exynos `ios-great-exynos`, `ios-o1s`, `ios-z3s-opus`. |
+| Samsung UniXNU | `kmu1757/UniXNU-y2q` (Tab S7+/S20+, SM8250, iPadOS 18.7), `RigoLigoRLC/unixnu-adreno6xx` (Tab S7 FE, A642L). The surveyed Samsung ports require an unlocked bootloader and replace Android. |
+| Emulators | `lgrachov/ios-qemu`, `alxb421/ios-vm` and `MRHRTZ/ios-emulator` use iOS 16 on QEMU's virt board. |
+| `iOSPlus10/scripts/setup/get-references.sh` | ios-flame, ios-sailfish and hackios used bare-metal iOS 16 Mesa freedreno + EAGL shims. UniXNU-pong (A730) and UniXNU-sheng (A740) pioneered native Turnip on XNU before Droid-VM. The UniXNU-zeta non-PAC cache rewrite is out of scope. Also Bergamota/Chlorophyll, ios-topaz and ios-apollo. |
 
-The UniXNU catalogue (`Portsmith-iOS` 8794f29, `ports/catalog/unixnu-devices.toml`, 265 records) lists eight
-SM8650 boards (row 15 and `houji` forks); none has Metal.
+[Portsmith-iOS](https://github.com/Chromitsune/Portsmith-iOS) `8794f29`
+listed eight SM8650 boards among 265 `ports/catalog/unixnu-devices.toml`
+records (row 15 and houji forks). None listed Metal.
 
 ### Ports read for the GPU, heat and stability (2026-11-25)
 
-Read for [ports-2026-11-25-gpu.md](ports-2026-11-25-gpu.md) (what to port, ranked, with switches and proof lines). No
-pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2026-11-25, not booted): Turnip's submit split
-(`fb9fb47`, `userland/metal/turnip-submit-split.patch`), the reflection crash fix (`3c46b5e`, a frontend edit of
-`ios metal-stage-edit`) and the write-only present buffers (`cdb297bbf`, rewritten in Rust in
-`runtime/display/src/xhd/present.rs`; CREDITS.md).
+The [GPU survey](ports-2026-11-25-gpu.md) records switches and evidence.
+These revisions left the build pins unchanged. Initial ports had no phone
+boot. They included Turnip submit splitting (`fb9fb47`,
+`userland/metal/turnip-submit-split.patch`), the reflection fix (`3c46b5e`,
+`ios metal-stage-edit` frontend) and write-only present buffers
+(`cdb297bbf`, Rust rewrite in `runtime/display/src/xhd/present.rs`).
 
-| Repo, commit read | Licence | What is in it for us |
+| Upstream revision | License | Finding |
 | --- | --- | --- |
 | [Droid-VM/NativeMetal](https://github.com/Droid-VM/NativeMetal) `935c468` (`wip/hackintosh`, 153 commits past our b0d6a07) | MIT | purgeable discard, single-sample default, system shader cache, YCbCr planes, wallpaper freeze, the cameracaptured reflection crash fix `3c46b5e` |
 | [Droid-VM/UniXNU](https://github.com/Droid-VM/UniXNU) `8789b8d` (`wip/hackintosh`, 32 past our 62d0b11) | BSD-2-Clause-Patent | the stack on metal2vulkan `555b13d5` (`421e982`); Turnip's submit split at command buffers (`fb9fb47`, the render-server start hang) |
@@ -263,49 +337,41 @@ pin changed; the commits are those read. Taken since (fix/s24-fps-heat-camera, 2
 | [superboyyy/hakios-arm64e-dada](https://github.com/superboyyy/hakios-arm64e-dada) `f1ae906` (`gpu2/`) | none stated | nothing new beyond 0101/0102 |
 | [kerrinz/UniXNU-zorn](https://github.com/kerrinz/UniXNU-zorn), [tenku-png/UniXNU-caihong](https://github.com/tenku-png/UniXNU-caihong), [alpersamur3/asoft-ios-android](https://github.com/alpersamur3/asoft-ios-android), [UniXNU/UniXNU-sheng](https://github.com/UniXNU/UniXNU-sheng) | BSD-2-Clause-Patent; none; MIT; BSD-2-Clause-Patent | nothing to take for these areas |
 
-## 4. What the S24 Ultra still lacks that nobody has published
+## 4. S24 Ultra implementation status
 
-1. **drm2kgsl without crosvm.** It is written against virglrenderer's context API and crosvm's guest-memory memfd.
-   xnuhost must either link virglrenderer and present the same blob/pool behaviour, or lift the file. Nobody has
-   run it outside crosvm.
-2. **`/dev/udmabuf` on Samsung's kernel [U].** drm2kgsl imports guest pages only through udmabuf. On Droid-VM's
-   6.1 phones the device comes from a module (`gunyah_host_mod`, "udmabuf: provide or repair"). If the S24 Ultra's
-   kernel has no udmabuf and no module loads, the missing piece is an import by address
-   (`KGSL_USER_MEM_TYPE_ADDR` on xnuhost's own mapping of guest RAM) or dma-heap-backed guest RAM. Neither exists
-   anywhere. Check first: `ls -l /dev/udmabuf /dev/dma_heap/system` and whether the SELinux domain may open them.
-3. **KGSL VBO on One UI 9's KGSL [U]**: `KGSL_MEMFLAGS_VBO` and `GPUMEM_BIND_RANGES` work on OnePlus's SM8650
-   6.1.118; Samsung's build is expected to match but is unverified. The probe is the first 60 lines of
-   `drm2kgsl_renderer_probe`.
-4. **An iPhone (not iPad) on this stack.** Every working guest is iPad17,3 or iPad7,1. Unpublished for iPhone18,2:
-   the plug-in's QuartzCore/RenderBox hook addresses, `legacy-display-24A446.json` and `hid-device-24A446.json`
-   for the iPhone kernelcache, @3x scale, Dynamic Island metrics, CommCenter idling without a baseband.
-5. **A display path to SurfaceFlinger without the DroidVM app.** crosvm presents through the app's Surface; a root
-   SurfaceControl/AHardwareBuffer presenter for a KGSL-imported frame is new.
-6. **virtio-snd, virtio-net and battery device sides on Android** (AAudio, tap/NAT, `/sys/class/power_supply`; written since in `runtime/bridges`, in C, and in Rust since 2026-11-23, [hardware.md](hardware.md)):
-   crosvm's are Rust and partly inside the DroidVM app.
-7. **Wi-Fi state bridge** (One UI's SSID, RSSI and scan results into `DroidVMWifi.inc`'s station), telephony, GNSS
-   and haptics for an iOS guest: Droid-VM has the host and Linux-guest halves only (2026-11-10).
-8. **Any native or Samsung-specific work for the S24 series**: no XNU port, no ios-sweet fork, no UniXNU board.
-9. **A user-mode XNU.** Still unpublished anywhere; Droid-VM's own feasibility note stops at a recommendation.
+The [original gaps](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/references.md#4-what-the-s24-ultra-still-lacks-that-nobody-has-published)
+predated the hosted port. Use these references for current limits.
+
+| Original question | Current implementation and evidence |
+| --- | --- |
+| User-mode XNU without crosvm or a bare-metal Samsung board | [Hosted XNU](architecture.md) runs XNU in a Linux process and uses the renderer subset described above. |
+| One UI 9 KGSL VBO, bind ranges and `/dev/udmabuf` access | OnePlus 6.1.118's `drm2kgsl_renderer_probe` was insufficient evidence. The [S24 Ultra import](gpu-kernel.md#41-why-the-first-s24-ultra-import-ran-out-of-memory) exhausted a 256 GiB aperture. Leave headroom, chunk imports and check SELinux access. See [SVM and heap alternatives](gpu-kernel.md#42-guest-memory-import-options), including `KGSL_USER_MEM_TYPE_ADDR`. |
+| iPhone18,2 instead of iPad17,3 or iPad7,1 | Verify [QuartzCore/RenderBox identity](gpu-metal.md#quartzcore-hook-identity), per-build display and HID layouts, @3x scale and Dynamic Island metrics. Hosted XNU runs [CommCenter-noncellular](cellular.md) without a baseband. |
+| Presentation without the DroidVM app | [Display helper](../runtime/display/README.md) and SurfaceFlinger paths. |
+| Android device models and radio bridges | [Audio](hardware-audio.md), [Wi-Fi and network](hardware-wifi.md), [battery](hardware-power.md) (`/sys/class/power_supply`), [telephony](cellular.md), [GNSS](hardware-radio.md) and [haptics](hardware-haptics.md) distinguish implementation from device evidence. |
 
 ## 5. Licences and rules
 
-- Kernel-linked sources we take are BSD-2-Clause-Patent or MIT. metal2vulkan (GPL-2.0-or-later or LGPL-3.0-or-later)
-  and Mesa (MIT) are user space, never linked into `kernel.kc`: built into the Metal plug-in. Since 2026-11-24 a
-  release's runtime package carries that plug-in as a binary (`lib/guest/`, [releases.md](releases.md)), so it is
-  distributed: `lib/guest/NOTICE` holds the licence texts of every source it is built from and each source's URL and
-  commit (the corresponding source; OneiOS's own patches to them are in `userland/metal/` at the package's commit).
-  Not checked: the licence notices of the Rust crates metal2vulkan's Cargo.lock pulls in (most say MIT or Apache-2.0;
-  a guess, not read one by one).
-- `droidvm-meta-repo` and `gunyah_host_mod` are GPL: read the plans, do not copy text or code into MIT files.
-- `macOS-DroidVM`, `UniXNU-shennong`, `hakios-sm8650`, `UniXNU-NX769J`, `UniXNU-meizu21`, `UniXNU-PHY120` state no
-  licence: read only.
-- Code adapted from a reference goes into our own file with a comment naming the repo, file and commit.
-- No firmware, no Apple files and no release assets are fetched by `get-references.sh`. `UniXNU/AdrenoFirmware` is
-  source for the GMU's HFI protocol, not a blob, and is not needed here.
-- A pin moves by a new commit in `scripts/setup/get-references.sh` (or `kernel/pins.sh` for the kernel's four), with
-  the reason in the commit message.
-
+- Retain per-file notices. Credit adapted code with upstream repository, file
+  and commit. [Kernel notices](../kernel/NOTICE.kernel) cover XNU and other
+  APSL-2.0 sources, BSD-2-Clause-Patent drivers and Apache-2.0 libfirehose_kernel.
+  Some drivers use MIT. Keep the original BSD, CMU Mach, NetBSD and FreeBSD notices.
+- Mesa (MIT plus its component licenses) and metal2vulkan (GPL-2.0-or-later
+  or LGPL-3.0-or-later) stay in user space, outside `kernel.kc`.
+  [Runtime packages](releases.md) have shipped binary guest plug-ins since
+  November 24, 2026. The [packager](../tools/oneios-tool/crates/oneios-tool/src/build_package.rs)
+  records source URLs, revisions and license texts in `lib/guest/NOTICE` for the
+  selected backend. Use `userland/metal/` at the `runtime.json` commit for
+  OneiOS patches. The survey did not audit each transitive crate in
+  metal2vulkan's `Cargo.lock`. MIT or Apache-2.0 was an unverified expectation.
+- Keep GPL material from `droidvm-meta-repo` and `gunyah_host_mod` out of
+  MIT files. Treat `macOS-DroidVM`, `UniXNU-shennong`, `hakios-sm8650`,
+  `UniXNU-NX769J`, `UniXNU-meizu21` and `UniXNU-PHY120` as read-only.
+  The survey found no license.
+- The reference script fetches no firmware, proprietary Apple files or release assets.
+  `UniXNU/AdrenoFirmware` describes GMU HFI in source and is unnecessary here.
+- Change pins in the owning table, update this index and explain the change
+  in the commit. Keep each upstream and local patch separate.
 
 ## Native runtime reference pin
 
@@ -313,32 +379,16 @@ The GPL-3.0-or-later [iDroid submodule](https://github.com/tiann/iDroid/tree/1a7
 at `external/ikernel-oneios` and [IDROID_COMMIT](../tools/oneios-tool/crates/oneios-tool/src/build_ikernel.rs)
 both pin `1a7bdada05131e92e64c99215f5cbeb6381c6528`. Update the gitlink and constant together.
 These supply the C++ reference, iOS guest sources and tests, and optional Go firmware tool.
-The [first 117 commits](port-handoff/idroid-2ec513e1.md) since `60710777`
-are mapped to native ports, earlier equivalents or integration limits.
-The [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md)
-include changes to the native scheduler, IOKit, motion and GPU helpers.
-The [next 440 changes](port-handoff/idroid-1a7bdada.md) include the ten commits between
-that audit and the previous gitlink, followed by the 430 commits from there to this pin.
-The runtime uses the Rust port in `bin/ikernel`. The C++ reference binary
-is built separately with `oneios-tool build ikernel ref`.
-For clones that still point at the old fork or skip submodule updates, run both commands.
+The runtime uses Rust `bin/ikernel`. `oneios-tool build ikernel ref` separately
+builds the C++ reference. For a stale submodule URL or missing checkout,
+preserve local edits before updating the submodule.
 
 ```sh
 git submodule sync -- external/ikernel-oneios
 git submodule update --init --checkout -- external/ikernel-oneios
 ```
 
-The FairPlay and Apple ID submodules are checked out the same way:
-
-```sh
-git submodule update --init userland/fairplay/iOSStore userland/anisette/AppleAuthStore
-```
-
-`userland/fairplay/iOSStore` pins WindySha/iOSStore `9883225` (MIT, the FairPlay engine) and
-`userland/anisette/AppleAuthStore` pins UniXNU/AppleAuthStore PR #12 `39ff0b8`
-(`Allenwdk/AppleAuthStore`, `redwood_fp_enroll.*` and `apple-auth-store-v1-md.patch`).
-
-The [builder](building.md#native-runtime-build-ikernel-and-phone-ikernel) archives each exact commit
+Unless `--src` selects a local source, the [builder](building.md#native-runtime-build-ikernel-and-phone-ikernel) archives the exact commit
 from `IDROID_REF`, the submodule, `out/ref/idroid` or `out/ikernel-cache/idroid.git`, in that order.
 Missing revisions are shallow-fetched from upstream into the last store. A checkout is optional.
 
@@ -348,19 +398,15 @@ It pairs [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899c
 with [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a).
 Mesa remains at `fe24cbae` and libadrenotools at `8fae8ce2`. Each upstream patch is applied
 in [manifest order](port-handoff/gpu-patches.md), followed by the numbered Android
-and userland patches. The December 16 manifests add
-[decoder thread priority](https://github.com/tiann/iDroid/commit/8f09d15),
-[threadgroup addresses on phi edges](https://github.com/tiann/iDroid/commit/58dfe83),
-[Adreno render area alignment](https://github.com/tiann/iDroid/commit/32bc7ab)
-and [PanVK host memory imports](https://github.com/tiann/iDroid/commit/a0ccdf0f4ab30422ed59f0c8723cf93fed50dfda).
-The [queue policy overlay](../runtime/ikernel-gpuhost/patches/reims-vgpu/0024-apply-queue-policy-after-decoder-hints.patch)
-applies the OneiOS priorities after the upstream hint. The December 18 manifests add
-[presents at their writers' submission](https://github.com/tiann/iDroid/pull/3422), which
-OneiOS keeps behind `IKERNEL_QUEUE_DISPLAY=1` on Android (set on every phone), and 68 other GPU patches. The
-[port notes](port-handoff/idroid-ab9709aa.md) list the OneiOS patches this changed. The December 19
-manifests add 24 more; see the [225b97ce port notes](port-handoff/idroid-225b97ce.md). `60710777` adds one Reims Metal
-shell test fixture patch (`#3903`) and `kqrearm` paired socket filter checks (`#3897`).
-The [December 21 rebase](https://github.com/tiann/iDroid/pull/4215) replaces six local
-patches and keeps ReplayKit, AirPlay, Maps and XR10 fixes in manifest order.
-The hosted XNU bridges retain
-their own pins. See [Native iOS runtime](native-runtime.md) for licensing and driver boundaries.
+and userland patches. Hosted XNU bridges have separate pins. See
+[Native iOS runtime](native-runtime.md) for licensing and driver boundaries.
+
+| Audit | Scope |
+| --- | --- |
+| December 16 | [Decoder thread priority](https://github.com/tiann/iDroid/commit/8f09d15), [threadgroup addresses on phi edges](https://github.com/tiann/iDroid/commit/58dfe83), [Adreno render area alignment](https://github.com/tiann/iDroid/commit/32bc7ab) and [PanVK host memory imports](https://github.com/tiann/iDroid/commit/a0ccdf0f4ab30422ed59f0c8723cf93fed50dfda). The [queue overlay](../runtime/ikernel-gpuhost/patches/reims-vgpu/0024-apply-queue-policy-after-decoder-hints.patch) applies OneiOS priorities after the upstream hint. |
+| [December 18](port-handoff/idroid-ab9709aa.md) | [Present at writer submission](https://github.com/tiann/iDroid/pull/3422) and 68 other GPU patches. Android [defaults](../runtime/xnuhost/src/ikernel_host/run.rs) to `IKERNEL_QUEUE_DISPLAY=1` via `queued-present`, preserving an explicit environment value. |
+| [December 19](port-handoff/idroid-225b97ce.md) | 24 more patches at `225b97ce`. `60710777` added the Reims Metal shell test fixture (#3903) and `kqrearm` paired socket filter checks (#3897). |
+| [December 21 rebase](https://github.com/tiann/iDroid/pull/4215) | Replaced six local patches and kept ReplayKit, AirPlay, Maps and XR10 fixes in manifest order. |
+| [First 117 commits](port-handoff/idroid-2ec513e1.md) after `60710777` | Native ports, earlier equivalents and integration limits. |
+| [25 commits after the AirPlay sender](port-handoff/idroid-40914818.md) | Native scheduler, IOKit, motion and GPU helpers. |
+| [Next 440 changes](port-handoff/idroid-1a7bdada.md) | Ten through the previous gitlink and 430 more to the current pin. |

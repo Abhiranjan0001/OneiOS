@@ -1,90 +1,43 @@
 # Native DNS failure handling after the Boot 42 capture
 
-## Phone evidence
+On [S24 Ultra Boot 42](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/boot42-dns.md#phone-evidence), two IPv4 en0
+`receive_dns` failures after 2.423 and 2.426 s immediately preceded
+WebKit `-1003`. Of 61 `NoSuchRecord` lines, 39 fell at 2.400–2.499 s.
+One query can produce multiple lines. Guest and host dates differed
+by a day. Two 1.2 s upstream timeouts could explain this duration.
+Replies, exact deadlines and browser throughput impact remain unknown.
 
-In the S24 Ultra capture `out/session-logs/2026-12-14/boot42/loading/ioslog.txt`,
-lines 9277560 and 9277562 report resolver `receive_dns` failures with
-`NoSuchRecord` after 2.423 and 2.426 seconds. Both paths were satisfied
-over IPv4 on en0. Lines 9277569, 9278613 and 9280037 show network and
-WebKit error `-1003` immediately afterward. Across that file, 39 of 61
-`receive_dns` lines containing `NoSuchRecord` report durations between
-2.400 and 2.499 seconds. One lookup can produce several log lines.
+## Resolver contract
 
-The decoded entries are dated 2026-12-13 at 13:46:41, while the host
-capture is dated 2026-12-14. The duration is consistent with two 1.2 s
-upstream timeouts. The capture cannot identify the upstream replies,
-prove a particular lookup hit both deadlines or establish an effect on
-the measured browser transfer rate.
+[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) separated [upstream failure](native-dns.md) from a completed
+negative lookup. Earlier [iKernel](../../runtime/ikernel/src/bsd_net.rs) and the [default guest helper](../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs)
+both converted failures to empty success.
 
-## Resolver change in [PR 275](https://github.com/akshaynexus/OneiOS/pull/275)
+| Upstream | `net.idroid.resolve4` | Loopback UDP |
+| --- | --- | --- |
+| A records | Ordered packed IPv4 addresses | Ordered A records, ≤16 within 512 bytes |
+| NODATA or NXDOMAIN | Success, zero length | NOERROR, zero answers |
+| No usable reply | Darwin EAGAIN, zero length | SERVFAIL, zero answers |
 
-The [native uplink](../../runtime/xnuhost/src/ikernel_host/net_uplink.rs)
-publishes up to four distinct usable DNS servers for the selected link.
-Wi-Fi uses the active DHCP list. During takeover a selected resolver file
-remains authoritative even when empty. A timeout, invalid reply or
-temporary server error advances to the next configured server. A completed
-negative response ends that lookup.
+The private ABI combines both negative cases. [Native SAPD](../../tools/sapd/README.md#native-takeover-dns) propagates
+errors, preserves order and can retry warm-up after a network change.
+No SAPD update is needed. See [DNS-SD ownership and reference builds](airplay-resolver.md).
 
-Previously [iKernel](../../runtime/ikernel/src/bsd_net.rs) converted
-exhausted direct DNS attempts into a successful empty `net.idroid.resolve4`
-result. The [default guest helper](../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs)
-also turned a failed sysctl into an empty `NOERROR` reply. Both paths
-could tell the client that a record was absent without a usable DNS reply.
+## Verification
 
-| Upstream outcome | Native sysctl | Default loopback UDP reply |
-|---|---|---|
-| A records | Packed IPv4 addresses in response order | A records in order, up to 16 and the 512-byte packet limit |
-| NODATA or NXDOMAIN | Successful zero-length result | Existing `NOERROR` with zero answers |
-| No usable response from the configured servers | Darwin `EAGAIN`, zero length | `SERVFAIL`, zero answers |
-
-The private IPv4 ABI has always combined NODATA and NXDOMAIN. The fix
-keeps that contract and separates temporary failure. The next lookup
-reads the live resolver configuration again. No extra upstream, retry
-timer, address sorting or hostname rule was added. Standalone Android
-resolver selection, the [stock DNS-SD owner](airplay-resolver.md),
-the multicast boundary, the [lease publisher](boot40-routability.md)
-and explicit `--fwprep-ref` builds keep their prior behavior.
-
-[Native SAPD](../../tools/sapd/README.md#native-takeover-dns) already
-propagates sysctl errors and preserves address order. Its next warm-up
-can retry after a network change. It needs no binary change.
-
-## Host validation and build
-
-From the checkout with the normal local build dependencies, including
-the host Unicorn library for SAPD, run the following.
+With the host Unicorn dependency installed for SAPD, run
 
 ```sh
-(cd runtime/ikernel && cargo fmt --all --check && cargo test --locked --offline -- --test-threads=1)
-(cd runtime/ikernel && cargo check --locked --offline --target aarch64-linux-android)
-(cd tools/sapd && cargo test --locked --offline httpc::tests::native_dns)
-(cd tools/oneios-tool && cargo fmt --all --check)
-(cd tools/oneios-tool && cargo test --locked --offline -p oneios-fwprep --lib)
-(cd tools/oneios-tool && cargo test --locked --offline -p oneios-tool --bin oneios-tool build_ikernel_guest::tests)
-(cd tools/oneios-tool && cargo build --locked --offline -p oneios-tool --bin oneios-tool)
-T=tools/oneios-tool/target/debug/oneios-tool
-"$T" build ikernel guest --guest-parts dns --out out/boot43-dns
-DNS=out/boot43-dns/guest/usr/libexec/idroid-dns
-"$T" ios codesign --verify "$DNS"
-"$T" ios macho-check "$DNS"
+cargo test --locked --offline --manifest-path runtime/ikernel/Cargo.toml dns -- --test-threads=1
+cargo test --locked --offline --manifest-path tools/sapd/Cargo.toml httpc::tests::native_dns
 ```
 
-The new failure case reproduced the old helper's incorrect reply.
-The updated guest builder passed 13 tests. The fwprep suite passed 101,
-SAPD passed both native DNS tests and iKernel passed 299 with three
-existing ignores. The ten DNS-filtered iKernel tests, Android target
-check and formatting also passed. The generated UDP reply function
-handled eight simulated packets under ASan and UBSan, covering two
-sysctl failure forms, an empty answer, two ordered IPv4 addresses,
-AAAA and local A, SRV and TXT questions. The signed arm64e helper
-passed signature verification and all 73 symbol checks.
+The previous helper failed the error fixture. ASan/UBSan replay of eight
+packets covered two sysctl failures, an empty answer, two ordered addresses,
+AAAA and local A, SRV and TXT. The signed arm64e helper resolved 73 imports.
 
-## Device validation
-
-**Host-tested only.** Update iKernel and the default signed DNS helper
-together. With iOS stopped, include `--dns "$DNS"` in the matching
-`oneios-tool phone ikernel sync-v54` operation. Keep the previous iKernel,
-helper and matching job cache for rollback. Verify ordinary WebKit loads
-before and after Wi-Fi rejoin and check DNS-SD discovery. A controlled
-upstream timeout should yield a temporary failure. A subsequent lookup
-should succeed when the configured resolver responds again.
+For device validation update iKernel and the signed helper together using
+[the migration and rollback procedure](airplay-resolver.md#validation-and-staging).
+Require temporary failure on controlled upstream timeout and recovery
+on the next healthy lookup. Verify WebKit and DNS-SD before and after
+Wi-Fi rejoin separately. The fix has host evidence only.
