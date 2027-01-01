@@ -40,6 +40,14 @@ requires all of `image/`, `image.conf`, `image.ids` and `image.sha256` absent,
 verified iKernel iOS 24B156 or 24C69 root. Partial stages still require image checks.
 `phone image-check` always requires the hosted image. This exception has host coverage only.
 
+After an unexpected exit, run `oneios-tool phone ikernel status` promptly and match
+the `Android kernel OOM` lines to the process's Linux host PID and exit time. The
+buffer can include other sessions and Android processes, and Linux reuses PIDs. Up
+to three recent victims show a kernel timestamp in seconds when available and total
+RSS in KiB with its anonymous, file and shared parts. Process names and raw kernel
+messages stay on the phone. A `SIGKILL` alone cannot identify the cause, and a
+missing match cannot rule out an OOM kill.
+
 ### Select a symptom
 
 | Symptom | Check and interpretation |

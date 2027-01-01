@@ -97,6 +97,8 @@ static IMP oneios_original_ssv_signature_with_data;
 static IMP oneios_original_ssv_sign_data_completion;
 static IMP oneios_original_ic_sap_sign_data;
 static IMP oneios_original_ic_sap_verify_sig;
+static IMP oneios_original_ic_fpsap_init;
+static IMP oneios_original_ic_fpsap_exchange;
 static IMP oneios_original_ic_fpsap_sign_data;
 static IMP oneios_original_ic_fpsap_process_resp;
 static IMP oneios_original_ams_data_task_signpost;
@@ -127,6 +129,8 @@ static BOOL oneios_ssv_signature_with_data_hooked;
 static BOOL oneios_ssv_sign_data_completion_hooked;
 static BOOL oneios_ic_sap_sign_data_hooked;
 static BOOL oneios_ic_sap_verify_sig_hooked;
+static BOOL oneios_ic_fpsap_init_hooked;
+static BOOL oneios_ic_fpsap_exchange_hooked;
 static BOOL oneios_ic_fpsap_sign_data_hooked;
 static BOOL oneios_ic_fpsap_process_resp_hooked;
 static BOOL oneios_ams_data_task_signpost_hooked;
@@ -1776,13 +1780,14 @@ static void oneios_ic_sap_sign_data(id self, SEL selector, id data,
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(NSData *, NSError *))>(
         oneios_original_ic_sap_sign_data);
-    if (![data isKindOfClass:NSData.class] || !completionHandler) {
+    if (!completionHandler || (data != nil && ![data isKindOfClass:NSData.class])) {
         original(self, selector, data, completionHandler);
         return;
     }
-    NSUInteger inputLength = static_cast<NSData *>(data).length;
+    NSData *payload = (data != nil) ? static_cast<NSData *>(data) : [NSData data];
+    NSUInteger inputLength = payload.length;
     void (^cb)(NSData *, NSError *) = [completionHandler copy];
-    oneios_sapd_sign_async(data, 20.0, ^(NSData *signature, NSError *error) {
+    oneios_sapd_sign_async(payload, 20.0, ^(NSData *signature, NSError *error) {
         if (signature.length > 0) {
             os_log(OS_LOG_DEFAULT, "OneiOSAppleID: ICSAPSession signData %lu B -> sapd %lu B",
                    static_cast<unsigned long>(inputLength), static_cast<unsigned long>(signature.length));
@@ -1795,6 +1800,35 @@ static void oneios_ic_sap_sign_data(id self, SEL selector, id data,
                      static_cast<unsigned long>(inputLength), error);
         original(self, selector, data, cb);
     });
+}
+
+static NS_RETURNS_RETAINED id oneios_ic_fpsap_init(__attribute__((ns_consumed)) id self, SEL selector,
+                                                   NSError *__autoreleasing *errorOut)
+{
+    typedef NS_RETURNS_RETAINED id (*InitSuperFn)(struct objc_super *, SEL);
+    (void)selector;
+    struct objc_super sup = {self, class_getSuperclass(object_getClass(self))};
+    id obj = reinterpret_cast<InitSuperFn>(objc_msgSendSuper)(&sup, @selector(init));
+    if (errorOut)
+        *errorOut = nil;
+    return obj;
+}
+
+static BOOL oneios_ic_fpsap_exchange(id self, SEL selector, unsigned int sapVersion, id data,
+                                     NSData *__autoreleasing *outData, signed char *exchangeStatusOut,
+                                     NSError *__autoreleasing *errorOut)
+{
+    (void)self;
+    (void)selector;
+    (void)sapVersion;
+    (void)data;
+    if (outData)
+        *outData = nil;
+    if (exchangeStatusOut)
+        *exchangeStatusOut = 0; // complete
+    if (errorOut)
+        *errorOut = nil;
+    return YES;
 }
 
 static void oneios_ic_sap_verify_sig(id self, SEL selector, id signatureData, id data,
@@ -2252,7 +2286,7 @@ static NSURL *oneios_url_with_aligned_guid(NSURL *url, NSString *storeGuid)
 }
 
 static void oneios_log_store_alignment(const char *source, NSString *host, BOOL setUA, BOOL setGuid, BOOL setAMD,
-                                       BOOL hasAuth, BOOL hasXToken, BOOL hasDsid, BOOL hasCookie)
+                                       BOOL hadAMD, BOOL hasAuth, BOOL hasXToken, BOOL hasDsid, BOOL hasCookie)
 {
     static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
     static NSMutableDictionary<NSString *, NSNumber *> *counts;
@@ -2272,10 +2306,10 @@ static void oneios_log_store_alignment(const char *source, NSString *host, BOOL 
     os_unfair_lock_unlock(&lock);
     if (shouldLog) {
         os_log(OS_LOG_DEFAULT,
-               "OneiOSAppleID: aligned %{public}s host=%{public}@ ua=%d guid=%d amd=%d auth=%d "
+               "OneiOSAppleID: aligned %{public}s host=%{public}@ ua=%d guid=%d amd=%d(had=%d) auth=%d "
                "xtok=%d dsid=%d ck=%d (#%lu)",
-               source ? source : "?", key, setUA ? 1 : 0, setGuid ? 1 : 0, setAMD ? 1 : 0, hasAuth ? 1 : 0,
-               hasXToken ? 1 : 0, hasDsid ? 1 : 0, hasCookie ? 1 : 0, static_cast<unsigned long>(n));
+               source ? source : "?", key, setUA ? 1 : 0, setGuid ? 1 : 0, setAMD ? 1 : 0, hadAMD ? 1 : 0,
+               hasAuth ? 1 : 0, hasXToken ? 1 : 0, hasDsid ? 1 : 0, hasCookie ? 1 : 0, static_cast<unsigned long>(n));
     }
 }
 #endif
@@ -2414,7 +2448,7 @@ static id oneios_maybe_rewrite_store_request(id request)
         }
     }
     if (didUA || didGuid || didAMD)
-        oneios_log_store_alignment("ams", host, didUA, didGuid, didAMD, hasStoreAuth, hasXToken, hasDsid,
+        oneios_log_store_alignment("ams", host, didUA, didGuid, didAMD, hasAMD, hasStoreAuth, hasXToken, hasDsid,
                                    hasStoreCookie);
 #else
     (void)didUA;
@@ -2628,7 +2662,7 @@ static id oneios_align_session_request_headers(id request)
             [rewritten setValue:amdHeaders[key] forHTTPHeaderField:key];
     }
 #if !ONEIOS_APPLEID_TEST
-    oneios_log_store_alignment("session", host, needUA, needGuidHeader || needGuidQuery, needAMD, hasStoreAuth,
+    oneios_log_store_alignment("session", host, needUA, needGuidHeader || needGuidQuery, needAMD, hasAMD, hasStoreAuth,
                                hasXToken, hasDsid, hasStoreCookie);
 #endif
     return rewritten;
@@ -3017,6 +3051,23 @@ BOOL oneios_appleid_activate_ic_signing(Class icSAPSession, Class icFPSAPContext
                         @"-[ICSAPSession verifySignatureData:forData:withCompletionHandler:]");
     }
     if (icFPSAPContext) {
+        static const char *const kFpsapInitArgs[] = {"@", ":", "^@"};
+        static const char *const kFpsapExchArgs[] = {"@", ":", "INT", "@", "^@", "*", "^@"};
+        if (class_getInstanceMethod(icFPSAPContext, sel_registerName("initReturningError:"))) {
+            oneios_try_hook(&ok, &first, icFPSAPContext, "initReturningError:", "@", kFpsapInitArgs,
+                            sizeof(kFpsapInitArgs) / sizeof(kFpsapInitArgs[0]),
+                            reinterpret_cast<IMP>(oneios_ic_fpsap_init), &oneios_original_ic_fpsap_init,
+                            &oneios_ic_fpsap_init_hooked, @"-[ICFPSAPContext initReturningError:]");
+        }
+        if (class_getInstanceMethod(icFPSAPContext,
+                                    sel_registerName("exchangeWithSAPVersion:data:returningData:exchangeStatus:error:"))) {
+            oneios_try_hook(&ok, &first, icFPSAPContext,
+                            "exchangeWithSAPVersion:data:returningData:exchangeStatus:error:", "BOOL", kFpsapExchArgs,
+                            sizeof(kFpsapExchArgs) / sizeof(kFpsapExchArgs[0]),
+                            reinterpret_cast<IMP>(oneios_ic_fpsap_exchange), &oneios_original_ic_fpsap_exchange,
+                            &oneios_ic_fpsap_exchange_hooked,
+                            @"-[ICFPSAPContext exchangeWithSAPVersion:data:returningData:exchangeStatus:error:]");
+        }
         oneios_try_hook(&ok, &first, icFPSAPContext, "signData:returningSignatureData:error:", "BOOL", kFpsapSignArgs,
                         sizeof(kFpsapSignArgs) / sizeof(kFpsapSignArgs[0]),
                         reinterpret_cast<IMP>(oneios_ic_fpsap_sign_data), &oneios_original_ic_fpsap_sign_data,
@@ -3340,6 +3391,8 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_ssv_sign_data_completion = NULL;
     oneios_original_ic_sap_sign_data = NULL;
     oneios_original_ic_sap_verify_sig = NULL;
+    oneios_original_ic_fpsap_init = NULL;
+    oneios_original_ic_fpsap_exchange = NULL;
     oneios_original_ic_fpsap_sign_data = NULL;
     oneios_original_ic_fpsap_process_resp = NULL;
     oneios_original_ams_data_task_signpost = NULL;
@@ -3380,6 +3433,8 @@ void oneios_appleid_reset_for_test(void)
     oneios_ssv_sign_data_completion_hooked = NO;
     oneios_ic_sap_sign_data_hooked = NO;
     oneios_ic_sap_verify_sig_hooked = NO;
+    oneios_ic_fpsap_init_hooked = NO;
+    oneios_ic_fpsap_exchange_hooked = NO;
     oneios_ic_fpsap_sign_data_hooked = NO;
     oneios_ic_fpsap_process_resp_hooked = NO;
     oneios_ams_data_task_signpost_hooked = NO;
@@ -5521,6 +5576,8 @@ static void oneios_appleid_apply(void)
             if (!oneios_appleid_activate_ic_signing(objc_getClass("ICSAPSession"), objc_getClass("ICFPSAPContext"),
                                                     &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(ic-signing): %{public}@", error);
+        }
+        if (roles & (kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleMusicCatalog)) {
             /* 2. Store User-Agent alignment (MacAppStore dt:1 for auth/v1/native/fast and consumer
              *    Store/Music sessions, Configurator/2.21 for volumeStoreDownloadProduct/buyProduct)
              *    plus genuine storefront JWT capture & AMSMediaTokenService fallback. */
@@ -5534,6 +5591,8 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_session_headers(objc_getClass("NSURLSession"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(session-headers): %{public}@", error);
+        }
+        if (roles & kOneiOSAppleIDRoleStore) {
             error = nil;
             if (!oneios_store_guid_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-guid): %{public}@", error);
@@ -5543,12 +5602,16 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_review_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-review): %{public}@", error);
+        }
+        if (roles & (kOneiOSAppleIDRoleStore | kOneiOSAppleIDRoleMusicCatalog)) {
             /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
              *    bag-invalidation loop after MZAuth. */
             error = nil;
             if (!oneios_appleid_activate_storefront(objc_getClass("ACAccount"), objc_getClass("NSHTTPURLResponse"),
                                                     &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+        }
+        if (roles & kOneiOSAppleIDRoleStore) {
             /* 4. APSR reverse-push disable (kills a 30 s IDS timeout on buyProduct). */
             error = nil;
             if (!oneios_appleid_activate_reverse_push(objc_getClass("AMSPurchaseProtocolHandler"),
@@ -5595,12 +5658,8 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
     /* Processes injected on demand by ikernel's Mach-O dependency scanner (e.g., Podcasts, AppleTV,
      * Books, News, Fitness, Maps, Freeform, Mail, FindMy, Notes, Reminders, Home, Health, Preferences)
      * activate Store/Keychain roles dynamically when dyld loads AppleMediaServices/iTunesCloud/Accounts/CloudKit.
-     * Keep core auth/install/activation/location daemons strictly on their explicit roles. */
-    oneios_active_on_demand = NO;
-    if (name && strcmp(name, "fairplayd.H2") && strcmp(name, "mobileactivationd") && strcmp(name, "locationd") &&
-        strcmp(name, "installd") && strcmp(name, "akd") && strcmp(name, "adid") && strcmp(name, "accountsd")) {
-        oneios_active_on_demand = YES;
-    }
+     * Keep the Music catalog and core auth/install/activation/location daemons on their explicit roles. */
+    oneios_active_on_demand = oneios_appleid_discover_roles_c(name, roles) ? YES : NO;
     if (roles & (kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore)) {
         BOOL hasBridge = oneios_kernel_has_fairplay_bridge();
         BOOL hasDaemons = oneios_fp_daemon_plists_effectively_present() ? YES : NO;

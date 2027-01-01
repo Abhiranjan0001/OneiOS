@@ -3183,7 +3183,7 @@ fn the_catalog() {
         assert_eq!(c.switch_value(s.name).as_deref(), Some(s.default), "{}: the default's value", s.name);
     }
     // a key: never a value the parser refuses (these are checked loosely: their rule is the length at most)
-    const LOOSE: [&str; 20] = [
+    const LOOSE: [&str; 19] = [
         "host-device",
         "panel-fallback",
         "ikernel-panel",
@@ -3202,15 +3202,26 @@ fn the_catalog() {
         "identity-model",
         "identity-ecid",
         "identity-udid-version",
-        // ikernel_host/options.rs enforces leading '/', non-empty, or [A-Za-z0-9,] beyond Text max_len
+        // ikernel_host/options.rs also enforces leading '/' and non-empty paths.
         "ikernel-program",
         "ikernel-gpu-driver",
-        "ikernel-log",
     ];
     for k in KEYS {
         let rule = k.rule();
         for v in samples(&rule) {
-            if check(&rule, &v).is_ok() && !LOOSE.contains(&k.name) {
+            if matches!(k.name, "ikernel-log" | "ikernel-log-only") {
+                // The catalog's Text rule describes storage. The argument parser also
+                // restricts list characters, permitting dots in program names only.
+                let chars_ok = v
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == ',' || (c == '.' && k.name == "ikernel-log-only"));
+                assert_eq!(
+                    Config::default().set(k.name, &v).is_ok(),
+                    check(&rule, &v).is_ok() && chars_ok,
+                    "{}={v:?}",
+                    k.name
+                );
+            } else if check(&rule, &v).is_ok() && !LOOSE.contains(&k.name) {
                 assert!(
                     Config::default().set(k.name, &v).is_ok(),
                     "{}={v:?}: the catalog takes it, the parser does not",
@@ -3219,6 +3230,10 @@ fn the_catalog() {
             }
         }
     }
+    assert!(Config::default().set("ikernel-log-only", "WebKit.GPU,SpringBoard").is_ok());
+    assert!(Config::default().set("ikernel-log", "WebKit.GPU").is_err());
+    assert!(Config::default().set("ikernel-log-only", &"a".repeat(128)).is_ok());
+    assert!(Config::default().set("ikernel-log-only", &"a".repeat(129)).is_err());
     assert!(
         Config::default().set("host-device", "auto").is_ok()
             && Config::default().set("text-fixup", "a,0,00,00").is_ok()

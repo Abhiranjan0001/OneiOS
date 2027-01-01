@@ -1,0 +1,123 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 14:15:00 +0530
+Subject: [PATCH] Select copied buffer changes eight bytes at a time
+
+On the Galaxy S24 Ultra, a profile of a compute workload put 45% of
+GPU host user time at one instruction in the per-byte write filter.
+Compare the eight bytes in parallel and iterate only the changed lanes
+that still match their base on the other side. Keep byte-exact stores
+and counters, including for mixed words with overlapping CPU writes.
+
+Exercise every pair of eight-byte write masks and each byte value.
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -2520,29 +2520,41 @@
+         const { std::cell::RefCell::new(None) };
+ }
+
+-/// Writes into the 8 bytes at `to` each byte of `new` that differs from `was`'s, and where `other`
+-/// is given only those whose byte of `other` still is `was`'s: in one store where all 8 are, else
+-/// byte by byte. The bytes written.
++/// The high bit of each nonzero byte, independently. Each addend is at most
++/// 127 per byte, so no carry can set a neighbour's bit. A high input bit
++/// also makes its byte nonzero, even if all seven low bits were clear.
++#[inline]
++fn nonzero_bytes(bits: u64) -> u64 {
++    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
++    ((bits & LOW).wrapping_add(LOW) | bits) & !LOW
++}
++
++/// Writes only bytes changed from `was` and, if given, unchanged by `other`.
++/// Never store an unchanged byte, even by writing its old value back: another
++/// thread can update it between our read of the word and this write.
+ ///
+ /// # Safety
+ ///
+ /// `to` is 8 writable bytes, 8-aligned.
++#[inline]
+ unsafe fn store(to: *mut u8, new: u64, was: u64, other: Option<u64>) -> u64 {
+-    let (n, w) = (new.to_ne_bytes(), was.to_ne_bytes());
+-    let o = other.map(u64::to_ne_bytes);
+-    let writes = |j: usize| n[j] != w[j] && o.is_none_or(|o| o[j] == w[j]);
+-    if (0..8).all(&writes) {
++    let mask = nonzero_bytes(new ^ was) & !nonzero_bytes(other.unwrap_or(was) ^ was);
++    if mask == 0x8080_8080_8080_8080 {
+         // SAFETY: the caller's.
+         unsafe { to.cast::<u64>().write(new) };
+         return 8;
+     }
+-    let mut written = 0;
+-    for j in (0..8).filter(|&j| writes(j)) {
+-        // SAFETY: the caller's; `j` is below 8.
+-        unsafe { to.add(j).write(n[j]) };
+-        written += 1;
++    // Count from the first byte in memory on either endian. Emit only the
++    // selected lanes, so sparse or conflicting words avoid eight branches.
++    let mut lanes = mask.to_le();
++    let bytes = new.to_le();
++    while lanes != 0 {
++        let shift = lanes.trailing_zeros() & !7;
++        // SAFETY: one bit per selected byte, at an offset of 0 through 7.
++        unsafe { to.add((shift / 8) as usize).write((bytes >> shift) as u8) };
++        lanes &= lanes - 1;
+     }
+-    written
++    u64::from(mask.count_ones())
+ }
+
+ #[cfg(test)]
+@@ -3487,6 +3499,51 @@
+         assert_eq!(word[0], u64::from_ne_bytes(kept));
+     }
+
++    /// All CPU/GPU overlap masks, including a newer write after the CPU
++    /// snapshot on every excluded lane. No write may touch those bytes.
++    #[test]
++    fn stores_preserve_every_excluded_lane() {
++        let old = [0x80, 0xff, 0, 0x01, 0xaa, 0x7f, 0x80, 0x10];
++        let was = u64::from_ne_bytes(old);
++        for gpu in 0..=255_u8 {
++            for cpu in 0..=255_u8 {
++                let mut src = old;
++                let mut seen = old;
++                let mut expected = [0x53; 8];
++                for i in 0..8 {
++                    if gpu & (1 << i) != 0 {
++                        src[i] ^= [1, 128, 255, 65, 127, 64, 192, 2][i];
++                    }
++                    if cpu & (1 << i) != 0 {
++                        seen[i] ^= 0x80;
++                    } else if src[i] != old[i] {
++                        expected[i] = src[i];
++                    }
++                }
++                let mut out = u64::from_ne_bytes([0x53; 8]);
++                let other = (cpu != 0).then_some(u64::from_ne_bytes(seen));
++                // SAFETY: one aligned writable word.
++                let n = unsafe {
++                    store(
++                        std::ptr::from_mut(&mut out).cast(),
++                        u64::from_ne_bytes(src),
++                        was,
++                        other,
++                    )
++                };
++                assert_eq!(n, u64::from((gpu & !cpu).count_ones()));
++                assert_eq!(out.to_ne_bytes(), expected);
++            }
++        }
++        for byte in 0..=255_u64 {
++            let spread = byte * 0x0101_0101_0101_0101;
++            assert_eq!(
++                nonzero_bytes(spread),
++                if byte == 0 { 0 } else { 0x8080_8080_8080_8080 }
++            );
++        }
++    }
++
+     /// A length of no whole number of chunks takes no copy, and nor does one past the memory.
+     #[test]
+     fn a_copy_is_of_whole_chunks() {

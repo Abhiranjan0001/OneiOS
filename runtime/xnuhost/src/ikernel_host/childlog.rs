@@ -19,6 +19,10 @@ pub enum Event {
     /// `ikernel: volume link on PATH` (when audiomxd opens the speaker's volume device)
     Volume(String),
     GpuHost,
+    Compute {
+        pid: i32,
+        at_ns: u64,
+    },
 }
 
 /// The event a line says, if any.
@@ -40,8 +44,64 @@ pub fn parse(line: &str) -> Option<Event> {
     None
 }
 
+// The guest has a separate log pipe. Only the GPU child's stream can carry work
+// notifications. Never turn a PID from a log into a direct scheduling operation.
+fn compute_event(who: &str, line: &str) -> Option<Event> {
+    if who != "gpu-host" {
+        return None;
+    }
+    let (pid, at_ns) = line.strip_prefix("gpu-host: compute demand ")?.split_once(' ')?;
+    if !pid.bytes().chain(at_ns.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pid = pid.parse().ok()?;
+    let at_ns = at_ns.parse().ok()?;
+    (pid > 0 && at_ns > 0).then_some(Event::Compute { pid, at_ns })
+}
+
 /// The longest line logged whole; a longer one is cut (iOS's processes write to the same pipe).
 const LINE_MAX: usize = 2048;
+
+// Reims emits its cumulative counters once per minute in a line longer than
+// both the child log and host log limits. Keep a bounded, numeric summary of
+// the memory paths, including counts beyond the first truncated KiB.
+fn gpu_memory_counts(line: &[u8]) -> Option<String> {
+    use std::fmt::Write;
+    const MARKER: &str = "reims-vgpu: degradation counts: ";
+    const KEYS: [&str; 14] = [
+        "rt-imports",
+        "rt-imports-pointer",
+        "rt-imports-dma-buf",
+        "rt-imports-dma-bufs",
+        "rt-imports-copied",
+        "rt-imports-read-only",
+        "rt-imports-dma-buf-and-pointer-refused",
+        "rt-imports-from-files-dma-buf-refused",
+        "rt-imports-from-files-no-dma-buf",
+        "rt-copied-writable-compared-bytes",
+        "rt-copied-back-bytes",
+        "rt-copied-in-bytes",
+        "rt-copied-writable-merge-ns",
+        "rt-copied-writable-sync-ns",
+    ];
+    let (stamp, counts) = std::str::from_utf8(line).ok()?.split_once(MARKER)?;
+    if stamp.len() > 48 {
+        return None;
+    }
+    let mut result = String::new();
+    let mut seen = [false; KEYS.len()];
+    for item in counts.split(", ") {
+        let Some((key, n)) = item.split_once(' ') else { continue };
+        let Some(i) = KEYS.iter().position(|k| *k == key) else { continue };
+        if !seen[i] && n.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = n.parse::<u64>() {
+                write!(result, " {key}={n}").ok()?;
+                seen[i] = true;
+            }
+        }
+    }
+    (!result.is_empty()).then_some(result)
+}
 
 pub type Log = BufReader<std::fs::File>;
 
@@ -62,6 +122,11 @@ pub fn follow(mut reader: Log, who: &'static str, on_event: impl Fn(Event)) {
         while buf.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
             buf.pop();
         }
+        if who == "gpu-host" && (buf.starts_with(b"20") || buf.starts_with(b"reims-vgpu:")) {
+            if let Some(counts) = gpu_memory_counts(&buf) {
+                xh_core::logi!("gpu-host: memory totals:{}", counts);
+            }
+        }
         buf.truncate(LINE_MAX);
         let line = String::from_utf8_lossy(&buf);
         if line.starts_with(who) || line.starts_with("gpu-host:") || line.starts_with("ikernel:") {
@@ -69,7 +134,7 @@ pub fn follow(mut reader: Log, who: &'static str, on_event: impl Fn(Event)) {
         } else {
             xh_core::logi!("{}: {}", who, line);
         }
-        if let Some(e) = parse(&line) {
+        if let Some(e) = parse(&line).or_else(|| compute_event(who, &line)) {
             on_event(e);
         }
     }
@@ -128,6 +193,27 @@ pub fn wait_for(reader: &mut Log, timeout_ms: u64, wanted: &str) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cumulative_gpu_totals_survive_truncation_without_forwarding_arbitrary_text() {
+        let line = format!(
+            "2027-01-01T08:35:26.894667Z reims-vgpu: degradation counts: {} 1, rt-imports-copied 4, rt-imports-copied 5, rt-imports-pointer -1, rt-imports 2 trailing, rt-copied-back-bytes 83",
+            "x".repeat(LINE_MAX)
+        );
+        assert_eq!(gpu_memory_counts(line.as_bytes()).as_deref(), Some(" rt-imports-copied=4 rt-copied-back-bytes=83"));
+        assert!(gpu_memory_counts(b"reims-vgpu: degradation counts: some-other-key 5").is_none());
+        assert!(gpu_memory_counts(b"rt-imports 5").is_none());
+    }
+
+    #[test]
+    fn work_notifications_only_from_the_gpu_child_and_only_as_a_complete_record() {
+        let line = "gpu-host: compute demand 82 1300000004";
+        assert_eq!(compute_event("gpu-host", line), Some(Event::Compute { pid: 82, at_ns: 1300000004 }));
+        assert_eq!(compute_event("ikernel", line), None);
+        for rest in ["0 4", "-4 7", "6 0", "6 +7", "8 7 extra", "7 7.5", "4  7", "2147483648 1"] {
+            assert_eq!(compute_event("gpu-host", &format!("gpu-host: compute demand {rest}")), None);
+        }
+    }
 
     #[test]
     fn link_lines() {

@@ -3,7 +3,7 @@ use crate::adb::{Adb, STAGE};
 use anyhow::{ensure, Context, Result};
 use std::path::Path;
 
-const FILES: [&str; 12] = [
+const FILES: [&str; 13] = [
     "NOTICE",
     "lib/libhakios-mescal.dylib",
     "lib/libhakios-store.dylib",
@@ -11,6 +11,7 @@ const FILES: [&str; 12] = [
     "lib/liboneios-appleid.dylib",
     "lib/liboneios-fairplay.dylib",
     "lib/liboneios-location.dylib",
+    "lib/liboneios-musicbridge.dylib",
     "oneios-anisetted",
     "oneios-fairplayd",
     "oneios-init",
@@ -52,7 +53,7 @@ engines=sapd-home/fp-engines
 if [ -d "sapd-kit/$engines" ] && [ ! -L "sapd-kit/$engines" ]; then
     [ "$(realpath "sapd-kit/$engines")" = "$stage/sapd-kit/$engines" ] || exit 1
     mkdir -p "$kit/$engines"
-    for f in AOSKit_x86_64 AOSKit_x86_64.zlib AppleAccount_26A434 fairplayd_26A434 FairPlayIOKit_26A434; do
+    for f in AOSKit_x86_64 AOSKit_x86_64.zlib AppleAccount_26A434 fairplayd_26A434 FairPlayIOKit_26A434 adid_26A434 lskdd_26A434 libCoreFP.so libCoreADI.so libFPDIFor3P.so libCoreLSKD.so libstoreapi.so libc++_shared.so; do
         src="sapd-kit/$engines/$f"
         if [ -f "$src" ] && [ ! -L "$src" ]; then
             cp "$src" "$kit/$engines/$f"

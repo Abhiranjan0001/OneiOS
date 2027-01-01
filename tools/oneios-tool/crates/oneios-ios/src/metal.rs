@@ -3318,6 +3318,7 @@ mod tests {
             ("liboneios-activation.dylib", "org.oneios.compat.activation"),
             ("liboneios-location.dylib", "org.oneios.compat.location"),
             ("liboneios-fairplay.dylib", "org.oneios.compat.fairplay"),
+            ("liboneios-musicbridge.dylib", "org.oneios.compat.musicbridge"),
             ("oneios-anisetted", "com.oneios.anisetted"),
             ("oneios-fairplayd", "com.oneios.fairplayd"),
         ] {
@@ -3337,6 +3338,7 @@ mod tests {
                 ("addons/liboneios-activation.dylib", 0o755),
                 ("addons/liboneios-location.dylib", 0o755),
                 ("addons/liboneios-fairplay.dylib", 0o755),
+                ("addons/liboneios-musicbridge.dylib", 0o755),
                 ("addons/oneios-anisetted", 0o755),
                 ("addons/oneios-fairplayd", 0o755),
             ]

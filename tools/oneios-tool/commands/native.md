@@ -32,6 +32,13 @@ gateway, DNS availability and USB counts/error code separately. Turnip and Reims
 in KiB, completed Reims pipeline blob count and bytes show persistence between sessions.
 `absent` means no cache. Sizes reveal neither keys nor hit rates.
 
+The same `dmesg` read reports the last three distinct `Android kernel OOM` victims
+in buffer order, each with `host-pid`, optional kernel `time-s` and `rss-kib` (the
+sum of `anon-kib`, `file-kib` and `shmem-kib`). Only complete system or memory
+cgroup OOM kill records qualify. Raw lines and process names stay on the phone.
+Check PID and time against the session. A `SIGKILL` alone or missing kernel
+evidence is inconclusive.
+
 ### Preparation
 
 With iOS stopped and the expected iKernel installation selected, check what a switch
@@ -394,7 +401,7 @@ logged device and ranges against sysfs and scales start, endpoints and unlock.
 
 | `NAME` | Controls |
 |---|---|
-| `apple-music` | `--mode radio` (18,19), `stream` (79,88.5) or `observe` (no tap). `--tap-xy X,Y`, `--dismiss-alert` (50,55.5), `--wait-secs 4` (1–30), `--dyld-cache MAIN`. Batched preflight, cached uuidtext with Persist and Special traces. Offline uses `ioslog.txt`, `xnuhost.log`, `sapd.log` and `sapd-health.json`. |
+| `apple-music` | `--mode radio` (18,19), `stream` (79,88.5) or `observe` (no tap). `--tap-xy X,Y`, `--dismiss-alert` (50,55.5), `--wait-secs 12` (1–30), `--dyld-cache MAIN`. `observe` rejects both tap options. Offline uses `ioslog.txt`, `xnuhost.log`, `sapd.log`, `sapd-health.json` and optional `bridge.log`. [Pass criteria](../../../docs/phone-benchmark.md#apple-music-radio-and-streams). |
 | `voice-memos` | `--record-secs 4`, `--open-via spotlight` or `coords` with `--app-xy X,Y`, `--record-xy X,Y` and optional `--stop-xy X,Y`. Uses host and iOS logs. |
 | `siri` | `--listen-secs 4`, `--trigger spotlight`, `side-button` or `coords` with `--siri-xy X,Y`. |
 | `mic-suite` | Both microphone checks, `--siri-trigger` instead of `--trigger`, optional `--spotlight-result-xy X,Y`. |

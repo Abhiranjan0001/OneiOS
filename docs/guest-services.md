@@ -119,7 +119,7 @@ showed multiple independent failures. Times are UTC.
 | 07:44 | Recommendations (`ListenNowPageIntent`) returned 403, suggestions 200. Registration returned HTTP 200 with “Sign-In Required”. Two retries preceded silent sign-in refusal. | At 07:52:18 `isAppleMusicSubscriber=1, cloudLibraryIsOn=0` overruled Music's “Successfully enabled Cloud Library”. |
 
 [Client policy](../tools/sapd/compat/OneiOSCompatLogic.h) preserves the native iOS
-User-Agent for Music and `itunescloudd` on buy confirmation, client API, commerce,
+User-Agent for `itunescloudd` (and for Music under an older runtime) on buy confirmation, client API, commerce,
 Genius, DAAP and XP routes. The Store role aligns device type, AMD headers and GUID.
 See the [endpoint record](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/guest-services.md#L244-L252).
 
@@ -137,6 +137,33 @@ See the [endpoint record](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1
 - **Purchased Music.** DRM-free redownload can request a password
   (`MZCommerce.ASN.Redownload.BadPasswordToken_message`) when a silent PET cookie
   exists without a cached `passwordToken`.
+
+iKernel leaves requests and account data in the system Music app to iOS and loads
+only the [Radio observer](sapd.md#native-android-corefplskd-helper-and-musicbridge).
+
+#### S24 Ultra playback checks, 2027-01-01
+
+SM-S928B, iKernel, iOS 27.3 `24C69`, runtime `0.1.128-dev`. Library and Radio grid
+loaded and Music reported `statusType:Enabled`, `reasonType:Individual`. An active
+subscription was confirmed again before the last repeats. No check reached Music
+playback. Times are UTC.
+
+| Time and setup | Result |
+| --- | --- |
+| 04:38 and 04:48, before the change | Apple Music 1 (`ra.978194965`) and Club (`ra.1740613859`): `failed to build URL request`, `ICError -7501` over `ICFairPlayError -42003`, "Unable to Play". Both failed locally before transmission. |
+| 05:08, full switch with the Music catalog role and observer | Same chain. `-45061` during header generation on both (an earlier Apple Music 1 capture lacked it). Library and New tracks: `MPCEnginePlayerError Code=20` (lease prevention). |
+| 05:28, session-only update, three to two injected libraries | Generic Store client absent. Browsing worked with HTTP 200. Same station and track failures. |
+| Full switch (`bin/ikernel`, `bin/oneios-audio`, manifest) and 05:51 | Apple Music 1, Club, Hits (`ra.1498155548`): `ICFairPlayError -42018`, no track list, plus `-45061`. The log does not describe `-42018`. Two subscription tracks: error 20. A Store purchase: player error 13 and "Sign-In Required" (dismissed without credentials). |
+| 06:12, session-only, one injected library | Subscription enabled, Home, New, Radio, Library loaded, 16 HTTP 200s, no Apple ID add-on messages in Music. Apple Music 1 and Club, and two International Broadcasters stations (Virgin Radio Italy, Nova 100): `-7501` over `-42003`. Library and New: error 20. Library guest PCM peak zero over 489,536 frames. |
+| 06:24, full switch with that change installed | Only `bin/ikernel` and `runtime.json` changed. Two HTTP 403s before the first tap. Apple Music 1 and Hits: `-42018`. Library and New: error 20, zero peak over 481,280 frames, no drops. |
+| 06:38, two 30 s repeats | Apple Music 1: `-42018`. A different Library song passed the eligibility check and went from preload to idle in 2.16 s with error 20. |
+
+The station error varied between a session restart (`-42003`) and a full switch
+(`-42018`) under both Music process policies, so record the boot method when
+comparing. The [speaker control](hardware-audio.md#accounting-for-native-writes-during-recovery)
+played a 40 s WAV through the recovered mixer. Removing the extra request handlers
+kept browsing working and did not restore playback. The cause of the authorization
+failure is not identified.
 
 ## Chrono startup on V54
 

@@ -333,6 +333,23 @@ fn identity_from_state(state: &[u8]) -> Option<NacIdentity> {
     Some(NacIdentity::derive(&device_id, &hw_hex))
 }
 
+/// Parse the 12-hex-digit `store_guid` from `oneios-anisetted`'s `state.json` into 6 MAC bytes.
+pub fn load_store_guid_mac(state_dir: Option<&Path>) -> Option<[u8; 6]> {
+    let state = read_provider_state(state_dir)?;
+    let guid = json_string_field(&state, "store_guid").ok()?;
+    if guid.len() != 12 || !guid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 6];
+    let raw = guid.as_bytes();
+    for i in 0..6 {
+        let hi = (raw[i * 2] as char).to_digit(16)?;
+        let lo = (raw[i * 2 + 1] as char).to_digit(16)?;
+        out[i] = ((hi << 4) | lo) as u8;
+    }
+    Some(out)
+}
+
 /// What the sign-in shims must say about the provisioned machine so that a request agrees with its NAC signature:
 /// the serial the engine signs with, and the store GUID (a Mac's: 12 hex digits) when the provider has one. `None`
 /// before provisioning.

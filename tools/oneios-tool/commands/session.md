@@ -20,8 +20,17 @@ oneios-tool phone procs --from procs.raw --sort mem
 | --- | --- |
 | `--seconds N` | Two samples 5 s apart by default. Zero means one sample without CPU percentages. |
 | `--sort cpu`, `--sort mem` | Order Android and vendor processes by CPU then anonymous memory plus swap, or the reverse. `--top N` limits rows (0 means all). `--kernel` lists every kernel thread instead of the first eight busy ones. |
-| `--threads PID --seconds 2 --top 10` | Android `top` interval sample. Checks the Linux process start time on both sides. |
-| `--threads PID --sample --seconds 2` | Private user-space call graph for an installed native iKernel guest. Requires `simpleperf` and 1–10 s. The sampling shell removes the recording on exit. |
+| `--threads PID --seconds 2 --top 10` | Android `top` interval sample with each busy thread's allowed CPU list and requested `uclamp.min/max` at the end (`?` when unavailable). Checks the Linux process start time on both sides. |
+| `--memory PID` | One `smaps` read of one native iKernel process or its GPU host, totals by mapping type in KiB. |
+| `--threads PID --sample --seconds 2` | Private user-space call graph for an installed native iKernel guest or its GPU host. Requires `simpleperf` and 1–10 s. The sampling shell removes the recording on exit. |
+
+`--memory PID` takes the Linux PID from the table. The phone checks the executable
+and process lifetime. For the GPU host it also reports whether `/dev/udmabuf` is
+visible in that mount namespace, which alone does not establish a successful
+import. PSS apportions shared pages, including those inherited at fork. Private
+dirty and anonymous pages can overlap. The read can briefly delay mapping changes,
+so use it between workloads. Driver allocations without a CPU mapping are outside
+these totals.
 
 Native rows such as `SpringBoard [ikernel]` use the 15-byte Linux task name.
 Use the host PID to resolve duplicates. [Accounting](../crates/oneios-phone/src/procs.rs)
@@ -35,7 +44,7 @@ checks start ticks for PID reuse. The same rules apply to saved captures.
   `Uid`, `VmRSS`, `RssAnon`, `RssFile`, `RssShmem` and `VmSwap` from `status`, then
   arguments, `init.svc.*`, `init.svc_debug_pid.*`, memory and session/display PIDs.
   Three `ps`, two `cat`, one `grep`, one `getprop` and the sampling interval suffice.
-  It avoids `smaps` and `smaps_rollup` walks under mmap locks. There is no PSS.
+  The process table avoids `smaps` and `smaps_rollup` walks under mmap locks and has no PSS.
   `anon` measures private pages. RSS counts shared file pages per process.
 - Groups separate verified xnuhost and display descendants, switch/return/root watchers
   and key readers, adbd and children including this shell, `PF_KTHREAD` and remaining
@@ -52,6 +61,10 @@ Check X4 boost, `cpufreq/boost` and `top-app`, `foreground`, `background` and
 thread CPU, nice, cpuset and `uclamp.min/max` from `ps -T` and `/proc/PID/task/TID/sched`.
 Guest children of `xnuhost-tasks` group by CPU and minimum clamp (look for 1024 on UI
 performance cores, 0 in background). These are comparison targets.
+
+`cpu` also reads optional Adreno KGSL fields: clock in MHz, busy percentage and
+power level indices (lower is normally faster). They are a snapshot, not an
+average over a trace interval.
 
 `cpu --trace SECONDS --out FILE` records Perfetto `sched freq idle`, copies
 `/data/misc/perfetto-traces/oneios-cpu.pftrace` to the host (default `oneios-cpu.pftrace`)

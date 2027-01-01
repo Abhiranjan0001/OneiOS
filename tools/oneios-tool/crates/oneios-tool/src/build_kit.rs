@@ -51,6 +51,8 @@ lib/libhakios-mescal.dylib, lib/libhakios-store.dylib
                          work; APSL-2.0 where it extends XNU) with OneiOS's compile-time fixes.
 lib/liboneios-fairplay.dylib
                          OneiOS's tools/sapd/fairplay_serve.c (MIT).
+lib/liboneios-musicbridge.dylib
+                         OneiOS's tools/sapd/compat/OneiOSRadioObserver.mm (BSD-2-Clause-Patent).
 lib/liboneios-appleid.dylib, lib/liboneios-activation.dylib, lib/liboneios-location.dylib
                          OneiOS's tools/sapd/compat (BSD-2-Clause-Patent, ported from
                          brunostjohn/ios-on-switch-lmao 9f681c3358; AuthKit Anisette relay and FairPlay guards

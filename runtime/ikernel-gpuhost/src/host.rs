@@ -28,7 +28,7 @@ use crate::rgfx::{
 };
 use crate::rvg::{
     self, Rvg, RvgGraphicsCallbacks, RvgGraphicsDevice, RvgGraphicsDeviceConfig, RvgMemoryMap, RvgMemoryRange,
-    RvgWindowConfig,
+    RvgMemoryRangeFile, RvgWindowConfig,
 };
 use crate::scanout;
 use crate::wire::*;
@@ -170,6 +170,16 @@ fn is_background_gpu_comm(comm: &str) -> bool {
     matches!(comm, "iconservicesage" | "WidgetRenderer_" | "cameracaptured" | "chronod")
 }
 
+/// Drop the procfs terminator only. A task name can itself contain newlines.
+fn peer_comm(line: &str) -> &str {
+    let comm = line.strip_suffix('\n').unwrap_or(line);
+    if comm.trim().is_empty() || comm.chars().any(char::is_control) {
+        "?"
+    } else {
+        comm
+    }
+}
+
 fn native_queue_priority(enabled: bool, compositor: bool, draws_poster: bool, name: &str, guest: u32) -> u32 {
     let comm = comm_of(name);
     if enabled && (compositor || comm == "SpringBoard") {
@@ -295,7 +305,12 @@ impl Default for HostConfig {
 
 /// Writes a line of the host's log (`gpu-host: ...`).
 pub fn say(msg: &str) {
-    eprintln!("gpu-host: {msg}");
+    // Guest-supplied diagnostic text (e.g. a pipeline name) must stay on its own line.
+    if msg.contains(['\r', '\n']) {
+        eprintln!("gpu-host: {}", msg.replace(['\r', '\n'], " "));
+    } else {
+        eprintln!("gpu-host: {msg}");
+    }
 }
 
 #[inline]
@@ -798,6 +813,92 @@ struct ClientShared {
     wakes_changed: Arc<Condvar>,
 }
 
+/// Only the service thread writes this. Keep the global rate limit across client opens and
+/// defer the actual line until all completion waiters have been woken and the host lock is free.
+#[derive(Default)]
+struct ComputeNotice {
+    pid: Option<i32>,
+    at_ns: u64,
+}
+
+/// GPU work can continue without a single present. Track one conservative second of
+/// non-overlapping GPU time across the client's queues, independent of verbose statistics.
+struct ComputeDemand {
+    pid: i32,
+    through_ns: u64,
+    since_ns: u64,
+    busy_ns: u64,
+    sent_ns: u64,
+}
+
+impl ComputeDemand {
+    fn for_peer(pid: i32, comm: &str) -> Option<Self> {
+        if pid <= 0
+            || is_background_gpu_comm(comm)
+            || is_poster_comm(comm)
+            || comm.ends_with("Poster")
+            || comm.starts_with("Wallpaper")
+            || matches!(
+                comm,
+                "" | "?"
+                    | "backboardd"
+                    | "SpringBoard"
+                    | "WindowServer"
+                    | "UIKitSystem"
+                    | "launchd"
+                    | "runningboardd"
+                    | "CommCenter"
+                    | "mediaserverd"
+                    | "mediaremoted"
+                    | "MediaRemoteUI"
+                    | "audiomxd"
+                    | "coreaudiod"
+                    | "avconferenced"
+                    | "ikernel"
+                    | "ikernel-gpuhost"
+                    | "xnuhost"
+            )
+        {
+            return None;
+        }
+        Some(Self { pid, through_ns: 0, since_ns: 0, busy_ns: 0, sent_ns: 0 })
+    }
+
+    fn record(&mut self, created: u64, start: u64, end: u64, now: u64, notice: &mut ComputeNotice) {
+        const SECOND: u64 = 1_000_000_000;
+        // The delivery histogram can retain the duration of a misplaced sample. Demand
+        // requires an actual placement and a recent end, even for a multi-second buffer.
+        if created == 0 || start < created || end > now || now - end > SECOND / 2 {
+            return;
+        }
+        let floor = now.saturating_sub(SECOND);
+        let from = start.max(self.through_ns).max(floor);
+        if end <= from {
+            return;
+        }
+        // Expire at most one ns of work per elapsed ns, assuming the oldest work was
+        // contiguous. This can undercount sparse runs but never carries stale credit.
+        if self.since_ns < floor {
+            self.busy_ns = self.busy_ns.saturating_sub(floor - self.since_ns);
+            self.since_ns = floor;
+        }
+        if self.busy_ns == 0 {
+            self.since_ns = from;
+        }
+        self.busy_ns += end - from;
+        self.through_ns = end;
+        let renewing = self.sent_ns != 0 && now.saturating_sub(self.sent_ns) <= 2 * SECOND;
+        let threshold = if renewing { 50_000_000 } else { 100_000_000 };
+        if self.busy_ns < threshold || (notice.at_ns != 0 && now.saturating_sub(notice.at_ns) < SECOND) {
+            return;
+        }
+        self.busy_ns = 0;
+        self.sent_ns = now;
+        notice.pid = Some(self.pid);
+        notice.at_ns = now;
+    }
+}
+
 struct Client {
     shared: Arc<ClientShared>,
     connections: i32,
@@ -805,6 +906,7 @@ struct Client {
     has_context: bool,
     context: u32,
     context_created_ns: u64,
+    compute_demand: Option<ComputeDemand>,
     first_unit: u32,
     units: u32,
     blocks: BTreeMap<u64, u64>,
@@ -885,22 +987,60 @@ struct TraceState {
 #[derive(Default)]
 struct FreeBlocks {
     free: BTreeMap<u64, u64>,
+    // Includes grants awaiting the device's release acknowledgement and the zeroing pass.
+    live: u64,
+    meminfo: Option<std::fs::File>,
+    reserve: u64,
     #[cfg(test)]
     before_reclaim: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl FreeBlocks {
+    const ORIGINAL_ROOM: u64 = (1 << 30) - RGFX_CONTEXT_ALLOCATIONS_OFFSET - RGFX_CURSOR_SPAN;
+
+    // Fragmentation alone does not create a new physical commitment. Once live grants
+    // exceed the old window, cover the entire excess, even if the client has not
+    // faulted any of its previous extra grants in yet. The caller holds blocks_lock
+    // until take_block, never the completion lock while reading /proc.
+    fn additional(&self, bytes: u64) -> u64 {
+        self.live.saturating_add(bytes).saturating_sub(Self::ORIGINAL_ROOM)
+    }
+
+    fn check_headroom(&mut self, bytes: u64) -> Result<(), (u64, Option<u64>)> {
+        let extra = self.additional(bytes);
+        if extra == 0 {
+            return Ok(());
+        }
+        let sample = self.meminfo.as_mut().and_then(|f| crate::memory::Memory::read(f).ok().flatten());
+        if sample.is_some_and(|m| m.admits(extra, self.reserve)) {
+            Ok(())
+        } else {
+            Err((extra, sample.map(|m| m.available)))
+        }
+    }
+
+    // Search only the block map. Never relocate a live buffer or scan surface data.
     fn take_block(&mut self, bytes: u64, align: u64) -> Option<u64> {
         let mut chosen = None;
+        let mut best_len = u64::MAX;
         for (&lo, &len) in &self.free {
+            // Reuse the tightest viable hole, leaving contiguous space for
+            // large dedicated buffers in the fixed-size shared region.
+            if len < bytes || len >= best_len {
+                continue;
+            }
             let at = lo.wrapping_add(align - 1) & !(align - 1);
             if at < lo || at - lo > len || len - (at - lo) < bytes {
                 continue;
             }
             chosen = Some((lo, len, at));
-            break;
+            best_len = len;
+            if len == bytes {
+                break;
+            }
         }
         let (lo, len, at) = chosen?;
+        self.live += bytes;
         self.free.remove(&lo);
         if at > lo {
             self.free.insert(lo, at - lo);
@@ -924,6 +1064,7 @@ impl FreeBlocks {
                 std::ptr::write_bytes(at, 0, bytes as usize);
             }
         }
+        self.live -= bytes;
         if let Some((&next_off, &next_len)) = self.free.range(offset..).next() {
             if next_off == offset + bytes {
                 bytes += next_len;
@@ -1290,7 +1431,7 @@ impl Host {
     /// Starts the graphics device (`libreims_vgpu.so`), allocates optional surface RAM, finds the region memfd, and
     /// spawns the interrupt service thread.
     pub fn start(self: &Arc<Self>, display: Option<Arc<DisplayOut>>, surface_ram_bytes: u64) -> bool {
-        let (ram_fd, ram_size, ram_addr) = self.alloc_surface_ram(surface_ram_bytes);
+        let (ram_fd, ram_size, ram_addr, ram_file) = self.alloc_surface_ram(surface_ram_bytes);
         let ram_range =
             RvgMemoryRange { physical_address: K_SURFACE_RAM_BASE, physical_length: ram_size, host_address: ram_addr };
         let ram_map = RvgMemoryMap { ranges: &ram_range, range_count: 1 };
@@ -1333,6 +1474,9 @@ impl Host {
         }
         if ram_size != 0 {
             config.memory_map = &ram_map;
+            // One entry for the one MAP_SHARED range, live through device_create. Reims duplicates the fd
+            // and can import the pages of each surface on demand, subject to its Vulkan coherence checks.
+            config.memory_files = ram_file.as_ref().map_or(std::ptr::null(), std::ptr::from_ref);
         }
         let mut device: *mut RvgGraphicsDevice = std::ptr::null_mut();
         let status = unsafe { (rvg.graphics_device_create)(&config, &mut device) };
@@ -1346,15 +1490,40 @@ impl Host {
         self.finish_start(dev, region, size, None, display, ram_fd, ram_size)
     }
 
-    fn alloc_surface_ram(&self, surface_ram_bytes: u64) -> (RawFd, u64, *mut c_void) {
-        if surface_ram_bytes == 0 {
-            return (-1, 0, std::ptr::null_mut());
-        }
+    // udmabuf needs a fixed lower bound on the file length. Freeze the size and seal set before sharing
+    // the fd, leaving writes and the guest's KEEP_SIZE hole punching of retired IOSurfaces available.
+    fn surface_memfd(bytes: u64, seal: bool) -> RawFd {
+        let name = CString::new("idroid-surfaces").unwrap();
+        let flags = libc::MFD_CLOEXEC | if seal { libc::MFD_ALLOW_SEALING } else { 0 };
+        let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: the name is NUL-terminated. The new descriptor is private until returned.
         unsafe {
-            let name = CString::new("idroid-surfaces").unwrap();
-            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), libc::MFD_CLOEXEC as c_uint) as RawFd;
+            let fd = libc::syscall(libc::SYS_memfd_create, name.as_ptr(), flags as c_uint) as RawFd;
+            if fd >= 0
+                && (libc::ftruncate(fd, bytes as libc::off_t) != 0
+                    || (seal && libc::fcntl(fd, libc::F_ADD_SEALS, seals) != 0))
+            {
+                libc::close(fd);
+                return -1;
+            }
+            fd
+        }
+    }
+
+    fn alloc_surface_ram(&self, surface_ram_bytes: u64) -> (RawFd, u64, *mut c_void, Option<RvgMemoryRangeFile>) {
+        if surface_ram_bytes == 0 {
+            return (-1, 0, std::ptr::null_mut(), None);
+        }
+        let fd = Self::surface_memfd(surface_ram_bytes, true);
+        let (fd, file) = if fd >= 0 {
+            (fd, Some(RvgMemoryRangeFile { fd, flags: 0, offset: 0 }))
+        } else {
+            // Older kernels can still share the original, address-only range. Never register an unsealed file.
+            (Self::surface_memfd(surface_ram_bytes, false), None)
+        };
+        unsafe {
             let mut at = libc::MAP_FAILED;
-            if fd >= 0 && libc::ftruncate(fd, surface_ram_bytes as libc::off_t) == 0 {
+            if fd >= 0 {
                 at = libc::mmap(
                     std::ptr::null_mut(),
                     surface_ram_bytes as usize,
@@ -1373,9 +1542,9 @@ impl Host {
                 if fd >= 0 {
                     libc::close(fd);
                 }
-                (-1, 0, std::ptr::null_mut())
+                (-1, 0, std::ptr::null_mut(), None)
             } else {
-                (fd, surface_ram_bytes, at)
+                (fd, surface_ram_bytes, at, file)
             }
         }
     }
@@ -1474,6 +1643,10 @@ impl Host {
         {
             let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
             blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+            if size > 1 << 30 {
+                blocks.meminfo = std::fs::File::open("/proc/meminfo").ok();
+                blocks.reserve = crate::memory::return_reserve();
+            }
         }
 
         if surfaces_in_place {
@@ -1626,6 +1799,7 @@ impl Host {
         let data = RGFX_CONTROL_RING_DATA_SIZE;
         let mut serviced: u64 = 0;
         let mut posted_scratch: Vec<u8> = Vec::new();
+        let mut notice = ComputeNotice::default();
         let s = self.started();
 
         loop {
@@ -1727,7 +1901,7 @@ impl Host {
                         if producer == c.queues[qi].last_producer {
                             continue;
                         }
-                        completed |= self.note_completed_idx(c, qi, complete, producer);
+                        completed |= self.note_completed_idx(c, qi, complete, producer, &mut notice);
                         c.queues[qi].last_producer = producer;
                         if producer != unsafe { load64(complete.add(K_CONSUMER)) } {
                             c.wakes += 1;
@@ -1742,6 +1916,14 @@ impl Host {
                     self.queues_changed.notify_all();
                 }
             }
+            self.send_compute_notice(&mut notice);
+        }
+    }
+
+    fn send_compute_notice(&self, notice: &mut ComputeNotice) {
+        if let Some(pid) = notice.pid.take() {
+            let now = notice.at_ns;
+            self.say(&format!("compute demand {pid} {now}"));
         }
     }
 
@@ -2421,29 +2603,27 @@ impl Host {
 
     // ---- Clients ------------------------------------------------------------------------------------------------
 
-    fn identify_peer(fd: RawFd) -> (String, bool, bool) {
+    fn identify_peer(fd: RawFd) -> (i32, String) {
         let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         let ok = unsafe {
             libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
         };
-        if !ok {
-            return ("?".to_string(), false, false);
+        if !ok || cred.pid <= 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+            return (0, "?".to_string());
         }
-        let comm = std::fs::read_to_string(format!("/proc/{}/comm", cred.pid))
-            .ok()
-            .and_then(|s| s.lines().next().map(|l| l.to_string()))
-            .unwrap_or_else(|| "?".to_string());
-        let name = format!("{} {comm}", cred.pid);
+        let line = std::fs::read_to_string(format!("/proc/{}/comm", cred.pid)).unwrap_or_default();
+        (cred.pid, peer_comm(&line).to_owned())
+    }
+
+    fn new_client(&self, peer: RawFd) -> Arc<ClientShared> {
+        let (pid, comm) = Self::identify_peer(peer);
+        let compute_demand = ComputeDemand::for_peer(pid, &comm);
+        let name = if pid > 0 { format!("{pid} {comm}") } else { comm.clone() };
         // Linux comm keeps only the first 15 bytes of MercuryPosterExtension (and other *PosterEx* extensions).
         let draws_poster = is_poster_comm(&comm);
         // backboardd can import the poster before its first present or while the panel is blank.
         let compositor = comm == "backboardd";
-        (name, draws_poster, compositor)
-    }
-
-    fn new_client(&self, peer: RawFd) -> Arc<ClientShared> {
-        let (name, draws_poster, compositor) = Self::identify_peer(peer);
         let mut key: u64 = 0;
         unsafe {
             let fd = libc::open(c"/dev/urandom".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
@@ -2475,6 +2655,7 @@ impl Host {
             has_context: false,
             context: 0,
             context_created_ns: 0,
+            compute_demand,
             first_unit: 0,
             units: 0,
             blocks: BTreeMap::new(),
@@ -2860,6 +3041,15 @@ impl Host {
                 let bytes = (size + K_PAGE - 1) & !(K_PAGE - 1);
                 let (offset, context) = {
                     let mut blocks = self.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if s.size > 1 << 30 {
+                        if let Err((extra, available)) = blocks.check_headroom(bytes) {
+                            let live = blocks.live;
+                            let reserve = blocks.reserve;
+                            drop(blocks);
+                            self.say(&format!("region pressure: refused {bytes} bytes (live {live}, extra {extra}, available {available:?}, reserve {reserve})"));
+                            return K_IO_RETURN_NO_MEMORY;
+                        }
+                    }
                     let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(cl) = st.clients.get(&c.id) else { return K_IO_RETURN_NOT_OPEN };
                     if !cl.has_context {
@@ -2867,7 +3057,11 @@ impl Host {
                     }
                     let ctx = cl.context;
                     let Some(offset) = blocks.take_block(bytes, align) else {
-                        self.say(&format!("context {ctx}: no room for a block of {bytes} bytes"));
+                        let free = blocks.free.values().sum::<u64>();
+                        let largest = blocks.free.values().max().copied().unwrap_or(0);
+                        drop(st);
+                        drop(blocks);
+                        self.say(&format!("context {ctx}: no room for a block of {bytes} bytes (align {align}, free {free}, largest span {largest})"));
                         return K_IO_RETURN_NO_MEMORY;
                     };
                     st.clients.get_mut(&c.id).unwrap().blocks.insert(offset, bytes);
@@ -4653,7 +4847,14 @@ impl Host {
         tr.kinds.insert(obj_id, if memoryless { kind.to_ascii_uppercase() } else { kind });
     }
 
-    fn note_completed_idx(&self, c: &mut Client, qi: usize, complete: *const u8, producer: u64) -> bool {
+    fn note_completed_idx(
+        &self,
+        c: &mut Client,
+        qi: usize,
+        complete: *const u8,
+        producer: u64,
+        notice: &mut ComputeNotice,
+    ) -> bool {
         let data = c.queues[qi].create.complete_data_size as u64;
         let last_producer = c.queues[qi].last_producer;
         if data == 0 || producer.wrapping_sub(last_producer) > data {
@@ -4662,14 +4863,14 @@ impl Host {
         let queue_obj = c.queues[qi].create.obj_id;
         let mut moved = false;
         let mut at = last_producer;
-        while at + 8 <= producer {
+        while producer.saturating_sub(at) >= 8 {
             let off = (at % data) as usize;
             let rec = unsafe { complete.add(RGFX_RING_HEADER_SIZE as usize + off) };
             let mut words = [0u8; 8];
             unsafe { std::ptr::copy_nonoverlapping(rec, words.as_mut_ptr(), 8) };
             let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
             let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
-            if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > data - (at % data) {
+            if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > data - (at % data) || (w1 as u64) > producer - at {
                 break;
             }
             if self.config.trace && (w1 as usize) >= SIZEOF_RgfxMsgHeader {
@@ -4686,19 +4887,26 @@ impl Host {
                 self.say(&format!("rec {c_name}: seq {seqno} {kind} at {:.2}", trace_now_ms()));
             }
             if w0 == RGFX_EVT_CB_COMPLETE && (w1 as usize) >= SIZEOF_RgfxMsgHeader {
-                let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
-                unsafe { std::ptr::copy_nonoverlapping(rec, hdr.as_mut_ptr(), hdr.len()) };
-                let seqno = get(&hdr, RgfxMsgHeader_seqno);
-                if seqno > c.queues[qi].completed {
+                let mut done = [0u8; SIZEOF_RgfxCbComplete];
+                unsafe { std::ptr::copy_nonoverlapping(rec, done.as_mut_ptr(), done.len().min(w1 as usize)) };
+                let seqno = get(&done, RgfxMsgHeader_seqno);
+                let advanced = seqno > c.queues[qi].completed;
+                if advanced {
                     c.queues[qi].completed = seqno;
                     moved = true;
                 }
                 if (w1 as usize) >= SIZEOF_RgfxCbComplete {
-                    let mut done = [0u8; SIZEOF_RgfxCbComplete];
-                    unsafe { std::ptr::copy_nonoverlapping(rec, done.as_mut_ptr(), done.len()) };
                     let start_ns = get(&done, RgfxCbComplete_gpu_start_ns);
                     let end_ns = get(&done, RgfxCbComplete_gpu_end_ns);
-                    self.note_delivery(c, start_ns, end_ns);
+                    let now = record_now_ns();
+                    self.note_delivery_at(c, start_ns, end_ns, now);
+                    // RgfxCbComplete ends with u32 status (RGFX_CB_OK) and u32 error_code, both zero on success.
+                    const CB_RESULT: F = F(RgfxCbComplete_gpu_end_ns.0 + RgfxCbComplete_gpu_end_ns.1, 8);
+                    if let Some(demand) = &mut c.compute_demand {
+                        if advanced && get(&done, CB_RESULT) == 0 && !c.shared.closed.load(Ordering::Relaxed) {
+                            demand.record(c.context_created_ns, start_ns, end_ns, now, notice);
+                        }
+                    }
                     if self.config.verbose {
                         self.note_gpu_time(c, start_ns, end_ns);
                         if self.config.trace {
@@ -5062,10 +5270,6 @@ impl Host {
     /// GPU's waits between parts (`wire.rs` `RgfxCbComplete`), so a gap measured from it counts those waits too.
     /// The host cannot tell such a buffer apart: it does not offer `RGFX_FEATURE_CB_PARTS`, so no
     /// `RGFX_CMD_COMMAND_BUFFER_PART` reaches it.
-    fn note_delivery(&self, c: &mut Client, start_ns: u64, end_ns: u64) {
-        self.note_delivery_at(c, start_ns, end_ns, record_now_ns());
-    }
-
     fn note_delivery_at(&self, c: &mut Client, start_ns: u64, end_ns: u64, now: u64) {
         if start_ns == 0 || end_ns < start_ns {
             return; // The producer did not provide a run.
@@ -5582,8 +5786,7 @@ mod tests {
             }
             let dev = FakeDevice::new(region, region_size as u64, features);
             let host = Host::new(HostConfig::default(), quiet);
-            let (ram_fd, ram_size, ram) =
-                if with_surface_ram { host.alloc_surface_ram(1024 * 1024) } else { (-1, 0, std::ptr::null_mut()) };
+            let (ram_fd, ram_size, ram, _) = host.alloc_surface_ram(if with_surface_ram { 1024 * 1024 } else { 0 });
             let ok = host.finish_start(
                 Box::new(ArcDev(Arc::clone(&dev))),
                 region,
@@ -5748,6 +5951,68 @@ mod tests {
         assert!(last_library_chunk(&m));
         set(&mut m, RgfxLibraryFromRegion_chunk_offset, u64::MAX - 10);
         assert!(last_library_chunk(&m));
+    }
+
+    #[test]
+    fn wide_region_covers_fragmented_grants_and_preserves_the_cursor() {
+        let end = (2_u64 << 30) - RGFX_CURSOR_SPAN;
+        let mut blocks = FreeBlocks::default();
+        blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+        assert_eq!(
+            blocks.take_block(FreeBlocks::ORIGINAL_ROOM - 401_883_136, K_PAGE),
+            Some(RGFX_CONTEXT_ALLOCATIONS_OFFSET)
+        );
+        assert_eq!(blocks.additional(573_734_912), 171_851_776);
+        for bytes in [573_734_912, 84_836_352, 8_306_688, 33_177_600] {
+            let offset = blocks.take_block(bytes, K_PAGE).unwrap();
+            assert_eq!(offset % K_PAGE, 0);
+            assert!(offset + bytes <= end);
+        }
+        assert!(blocks.live > 1 << 30);
+        assert_eq!(blocks.live + blocks.free.values().sum::<u64>(), end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
+    }
+
+    #[test]
+    fn extra_grants_count_prior_reservations_and_fail_closed_without_a_fresh_sample() {
+        let mut blocks = FreeBlocks::default();
+        blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, FreeBlocks::ORIGINAL_ROOM + (1 << 30));
+        assert!(blocks.check_headroom(FreeBlocks::ORIGINAL_ROOM).is_ok());
+        blocks.take_block(FreeBlocks::ORIGINAL_ROOM, K_PAGE).unwrap();
+        assert_eq!(blocks.check_headroom(K_PAGE), Err((K_PAGE, None)));
+        blocks.take_block(2 * K_PAGE, K_PAGE).unwrap();
+        assert_eq!(blocks.check_headroom(K_PAGE), Err((3 * K_PAGE, None)));
+    }
+
+    #[test]
+    fn smaller_blocks_preserve_contiguous_space_for_dedicated_buffers() {
+        let mut blocks = FreeBlocks::default();
+        let large = 40_239_104;
+        blocks.free.insert(0, large);
+        blocks.free.insert(64 << 20, 2 << 20);
+        assert_eq!(blocks.take_block(2 << 20, K_PAGE), Some(64 << 20));
+        assert_eq!(blocks.take_block(large, K_PAGE), Some(0));
+        assert!(blocks.free.is_empty());
+    }
+
+    #[test]
+    fn tightest_block_must_fit_after_alignment_and_keep_both_fragments() {
+        let mut blocks = FreeBlocks::default();
+        blocks.free.insert(K_PAGE, 2 * K_PAGE);
+        blocks.free.insert(7 * K_PAGE, 4 * K_PAGE);
+        blocks.free.insert(16 * K_PAGE, 8 * K_PAGE);
+        assert_eq!(blocks.take_block(2 * K_PAGE, 4 * K_PAGE), Some(8 * K_PAGE));
+        assert_eq!(
+            blocks.free,
+            BTreeMap::from([
+                (K_PAGE, 2 * K_PAGE),
+                (7 * K_PAGE, K_PAGE),
+                (10 * K_PAGE, K_PAGE),
+                (16 * K_PAGE, 8 * K_PAGE)
+            ])
+        );
+        let before = blocks.free.clone();
+        assert_eq!(blocks.take_block(9 * K_PAGE, K_PAGE), None);
+        assert_eq!(blocks.free, before);
     }
 
     #[test]
@@ -6644,6 +6909,40 @@ mod tests {
     }
 
     #[test]
+    fn surface_ram_registers_a_fixed_size_writable_file_and_still_retires_pages() {
+        let host = Host::new(HostConfig::default(), quiet);
+        let (fd, len, at, file) = host.alloc_surface_ram(0);
+        assert!(fd < 0 && len == 0 && at.is_null() && file.is_none());
+
+        let (fd, len, at, file) = host.alloc_surface_ram(1 << 20);
+        let file = file.expect("a sealed memfd for the range");
+        assert_eq!((file.fd, file.flags, file.offset), (fd, 0, 0));
+        assert_eq!(len, 1 << 20);
+        // SAFETY: the new descriptor and its writable mapping belong to this test. The Reims duplicate
+        // and the host's mapping must see the same bytes in both directions, even after retirement.
+        unsafe {
+            let owner = OwnedFd::from_raw_fd(fd);
+            let reims = owner.try_clone().unwrap();
+            let seals = libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+            let actual = libc::fcntl(fd, libc::F_GET_SEALS);
+            assert!(actual >= 0);
+            assert_eq!(actual & seals, seals);
+            assert_eq!(libc::ftruncate(reims.as_raw_fd(), 0), -1);
+            let byte = at.cast::<u8>();
+            byte.write_volatile(7);
+            let mut read = 0u8;
+            assert_eq!(libc::pread(reims.as_raw_fd(), std::ptr::addr_of_mut!(read).cast(), 1, 0), 1);
+            assert_eq!(read, 7);
+            let punch = libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE;
+            assert_eq!(libc::fallocate(fd, punch, 0, len as libc::off_t), 0);
+            assert_eq!(byte.read_volatile(), 0);
+            assert_eq!(libc::pwrite(reims.as_raw_fd(), std::ptr::addr_of!(read).cast(), 1, 0), 1);
+            assert_eq!(byte.read_volatile(), 7);
+            assert_eq!(libc::munmap(at, len as usize), 0);
+        }
+    }
+
+    #[test]
     fn surface_ram_block_lock_and_release_flow() {
         let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
         let refuse_download = AtomicBool::new(true);
@@ -7100,6 +7399,123 @@ mod tests {
     }
 
     #[test]
+    fn compute_demand_excludes_unknown_system_and_background_peers() {
+        for name in [
+            "",
+            "?",
+            "backboardd",
+            "SpringBoard",
+            "WindowServer",
+            "UIKitSystem",
+            "mediaserverd",
+            "runningboardd",
+            "PosterBoard",
+            "MercuryPosterEx",
+            "AegirPoster",
+            "WeatherPoster",
+            "WallpaperAgent",
+            "iconservicesage",
+            "WidgetRenderer_",
+            "cameracaptured",
+            "chronod",
+            "app\ngpu-host: compute demand 42 77\n",
+            "app\rname\n",
+        ] {
+            assert!(ComputeDemand::for_peer(71, peer_comm(name)).is_none(), "{name:?}");
+        }
+        assert!(ComputeDemand::for_peer(0, "Editor").is_none());
+        assert!(ComputeDemand::for_peer(-1, "Editor").is_none());
+        assert_eq!(peer_comm("My Editor\n"), "My Editor");
+        assert_eq!(ComputeDemand::for_peer(71, "123 456").unwrap().pid, 71);
+    }
+
+    #[test]
+    fn compute_demand_counts_only_recent_distinct_gpu_time_and_renews_at_most_once_a_second() {
+        const MS: u64 = 1_000_000;
+        let mut app = ComputeDemand::for_peer(71, "My Editor").unwrap();
+        let mut notice = ComputeNotice::default();
+        let mut run = |start: u64, end: u64, now: u64| {
+            app.record(100 * MS, start * MS, end * MS, now * MS, &mut notice);
+            notice.pid.take()
+        };
+        // Invalid, missing, zero, reversed, future and stale placements contribute nothing.
+        assert_eq!(run(0, 300, 300), None);
+        assert_eq!(run(99, 300, 300), None);
+        assert_eq!(run(300, 300, 300), None);
+        assert_eq!(run(300, 200, 300), None);
+        assert_eq!(run(100, 301, 300), None);
+        assert_eq!(run(100, 300, 801), None);
+        // Overlaps on separate queues and replays can only extend the credited interval.
+        assert_eq!(run(800, 860, 860), None);
+        assert_eq!(run(800, 860, 861), None);
+        assert_eq!(run(800, 899, 900), None);
+        assert_eq!(run(880, 900, 900), Some(71));
+        assert_eq!(run(910, 970, 970), None);
+        assert_eq!(run(1880, 1899, 1899), None);
+        assert_eq!(run(1899, 1900, 1900), Some(71)); // 80 ms, enough to renew
+        assert_eq!(run(1950, 1999, 2000), None);
+        assert_eq!(run(4000, 4050, 4050), None); // the previous run and renewal discount both expired
+        assert_eq!(run(4800, 4849, 4849), None);
+        assert_eq!(run(4900, 4901, 4901), Some(71));
+        assert_eq!(run(5000, 7500, 7501), Some(71)); // a long command with a recent end
+        assert_eq!(run(7500, 7501, 7502), None);
+        assert_eq!(run(8501, 8502, 8502), None); // no leftover credit from the long command
+        let mut another = ComputeDemand::for_peer(72, "Renderer").unwrap();
+        another.record(1, 7502 * MS, 7800 * MS, 7800 * MS, &mut notice);
+        assert_eq!(notice.pid, None);
+        assert_eq!(notice.at_ns, 7501 * MS);
+    }
+
+    #[test]
+    fn compute_demand_uses_socket_pid_and_successful_new_completion_without_verbose_or_present() {
+        static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        let host = Host::new(HostConfig::default(), |line| LINES.lock().unwrap().push(line.into()));
+        let (_app, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        let shared = host.new_client(server.as_raw_fd());
+        let mut st = host.lock.lock().unwrap();
+        let c = st.clients.get_mut(&shared.id).unwrap();
+        c.has_context = true;
+        c.context_created_ns = 1;
+        let len = SIZEOF_RgfxCbComplete;
+        c.queues.push(Queue {
+            create: QueueInfo {
+                obj_id: 1,
+                submit_offset: 0,
+                complete_offset: 0,
+                submit_data_size: 0,
+                complete_data_size: len as u32,
+            },
+            last_producer: 0,
+            completed: 0,
+            posted_seen: 0,
+        });
+        let mut notice = ComputeNotice::default();
+        let mut ring = vec![0u8; RGFX_RING_HEADER_SIZE as usize + len];
+        let end = record_now_ns();
+        let mut complete = |seq, status, published, notice: &mut ComputeNotice| {
+            let done = &mut ring[RGFX_RING_HEADER_SIZE as usize..];
+            set(done, RgfxMsgHeader_type, RGFX_EVT_CB_COMPLETE as u64);
+            set(done, RgfxMsgHeader_size, len as u64);
+            set(done, RgfxMsgHeader_seqno, seq);
+            set(done, RgfxCbComplete_gpu_start_ns, end - 120_000_000);
+            set(done, RgfxCbComplete_gpu_end_ns, end);
+            set(done, F(40, 4), status);
+            host.note_completed_idx(c, 0, ring.as_ptr(), published as u64, notice)
+        };
+        assert!(!complete(1, 0, len - 8, &mut notice)); // record not fully published
+        assert!(complete(1, 1, len, &mut notice)); // error still advances surface waiters
+        assert!(!complete(1, 0, len, &mut notice)); // replayed seqno
+        assert_eq!(notice.pid, None);
+        assert!(complete(2, 0, len, &mut notice));
+        drop(st);
+        assert!(LINES.lock().unwrap().is_empty());
+        assert!((end..=record_now_ns()).contains(&notice.at_ns));
+        host.send_compute_notice(&mut notice);
+        host.send_compute_notice(&mut notice);
+        assert_eq!(*LINES.lock().unwrap(), [format!("compute demand {} {}", std::process::id(), notice.at_ns)]);
+    }
+
+    #[test]
     fn delivery_latency_computes_percentiles_and_resets() {
         static DELIVER_LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
         fn capture(s: &str) {
@@ -7124,6 +7540,7 @@ mod tests {
             has_context: false,
             context: 0,
             context_created_ns: 0,
+            compute_demand: None,
             first_unit: 0,
             units: 0,
             blocks: BTreeMap::new(),

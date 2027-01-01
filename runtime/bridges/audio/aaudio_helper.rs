@@ -759,6 +759,36 @@ pub enum Reopen {
     Reconnect,
 }
 
+/// Guest PCM just behind the ring head. AAudio may repeat or move its write counter
+/// backwards. Successful writes, including helper silence, still occupy distinct slots.
+#[derive(Default)]
+struct NativePending {
+    guest: VecDeque<std::ops::Range<i64>>,
+    accepted_end: i64,
+    /// Only the current chunk can have frames taken from the ring but never accepted.
+    unsent: u32,
+}
+
+impl NativePending {
+    fn is_empty(&self) -> bool {
+        self.guest.is_empty() && self.unsent == 0
+    }
+
+    fn finish_write(&mut self, written_before: i64, taken: u32, accepted: u32) {
+        let start = written_before.max(self.accepted_end);
+        self.accepted_end = start.saturating_add(i64::from(accepted));
+        self.unsent = taken.saturating_sub(accepted);
+        if taken == 0 || accepted == 0 {
+            return; // Helper silence advances the endpoint but never goes back into the guest ring.
+        }
+        if let Some(last) = self.guest.back_mut().filter(|last| last.end == start) {
+            last.end = self.accepted_end;
+        } else {
+            self.guest.push_back(start..self.accepted_end);
+        }
+    }
+}
+
 /// The speaker's ring and everything the writer and the receive loop share (C: what ring_lock guards).
 pub struct Ring {
     ring: Vec<i16>,
@@ -807,20 +837,15 @@ impl Ring {
         (self.ring.len() / 2) as u32
     }
 
-    fn rewind_native(
-        &mut self,
-        pending: &VecDeque<std::ops::Range<i64>>,
-        mut read: i64,
-        written: i64,
-        buffer_capacity: i32,
-    ) {
-        // After a pause the MMAP position can lag writes by more than the entire
-        // endpoint buffer (#623). Older accepted frames cannot still be in that
-        // buffer. Keep a partial write's unsent suffix beyond 'written' as well.
+    fn rewind_native(&mut self, pending: &NativePending, mut read: i64, written: i64, buffer_capacity: i32) {
+        // Both MMAP counters can be stale after a pause. The accepted guest spans
+        // are disjoint, so this window contains at most one endpoint buffer (#623).
         if self.continuous && buffer_capacity > 0 {
-            read = read.max(written.saturating_sub(i64::from(buffer_capacity)));
+            let end = written.max(pending.accepted_end);
+            read = read.max(end.saturating_sub(i64::from(buffer_capacity)));
         }
-        let left: u32 = pending.iter().map(|s| (s.end - s.start.max(read)).max(0) as u32).sum();
+        let unread: u32 = pending.guest.iter().map(|s| (s.end - s.start.max(read)).max(0) as u32).sum();
+        let left = unread + pending.unsent;
         // A real overflow may have overwritten the oldest pending samples. Never rewind into new data.
         let capacity = self.capacity_frames();
         let restore = if self.discontinuity { 0 } else { left.min(capacity - self.count) };
@@ -2052,7 +2077,8 @@ impl Helper {
         // Positions in this stream of guest audio still in flight. The original PCM remains just behind
         // the ring head. Keep positions only, so an MMAP stall can rewind past a partial write and any
         // earlier writes the DSP never took, excluding the silence supplied by the helper.
-        let mut pending = VecDeque::<std::ops::Range<i64>>::new();
+        let mut pending = NativePending::default();
+        let mut mmap_capacity = 0;
         let mut prime_since = None;
         let mut chunk = vec![0i16; (CHUNK as usize + 4) * 2];
         let mut from = vec![0i16; (CHUNK as usize + 4) * 2];
@@ -2166,8 +2192,10 @@ impl Helper {
                 *before = (*before).min(read.max(0));
             }
             let taken = read > 0 && resume_read != Some(read);
-            if taken {
-                resume_read = None;
+            if taken && resume_read.take().is_some() {
+                // We paused only after the guest drained. The new stream position
+                // can start at zero, even if priming briefly reported the old one.
+                pending.accepted_end = 0;
             }
             if taken && !r.consuming {
                 r.allowance = r.count; // the stall is over: what it left is the allowance
@@ -2244,8 +2272,11 @@ impl Helper {
             r.stats.margin = if level >= 0.0 && phase { level as i32 } else { margin as i32 };
             let native_mmap = passthrough && r.continuous;
             if passthrough {
-                while pending.front().is_some_and(|span| span.end <= read) {
-                    pending.pop_front();
+                if native_mmap && buf_cap > 0 {
+                    mmap_capacity = buf_cap; // A disconnected route can stop reporting its capacity.
+                }
+                while pending.guest.front().is_some_and(|span| span.end <= read) {
+                    pending.guest.pop_front();
                 }
                 // A short IDAU sound can end in a partial chunk. The ring drains as soon as
                 // we write it, while the endpoint can still have the entire sound queued.
@@ -2298,12 +2329,7 @@ impl Helper {
                     take = r.count.min(CHUNK);
                     length = take;
                     if r.discontinuity {
-                        pending.clear();
-                    }
-                    if let Some(last) = pending.back_mut().filter(|last| last.end == written) {
-                        last.end += i64::from(take);
-                    } else {
-                        pending.push_back(written..written + i64::from(take));
+                        pending.guest.clear();
                     }
                     r.discontinuity = false;
                 } else if r.priming || !r.guest_on || needs_silence {
@@ -2565,6 +2591,9 @@ impl Helper {
                     done += n as u32;
                     d.frames.fetch_add(n as u64, Ordering::Relaxed);
                 }
+                if passthrough {
+                    pending.finish_write(written, take, done);
+                }
             }
             if time::monotonic_s() - reported >= 10.0 {
                 reported = time::monotonic_s();
@@ -2577,9 +2606,8 @@ impl Helper {
         }
         if !pending.is_empty() && self.ring().reopen != Reopen::None {
             let written = d.stream.frames_written();
-            let read = d.stream.frames_read().min(written).max(read_seen);
-            let capacity = d.stream.buffer_capacity();
-            self.ring().rewind_native(&pending, read, written, capacity);
+            let read = d.stream.frames_read().max(read_seen);
+            self.ring().rewind_native(&pending, read, written, mmap_capacity);
         }
     }
 
@@ -3847,6 +3875,75 @@ mod raise_tests {
     }
 
     #[test]
+    fn native_mmap_repeated_write_position_does_not_drop_a_ring_on_fallback() {
+        let mut r = Ring::new();
+        r.ring.resize(2 * NATIVE_RING_FRAMES as usize, 0);
+        r.continuous = true;
+        r.count = NATIVE_RING_FRAMES;
+        r.stats.played = 124_944;
+        let mut pending = NativePending::default();
+        for _ in 0..300 {
+            pending.finish_write(124_704, CHUNK, CHUNK);
+        }
+        assert_eq!(pending.guest.len(), 1);
+        r.rewind_native(&pending, 124_704, 124_704, 3_072);
+        assert_eq!(r.stats.dropped, 3_072);
+        assert_eq!(r.stats.played, 124_944 - 3_072);
+    }
+
+    #[test]
+    fn native_mmap_retrograde_writes_leave_room_for_helper_silence_and_unsent_pcm() {
+        let mut r = Ring::new();
+        r.continuous = true;
+        r.stats.played = 480;
+        let mut pending = NativePending::default();
+        pending.finish_write(1_000, 240, 240);
+        pending.finish_write(980, 0, 210);
+        pending.finish_write(700, 240, 64);
+        // Accepted positions are 1000..1240 (guest), 1240..1450 (silence),
+        // 1450..1514 (guest). A 320-frame endpoint can still hold 46 + 64 guest
+        // frames. The failed write also left 176 frames outside the endpoint.
+        r.rewind_native(&pending, 700, 764, 320);
+        assert_eq!(r.count, 46 + 64 + 176);
+        assert_eq!((r.stats.played, r.stats.dropped), (194, 0));
+    }
+
+    #[test]
+    fn native_mmap_partial_write_keeps_unsent_suffix_even_if_the_read_counter_jumps() {
+        for accepted in [0, 112, CHUNK] {
+            let mut r = Ring::new();
+            r.continuous = true;
+            r.stats.played = u64::from(CHUNK);
+            let mut pending = NativePending::default();
+            pending.finish_write(480, CHUNK, accepted);
+            assert!(!pending.is_empty());
+            r.rewind_native(&pending, 960, 960, 96);
+            assert_eq!(r.count, CHUNK - accepted);
+            assert_eq!((r.stats.played, r.stats.dropped), (u64::from(accepted), 0));
+        }
+    }
+
+    #[test]
+    fn native_recovery_keeps_only_unread_guest_frames_on_a_working_counter() {
+        for continuous in [true, false] {
+            let mut r = Ring::new();
+            r.continuous = continuous;
+            r.stats.played = 272;
+            r.head = 272;
+            r.count = 12;
+            let mut pending = NativePending::default();
+            pending.finish_write(96, 80, 80);
+            pending.finish_write(176, 0, 96);
+            pending.finish_write(272, 120, 120);
+            pending.finish_write(392, 72, 40);
+            // 50 guest frames played. The other 222 precede the 12 still in the ring.
+            r.rewind_native(&pending, 146, 432, 512);
+            assert_eq!((r.head, r.count), (50, 234));
+            assert_eq!((r.stats.played, r.stats.dropped), (50, 0));
+        }
+    }
+
+    #[test]
     fn native_mmap_stale_read_cannot_replay_a_full_ring_on_mixer_fallback() {
         let mut r = Ring::new();
         r.ring.resize(2 * NATIVE_RING_FRAMES as usize, 0);
@@ -3855,7 +3952,9 @@ mod raise_tests {
         r.stats.played = 425_984;
         // Report 143 had 75,776 frames outstanding at fallback with a 6,144-frame MMAP.
         // Model a stale read, a full endpoint and 128 frames still waiting to be written.
-        let pending = VecDeque::from_iter(std::iter::once(356_352..425_984));
+        let mut pending = NativePending::default();
+        pending.finish_write(356_352, 69_392, 69_392);
+        pending.finish_write(425_744, CHUNK, CHUNK - 128);
         r.rewind_native(&pending, 356_352, 425_856, 6_144);
         assert_eq!(r.count, 6_144 + 6_144 + 128);
         assert_eq!(r.head, NATIVE_RING_FRAMES - 6_144 - 128);

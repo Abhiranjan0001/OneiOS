@@ -304,6 +304,8 @@ pub struct Settings {
     pub refresh_source: RefreshSource,
     /// ikernel-gpu-deadline-submit=1|0 (1): deadline-paced GPU submission in `ikernel-gpuhost` (`0` sets `IKERNEL_GPU_DEADLINE_SUBMIT=0`)
     pub gpu_deadline_submit: bool,
+    /// Allow a wider sparse GPU address window on supported Android devices.
+    pub gpu_wide_region: bool,
     /// ikernel-scanout-ubwc=1|0 (1): UBWC scanout in `ikernel-gpuhost` (`0` sets `IKERNEL_SCANOUT_UBWC=0`)
     pub scanout_ubwc: bool,
     /// ikernel-hdr=1 enables negotiated BT.2020 scanout on supported DRM connectors.
@@ -347,6 +349,7 @@ const KEYS: &[&str] = &[
     "ikernel-turnip-uncompressed",
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
+    "ikernel-gpu-wide-region",
     "ikernel-scanout-ubwc",
     "ikernel-hdr",
     "ikernel-jailbreak",
@@ -384,6 +387,7 @@ impl Default for Settings {
             turnip_uncompressed: true,
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
+            gpu_wide_region: true,
             scanout_ubwc: true,
             hdr: false,
             jailbreak: false,
@@ -504,6 +508,7 @@ impl Settings {
                 }
             }
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
+            "ikernel-gpu-wide-region" => self.gpu_wide_region = parse_bool(value)?,
             "ikernel-hdr" => self.hdr = parse_bool(value)?,
             "ikernel-scanout-ubwc" => self.scanout_ubwc = parse_bool(value)?,
             "ikernel-jailbreak" => self.jailbreak = parse_bool(value)?,
@@ -572,6 +577,7 @@ impl Settings {
                 "ikernel-turnip-uncompressed" => self.turnip_uncompressed = lower.turnip_uncompressed,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
+                "ikernel-gpu-wide-region" => self.gpu_wide_region = lower.gpu_wide_region,
                 "ikernel-hdr" => self.hdr = lower.hdr,
                 "ikernel-scanout-ubwc" => self.scanout_ubwc = lower.scanout_ubwc,
                 "ikernel-jailbreak" => self.jailbreak = lower.jailbreak,
@@ -1336,6 +1342,8 @@ mod tests {
         assert!(s.home_grid);
         assert_eq!(s.refresh_source, RefreshSource::Kms);
         assert!(s.gpu_deadline_submit);
+        assert!(s.gpu_wide_region);
+        assert_eq!(s.set("ikernel-gpu-wide-region", "2"), Err(KeyError::Bad));
         assert!(s.scanout_ubwc);
         assert!(!s.hdr);
         assert!(!s.gpu_adapt);
@@ -1365,6 +1373,7 @@ mod tests {
         lower.set("ikernel-home-grid", "0").unwrap();
         lower.set("ikernel-refresh-source", "kms").unwrap();
         lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
+        lower.set("ikernel-gpu-wide-region", "0").unwrap();
         lower.set("ikernel-hdr", "1").unwrap();
         lower.set("ikernel-scanout-ubwc", "0").unwrap();
 
@@ -1375,6 +1384,7 @@ mod tests {
         assert!(!s.home_grid && s.was_set("ikernel-home-grid"));
         assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
+        assert!(!s.gpu_wide_region);
         assert!(!s.hdr);
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
 

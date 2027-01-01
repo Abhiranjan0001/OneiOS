@@ -15,6 +15,83 @@ pub fn path_of(name: &str) -> Result<String> {
     Ok(format!("{STAGE}/{}", rel_path_of(name)?))
 }
 
+/// Music writes a log under its data container's tmp directory. Only the UUID can vary.
+pub const MUSIC_BRIDGE_LOG: &str = "oneios-music-bridge.log";
+const APPLICATIONS: &str = "ikernel-root/private/var/mobile/Containers/Data/Application";
+const UUID_SHAPE: &str = "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx";
+
+/// Reject unexpected device output before using a path in another root shell.
+pub(crate) fn valid_music_bridge_path(path: &str) -> bool {
+    let Some(uuid) = path
+        .strip_prefix(&format!("{STAGE}/{APPLICATIONS}/"))
+        .and_then(|p| p.strip_suffix(&format!("/tmp/{MUSIC_BRIDGE_LOG}")))
+    else {
+        return false;
+    };
+    uuid.len() == UUID_SHAPE.len()
+        && uuid.bytes().zip(UUID_SHAPE.bytes()).all(|(b, shape)| match shape {
+            b'-' => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        })
+}
+
+/// Expand one directory component. Never split filenames or walk a guest-controlled subtree.
+pub fn music_bridge_find_cmd() -> String {
+    let uuid = UUID_SHAPE.replace('x', "[0-9a-fA-F]");
+    format!(
+        r#"root={STAGE}/{APPLICATIONS}
+latest=
+if [ "$(realpath "$root" 2>/dev/null)" = "$root" ]; then
+    for dir in "$root"/{uuid}; do
+        f=$dir/tmp/{MUSIC_BRIDGE_LOG}
+        [ ! -L "$dir" ] && [ ! -L "$dir/tmp" ] && [ ! -L "$f" ] && [ -f "$f" ] || continue
+        if [ -z "$latest" ] || [ "$f" -nt "$latest" ]; then latest=$f; fi
+    done
+fi
+printf '%s\n' "$latest""#
+    )
+}
+
+// Android's shell may close descriptor 3 in child utilities. Check the shell's own descriptor
+// as in screenshot::native_stream and explicitly pass it as stdin to the reader.
+const BRIDGE_FD: &str = "/proc/$$/fd/3";
+
+fn music_bridge_open_cmd(path: &str) -> Result<String> {
+    if !valid_music_bridge_path(path) {
+        bail!("unexpected MusicBridge log path");
+    }
+    Ok(format!(
+        "f={path} && [ ! -L \"$f\" ] && [ -f \"$f\" ] && [ \"$(realpath \"$f\")\" = \"$f\" ] && \
+         exec 3<\"$f\" && [ -f {BRIDGE_FD} ] && [ \"$(readlink {BRIDGE_FD})\" = \"$f\" ] && \
+         [ \"$(stat -Lc %h {BRIDGE_FD})\" = 1 ]"
+    ))
+}
+
+/// Give cat or tail the checked file without reopening the guest path.
+pub(crate) fn music_bridge_read_cmd(path: &str, command: &str) -> Result<String> {
+    Ok(format!(
+        "{} || {{ echo \"MusicBridge log missing, linked or replaced\" >&2; exit 1; }}; {command} <&3",
+        music_bridge_open_cmd(path)?
+    ))
+}
+
+/// Resolve the MusicBridge log on the live phone (`--file musicbridge`): the newest matching container log.
+pub fn resolve_music_bridge(adb: &Adb) -> Result<String> {
+    let out = adb.root_ok(&music_bridge_find_cmd(), "finding the MusicBridge log")?;
+    let path = out.strip_suffix('\n').unwrap_or(&out);
+    if path.is_empty() {
+        bail!(
+            "no MusicBridge log on the phone yet \
+             ({STAGE}/{APPLICATIONS}/<uuid>/tmp/{MUSIC_BRIDGE_LOG}); \
+             open Apple Music and play something first"
+        );
+    }
+    if !valid_music_bridge_path(path) {
+        bail!("unexpected MusicBridge log path");
+    }
+    Ok(path.to_owned())
+}
+
 /// Pick between a primary OneOS path and a Treble fallback path given their `(exists, mtime)` pairs.
 /// Primary wins on tie so Samsung/OneOS behavior is unchanged.
 fn pick_newer_rel<'a>(primary: &'a str, primary_mtime: Option<u64>, alt: &'a str, alt_mtime: Option<u64>) -> &'a str {
@@ -28,6 +105,9 @@ fn pick_newer_rel<'a>(primary: &'a str, primary_mtime: Option<u64>, alt: &'a str
 /// Resolve `--file NAME` on the live phone: checks both the OneOS path and the Treble `logs/` fallback
 /// for `xnuhost` and `display`, picking whichever exists and is newer.
 pub fn resolve_path(adb: &Adb, name: &str) -> Result<String> {
+    if name == "musicbridge" {
+        return resolve_music_bridge(adb);
+    }
     let primary = rel_path_of(name)?;
     let Some(alt) = treble_alt_rel(name) else {
         return Ok(format!("{STAGE}/{primary}"));
@@ -400,7 +480,12 @@ struct Seen {
 /// One look at the followed file (one root script, the named files only): the file, or None when it is not there;
 /// with `switch`, the phone's second of the last switch (switch.log's last `epoch` line).
 fn look_at(adb: &Adb, path: &str, switch: bool) -> Result<(Option<Seen>, Option<u64>)> {
-    let mut script = format!("if [ -f {path} ]; then echo \"file $(stat -c '%i %Z' {path}) $(wc -l < {path})\"; echo \"first $(head -n 1 {path})\"; else echo missing; fi\n");
+    let (guard, file, stat) = if valid_music_bridge_path(path) {
+        (music_bridge_open_cmd(path)?, BRIDGE_FD, "stat -L")
+    } else {
+        (format!("[ -f {path} ]"), path, "stat")
+    };
+    let mut script = format!("if {guard}; then echo \"file $({stat} -c '%i %Z' {file}) $(wc -l < {file})\"; echo \"first $(head -n 1 {file})\"; else echo missing; fi\n");
     if switch {
         script += &format!("echo \"switch $(grep epoch {STAGE}/switch.log 2>/dev/null | tail -n 1)\"\n");
     }
@@ -438,6 +523,24 @@ fn same_file(was: &Seen, now: &Seen, read: u64) -> bool {
 /// 40 s in, and until then the file there is the last session's (the cycle's watch keeps the same rule).
 fn before_switch(now: &Seen, switch: Option<u64>) -> bool {
     switch.is_some_and(|epoch| now.ctime < epoch)
+}
+
+fn read_cmd(name: &str, path: &str, command: &str) -> Result<String> {
+    if name == "musicbridge" {
+        music_bridge_read_cmd(path, command)
+    } else {
+        Ok(format!("{command} {path}"))
+    }
+}
+
+fn snapshot_cmd(name: &str, path: &str, tail: Option<u64>) -> Result<String> {
+    match tail {
+        // Android tail can print the entire input for -n 0. Verify the file without reading log bytes.
+        Some(0) if name == "musicbridge" => music_bridge_open_cmd(path),
+        Some(0) => Ok(format!("[ -f {path} ] && [ -r {path} ]")),
+        Some(n) => read_cmd(name, path, &format!("tail -n {n}")),
+        None => read_cmd(name, path, "cat"),
+    }
 }
 
 /// `--follow`: `tail -n +K -f` on the file (its descriptor: when the file is replaced the stream would go on with
@@ -514,9 +617,10 @@ fn follow(adb: &Adb, name: &str, path: &str, tail: Option<u64>, sink: &mut Sink)
         let before = sink.lines;
         let replaced = AtomicBool::new(false);
         let done = AtomicBool::new(false);
+        let cmd = read_cmd(name, path, &format!("tail -n +{} -f", read + 1))?;
         let clean = std::thread::scope(|scope| {
             scope.spawn(|| watch_replaced(adb, path, &following, &done, &replaced));
-            let r = stream(adb, &adb.root_cmd(&format!("tail -n +{} -f {path}", read + 1)), sink);
+            let r = stream(adb, &adb.root_cmd(&cmd), sink);
             done.store(true, Ordering::SeqCst);
             r
         })?;
@@ -569,27 +673,32 @@ fn watch_replaced(adb: &Adb, path: &str, was: &Seen, done: &AtomicBool, replaced
     }
 }
 
+/// Both explicit and automatic saves contain every line, including lines hidden by the display filter.
+fn open_log_save(name: &str, path: &std::path::Path) -> Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
+    }
+    if name == "musicbridge" {
+        return std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .with_context(|| format!("creating a private MusicBridge log at {} (use a fresh path)", path.display()));
+    }
+    std::fs::File::create(path).with_context(|| path.display().to_string())
+}
+
 pub fn log(adb: &Adb, o: &Options, filter: Filter) -> Result<()> {
     adb.need_root()?;
-    // one of the fixed names (auto-resolving OneOS session/ vs Treble logs/), or logs/xnuhost-<digits>.log:
-    // nothing arbitrary reaches the phone's shell
+    // Only named files and validated paths reach the phone's shell.
     let path = resolve_path(adb, &o.file)?;
-    let save = match &o.save {
-        Some(p) => {
-            if let Some(dir) = std::path::Path::new(p).parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir).with_context(|| dir.display().to_string())?;
-            }
-            Some(std::fs::File::create(p).with_context(|| p.clone())?)
-        }
-        None => None,
-    };
+    let save = o.save.as_deref().map(|p| open_log_save(&o.file, p.as_ref())).transpose()?;
     let mut sink = Sink { filter, save, lines: 0 };
     catch_stop();
     if !o.follow {
-        let cmd = match o.tail {
-            Some(n) => adb.root_cmd(&format!("tail -n {n} {path}")),
-            None => adb.root_cmd(&format!("cat {path}")),
-        };
+        let cmd = adb.root_cmd(&snapshot_cmd(&o.file, &path, o.tail)?);
         if !stream(adb, &cmd, &mut sink)? && !stopped() {
             bail!("reading {path} failed (phone log --list shows which logs are there)");
         }
@@ -717,6 +826,109 @@ mod tests {
         );
         assert_eq!(pick_newer_rel("session/xnuhost.log", Some(100), "logs/xnuhost.log", None), "session/xnuhost.log");
         assert_eq!(pick_newer_rel("session/xnuhost.log", None, "logs/xnuhost.log", None), "session/xnuhost.log");
+    }
+
+    #[test]
+    fn music_bridge_saves_are_private_and_never_overwrite_files_or_links() {
+        use std::fs;
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let root = std::env::temp_dir().join(format!("oneios-bridge-save-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let explicit = root.join("nested/bridge.log");
+        let automatic = std::path::PathBuf::from(auto_save_path(&root));
+        for path in [&explicit, &automatic] {
+            let mut saved = open_log_save("musicbridge", path).unwrap();
+            saved.write_all(b"original\n").unwrap();
+            drop(saved);
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert!(open_log_save("musicbridge", path).is_err());
+            assert_eq!(fs::read(path).unwrap(), b"original\n");
+        }
+        let link = root.join("bridge-link");
+        symlink(&explicit, &link).unwrap();
+        assert!(open_log_save("musicbridge", &link).is_err());
+        assert_eq!(fs::read(&explicit).unwrap(), b"original\n");
+        let missing = root.join("missing");
+        let dangling = root.join("dangling");
+        symlink(&missing, &dangling).unwrap();
+        assert!(open_log_save("musicbridge", &dangling).is_err());
+        assert!(!missing.exists());
+        let other = root.join("xnuhost.log");
+        fs::write(&other, "old").unwrap();
+        open_log_save("xnuhost", &other).unwrap().write_all(b"new").unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"new");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn music_bridge_requires_one_exact_container_path() {
+        let uuid = "12345678-90AB-cdef-9876-543210fedcba";
+        let path = format!("{STAGE}/{APPLICATIONS}/{uuid}/tmp/{MUSIC_BRIDGE_LOG}");
+        assert!(valid_music_bridge_path(&path));
+        assert_eq!(snapshot_cmd("musicbridge", &path, Some(0)).unwrap(), music_bridge_open_cmd(&path).unwrap());
+        assert_eq!(snapshot_cmd("xnuhost", "/file", Some(0)).unwrap(), "[ -f /file ] && [ -r /file ]");
+        assert_eq!(snapshot_cmd("xnuhost", "/file", Some(2)).unwrap(), "tail -n 2 /file");
+        assert!(path_of("musicbridge").is_err());
+        for bad in [
+            path.replace(STAGE, "/other"),
+            path.replace(uuid, "../escape"),
+            path.replace(uuid, "12345678-90AB-cdef-9876-543210fedcbg"),
+            path.replace(uuid, "12345678a90AB-cdef-9876-543210fedcba"),
+            path.replace(uuid, "bad name"),
+            path.replace("/tmp/oneios-music-", "/../oneios-music-"),
+            path.replace(MUSIC_BRIDGE_LOG, "other.log"),
+            format!("{path}\n{path}"),
+            format!("{path}; echo unexpected"),
+        ] {
+            assert!(!valid_music_bridge_path(&bad), "accepted {bad:?}");
+            assert!(read_cmd("musicbridge", &bad, "cat").is_err());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn music_bridge_selects_newest_regular_file_and_rechecks_before_reading() {
+        use std::{fs, os::unix::fs::symlink, process::Command, time::SystemTime};
+        let root = std::env::temp_dir().canonicalize().unwrap().join(format!("oneios-bridge-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let apps = root.join(APPLICATIONS);
+        let old = apps.join("00000000-0000-0000-0000-000000000001/tmp").join(MUSIC_BRIDGE_LOG);
+        let new = apps.join("00000000-0000-0000-0000-00000000000a/tmp").join(MUSIC_BRIDGE_LOG);
+        let run = |script: String| {
+            Command::new("sh").current_dir(&root).arg("-c").arg(script.replace(STAGE, "\"$PWD\"")).output().unwrap()
+        };
+        for file in [&old, &new] {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, "fixture\n").unwrap();
+        }
+        fs::File::open(&old).unwrap().set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let linked = apps.join("00000000-0000-0000-0000-000000000002");
+        fs::create_dir(&linked).unwrap();
+        symlink(new.parent().unwrap(), linked.join("tmp")).unwrap();
+        let unexpected = apps.join("invalid container/tmp");
+        fs::create_dir_all(&unexpected).unwrap();
+        fs::write(unexpected.join(MUSIC_BRIDGE_LOG), "invalid\n").unwrap();
+        let find = || String::from_utf8(run(music_bridge_find_cmd()).stdout).unwrap().trim_end().to_owned();
+        assert_eq!(find(), new.to_str().unwrap());
+        let device_path = new.to_str().unwrap().replace(root.to_str().unwrap(), STAGE);
+        let empty = run(snapshot_cmd("musicbridge", &device_path, Some(0)).unwrap());
+        assert!(empty.status.success() && empty.stdout.is_empty());
+        // Model an Android shell that does not pass descriptor 3 to external commands implicitly.
+        let read = || {
+            let cmd = read_cmd("musicbridge", &device_path, "tail -n 1").unwrap();
+            run(format!("readlink() {{ command readlink \"$@\" 3<&-; }}\n{cmd}"))
+        };
+        assert_eq!(read().stdout, b"fixture\n");
+        fs::hard_link(&new, root.join("linked")).unwrap();
+        assert!(!read().status.success());
+        fs::remove_file(&new).unwrap();
+        symlink(&old, &new).unwrap();
+        assert!(!read().status.success());
+        assert_eq!(find(), old.to_str().unwrap());
+        fs::remove_file(&old).unwrap();
+        fs::create_dir(&old).unwrap();
+        assert_eq!(find(), "");
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

@@ -65,15 +65,15 @@ GPU archive. `oneios-tool ios addon OUTPUT` composes components and writes
 | `--metal BUNDLE` | `addons/NativeAdrenoMetal.bundle` and publish marker (hosted 0031). A folder named `OneiOSRadeonMetal.bundle` keeps that name and marker. |
 | `--gl OneiOSRadeonGL.bundle` | A56 OpenGL ES beside Metal, without marker. A GL bundle cannot substitute for Metal. GL alone does not satisfy the input requirement. |
 | `--camera DIR` | `camera/MediaCapture/H9ISP.mediacapture` (0090). Accepts the file itself. |
-| `--compat DIR` | Six signed files under `addons/`, mode 0755. Missing or unsigned members fail. |
+| `--compat DIR` | Seven signed files under `addons/`, mode 0755. Missing or unsigned members fail. |
 | `--service-tree DIR` | Validated `DIR/oneios` services for hosted 0121. Symlinks are refused. |
 | `--merge EXISTING` | Read and validate an existing archive first. Duplicate paths fail unless `--replace` is present. |
 
-`oneios-tool build guest compat [--out DIR]` builds and checks **four**
-`liboneios-{appleid,activation,location,fairplay}.dylib` files (default
+`oneios-tool build guest compat [--out DIR]` builds and checks **five**
+`liboneios-{appleid,activation,location,fairplay,musicbridge}.dylib` files (default
 `out/compat`, signer fallback `ldid -S`). `ios addon --compat` also requires
 `oneios-anisetted` and `oneios-fairplayd` in that directory. A default
-`build guest all` assembles all six. Check the selected output before reuse.
+`build guest all` assembles all seven. Check the selected output before reuse.
 
 For a camera-only rebuild, set `BASE` to a saved complete sidecar, `CAMERA`
 to the rebuilt plug-in and `NEW` to a separate output path.
@@ -155,8 +155,8 @@ The last line uses the command prefix then `placed: kernel.kc.gpuaddon SHA BYTES
 Usage returns 3, except A56 (2). Discard incomplete outputs on error.
 
 [Local kit verification](../crates/oneios-sapd/src/lib.rs) requires signed
-arm64/arm64e iOS `sapd-ios`, both daemons and six libraries under `lib/`
-(the four above plus `libhakios-{mescal,store}.dylib`). Supply signed
+arm64/arm64e iOS `sapd-ios`, both daemons and seven libraries under `lib/`
+(the five above plus `libhakios-{mescal,store}.dylib`). Supply signed
 arm64e `oneios-init` and optionally `oneios-oslog`. Keep `CommerceKit`,
 `CommerceCore`, `CoreFP` and `CoreFP.icxs` private under
 `sapd-home/Library/Caches/ipatool/sap/apple-assets-v2/`. Assets stay in

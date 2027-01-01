@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 13:10:00 +0530
+Subject: [PATCH] Runtime: queue an idle memory pass without waiting
+
+Reuse the block-maker's existing short-of-memory request under host
+pressure. Skip a busy or stopped pool and coalesce outstanding requests.
+Keep the synchronous retry's own sequence number and wait semantics.
+All decisions about live blocks and unfinished work stay on the existing
+idle path.
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 4783712f076949a0fdd05b3fc83ce2a7de28347e..0c18d96a427637456730accd19e61839b77ec43b 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -1951,6 +1951,14 @@ impl Device {
+         self.shared.core.counters.clone()
+     }
+
++    /// Tries to queue an idle-memory pass on the block-maker thread under host pressure.
++    /// Returns true only for a new request. Never waits for the pool, GPU work or the pass.
++    /// The usual checks for live blocks, outstanding work and class reserves still apply.
++    pub fn request_idle_reclaim(&self) -> bool {
++        let core = self.core();
++        !core.closed() && core.pool.request_idle_reclaim()
++    }
++
+     /// No Metal counterpart (x86Sim): forgets the compiled contents, compute and render, of the
+     /// device's map of the last 2,048 contents used that nothing else holds (no pipeline state,
+     /// and no command buffer that has not retired) and whose last lookup or keep is at least
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index c472fae4a04dfebfb95ff83e0284c44b1206930e..9320537e9c4ea2f56e0606defab1d6580b142dea 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -1943,6 +1943,26 @@ impl Pool {
+         retired
+     }
+
++    /// Queue the same pass for host pressure and synchronous allocation retries.
++    fn ask_free_idle(&self, state: &mut State) -> u64 {
++        state.free_asked += 1;
++        self.wake(state);
++        state.free_asked
++    }
++
++    /// A pressure notification can skip a busy pool or a pass already pending. Unlike a
++    /// retry, it needs neither a fresh pass after an earlier request nor an answer.
++    pub(crate) fn request_idle_reclaim(&self) -> bool {
++        let Ok(mut state) = self.state.try_lock() else {
++            return false;
++        };
++        if state.stop || state.free_asked != state.free_answered {
++            return false;
++        }
++        self.ask_free_idle(&mut state);
++        true
++    }
++
+     /// Has the block-maker thread free, now, every idle allocation the idle rule weighs, and each
+     /// idle preprocess region and ring block, whatever their age ([`Pass::Short`]; the reserves
+     /// stay, as the rule keeps them while the device is in use), and waits for its answer up to `deadline`: true once a pass of the thread that
+@@ -1956,9 +1976,7 @@ impl Pool {
+     /// ask waits out `deadline` and answers false.
+     pub(crate) fn free_idle_now(&self, deadline: Instant) -> bool {
+         let mut state = self.lock();
+-        state.free_asked += 1;
+-        let asked = state.free_asked;
+-        self.wake(&mut state);
++        let asked = self.ask_free_idle(&mut state);
+         loop {
+             if state.free_answered >= asked {
+                 return true;
+@@ -5743,3 +5761,29 @@ pub(crate) fn free_all(core: &mut Core) {
+ #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+ #[path = "tests/retirement.rs"]
+ mod retirement_tests;
++
++#[test]
++fn pressure_requests_skip_busy_pending_and_stopped_pools() {
++    // No block-maker thread here. A request must return without an answer.
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    {
++        let state = pool.lock();
++        assert!(!pool.request_idle_reclaim());
++        assert_eq!(state.free_asked, 0);
++    }
++    assert!(pool.request_idle_reclaim());
++    assert!(!pool.request_idle_reclaim());
++    {
++        let mut state = pool.lock();
++        assert_eq!(
++            (state.free_asked, state.free_answered, state.wakes),
++            (1, 0, 1)
++        );
++        state.free_answered = state.free_asked;
++    }
++    assert!(pool.request_idle_reclaim());
++    pool.lock().free_answered = 2;
++    pool.stop();
++    assert!(!pool.request_idle_reclaim());
++    assert_eq!(pool.lock().free_asked, 2);
++}

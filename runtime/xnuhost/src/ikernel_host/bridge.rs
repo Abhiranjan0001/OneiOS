@@ -719,6 +719,11 @@ impl Bridge {
                 }
             }
             Event::GpuHost => logi!("ikernel: gpu host up"),
+            Event::Compute { pid, at_ns } => {
+                if let Some(k) = self.kgsl.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    k.on_compute(pid, at_ns);
+                }
+            }
         }
     }
 

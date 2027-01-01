@@ -11,8 +11,8 @@
 //!   guest-visible `<ikernel-root>/private/var/oneios/run/thermal.level`. On SM-S928, trapping requires
 //!   case or battery pressure while both readings are available. Under sustained host pressure
 //!   (`MODERATE`/`HEAVY`/`TRAPPING+`, `case >= 42 C` or `SoC >= 95 C`) applies a `uclamp.max` ceiling strictly to
-//!   unboosted background `SCHED_OTHER` daemon threads (`nice >= 0`, `util_min == 0`, outside protected UI/GPU/audio
-//!   processes) so foreground `SpringBoard`/`backboardd`/GPU remain uncapped (`ONEIOS_THERMAL_BG_CAP=0` disables).
+//!   unboosted background `SCHED_OTHER` work. App default and utility workers, UI and render threads stay
+//!   outside background pacing (`ONEIOS_THERMAL_BG_CAP=0` disables).
 //! - **Backlight & ALS sync**: binds a listener onto [`onebridges::brightness::Bright`] (fed either by the front SSC
 //!   ambient light sensor via `Bright::als_feed` or by `als_rear` evdev) and forwards ambient light updates into
 //!   `ikernel`'s panel link as `IDTM` + `IDSN` (`sensor = SENSOR_ALS = 6`, CIE 1931 `[X, Y, Z]` with `Y` in lux),
@@ -20,7 +20,7 @@
 //!   display is on. Cleanly restores backlight and touch/pen IC state on [`ThermalAlsLink::stop`].
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -38,7 +38,7 @@ use super::control_link::ControlReporter;
 use super::kgsl_boost::KgslBoost;
 use super::panel::Panel;
 use super::realtime::{
-    boot_init_uclamp_max, is_proactive_soc_bg_eligible_thread, is_thermal_bg_backoff_eligible_thread,
+    boot_init_uclamp_max, is_proactive_soc_bg_eligible_thread, is_thermal_bg_backoff_eligible_thread, marks_app_tier,
     thermal_bg_uclamp_max, BG_BACKOFF_TRAPPING_UCLAMP_MAX, UCLAMP_MAX_UNBOUNDED,
 };
 use super::wire;
@@ -484,6 +484,7 @@ pub type ReturnCallback = Arc<dyn Fn() -> std::io::Result<()> + Send + Sync>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct BgThreadSched {
+    pid: i32,
     tid: i32,
     policy: u32,
     nice: i32,
@@ -493,9 +494,16 @@ struct BgThreadSched {
     thread_comm: String,
 }
 
+impl BgThreadSched {
+    fn app_marker(&self) -> bool {
+        marks_app_tier(self.policy, self.nice, self.util_min, self.pid == self.tid)
+    }
+}
+
 trait BgSchedOps: Send + Sync {
     fn threads(&self) -> Vec<BgThreadSched>;
-    fn read(&self, tid: i32) -> Option<BgThreadSched>;
+    fn read(&self, tid: i32) -> Option<SchedAttr>;
+    fn task_start(&self, pid: i32, tid: i32) -> Option<u64>;
     fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32>;
     fn set_uclamp_bounds(&self, tid: i32, util_min: u32, util_max: u32) -> Result<(), i32>;
 }
@@ -527,6 +535,12 @@ fn parse_stat_comm_ppid(stat: &str) -> Option<(String, i32)> {
     Some((comm, ppid))
 }
 
+fn task_start_ticks(stat: &[u8]) -> Option<u64> {
+    // Field 22, counting from state (field 3) after the final ')' of comm.
+    let rest = &stat[stat.iter().rposition(|&b| b == b')')? + 1..];
+    std::str::from_utf8(rest).ok()?.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
 // Consume each parent once, even if the /proc snapshot races reparenting.
 // Indexing the edges also avoids repeated full scans and comm lookups.
 fn descendants(root: i32, mut children: HashMap<i32, Vec<(i32, String)>>) -> Vec<(i32, String)> {
@@ -550,14 +564,6 @@ struct KernelBgSched {
 }
 
 impl KernelBgSched {
-    fn read_sched_attr(&self, tid: i32) -> Option<(u32, i32, u32, u32)> {
-        let mut a = SchedAttr::default();
-        let size = std::mem::size_of::<SchedAttr>() as u32;
-        // SAFETY: sched_getattr fills at most `size` bytes of `a`.
-        let r = unsafe { libc::syscall(libc::SYS_sched_getattr, tid, &mut a as *mut SchedAttr, size, 0u32) };
-        (r == 0).then_some((a.policy, a.nice, a.util_min, a.util_max))
-    }
-
     fn descendant_procs(&self) -> Vec<(i32, String)> {
         let mut children = HashMap::new();
         if let Ok(dir) = std::fs::read_dir("/proc") {
@@ -582,7 +588,7 @@ impl BgSchedOps for KernelBgSched {
             let read_comm = proc_comm == "ikernel-gpuhost";
             for t in tasks.flatten() {
                 let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
-                let Some((policy, nice, util_min, util_max)) = self.read_sched_attr(tid) else { continue };
+                let Some(SchedAttr { policy, nice, util_min, util_max, .. }) = self.read(tid) else { continue };
                 let thread_comm = if read_comm {
                     xh_core::fs::read_bytes(format!("/proc/{pid}/task/{tid}/comm"), 64)
                         .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
@@ -591,6 +597,7 @@ impl BgSchedOps for KernelBgSched {
                     String::new()
                 };
                 out.push(BgThreadSched {
+                    pid,
                     tid,
                     policy,
                     nice,
@@ -604,17 +611,19 @@ impl BgSchedOps for KernelBgSched {
         out
     }
 
-    fn read(&self, tid: i32) -> Option<BgThreadSched> {
-        let (policy, nice, util_min, util_max) = self.read_sched_attr(tid)?;
-        Some(BgThreadSched {
-            tid,
-            policy,
-            nice,
-            util_min,
-            util_max,
-            proc_comm: String::new(),
-            thread_comm: String::new(),
-        })
+    fn read(&self, tid: i32) -> Option<SchedAttr> {
+        let mut a = SchedAttr::default();
+        let size = std::mem::size_of::<SchedAttr>() as u32;
+        // SAFETY: sched_getattr fills at most `size` bytes of `a`.
+        let r = unsafe { libc::syscall(libc::SYS_sched_getattr, tid, &mut a as *mut SchedAttr, size, 0u32) };
+        (r == 0).then_some(a)
+    }
+
+    fn task_start(&self, pid: i32, tid: i32) -> Option<u64> {
+        // One bounded read covers field 22. Avoid read_to_end's extra allocations and syscalls.
+        let mut stat = [0u8; 512];
+        let n = std::fs::File::open(format!("/proc/{pid}/task/{tid}/stat")).ok()?.read(&mut stat).ok()?;
+        task_start_ticks(&stat[..n])
     }
 
     fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32> {
@@ -777,15 +786,56 @@ impl BatterySafeguard {
 
 #[derive(Clone, Copy)]
 struct BgCeiling {
+    pid: i32,
+    start: u64,
     before: u32,
     applied: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BgPolicy {
+    sustained: u32,
+    proactive: u32,
+    in_boot: bool,
+}
+
+impl BgPolicy {
+    const OFF: Self = Self { sustained: UCLAMP_MAX_UNBOUNDED, proactive: UCLAMP_MAX_UNBOUNDED, in_boot: false };
+
+    fn active(self) -> bool {
+        self.sustained < UCLAMP_MAX_UNBOUNDED || self.proactive < UCLAMP_MAX_UNBOUNDED
+    }
+
+    fn ceiling_for(self, t: &BgThreadSched, app_tier: bool) -> u32 {
+        let sustained = is_thermal_bg_backoff_eligible_thread(
+            t.policy,
+            t.nice,
+            t.util_min,
+            &t.proc_comm,
+            &t.thread_comm,
+            self.in_boot,
+            app_tier,
+        );
+        // Cold boot paces the same daemon and shader pools as sustained pressure. After boot
+        // only lower-priority work and GPU housekeeping may receive the proactive ceiling.
+        let proactive = if self.in_boot {
+            sustained
+        } else {
+            is_proactive_soc_bg_eligible_thread(t.policy, t.nice, t.util_min, &t.proc_comm, &t.thread_comm)
+        };
+        let base = if sustained { self.sustained } else { UCLAMP_MAX_UNBOUNDED };
+        if proactive {
+            base.min(self.proactive)
+        } else {
+            base
+        }
+    }
 }
 
 struct BgBackoffState {
     // Hundreds to thousands of TIDs. Each refresh checks every guest thread.
     applied: HashMap<i32, BgCeiling>,
-    active_ceiling: u32,
-    active_bg_only: bool,
+    active: BgPolicy,
     last_scan_ns: u64,
     disabled: bool,
     /// Inherited boot-window `uclamp.max` set on `ikernel` / `ikernel-gpuhost` at spawn (`Some(480)` until lifted).
@@ -800,8 +850,7 @@ impl Default for BgBackoffState {
     fn default() -> Self {
         Self {
             applied: HashMap::new(),
-            active_ceiling: UCLAMP_MAX_UNBOUNDED,
-            active_bg_only: false,
+            active: BgPolicy::OFF,
             last_scan_ns: 0,
             disabled: false,
             boot_init_cap: None,
@@ -811,9 +860,8 @@ impl Default for BgBackoffState {
     }
 }
 
-/// Applies a selective `uclamp.max` ceiling to background iOS daemon threads (`nice >= 0`, `util_min == 0`,
-/// non-protected `proc_comm`) under `MODERATE`/`HEAVY`/`TRAPPING+` thermal pressure, with zero polling at
-/// `NOMINAL`/`LIGHT` and complete restoration on cooldown or session exit.
+/// Applies each background `uclamp.max` policy only to eligible work, restoring owned ceilings
+/// on promotion, cooldown or session exit. The battery return guard supersedes both policies.
 struct BgThermalBackoff {
     ops: Box<dyn BgSchedOps>,
     battery_latched: Arc<AtomicBool>,
@@ -828,6 +876,13 @@ impl BgThermalBackoff {
         }
         // SAFETY: getpid has no preconditions.
         let root = unsafe { libc::getpid() };
+        let ops = KernelBgSched { root };
+        // Before uclamp, sched_getattr returned only the first 48 bytes. Detect that ABI
+        // directly rather than inferring missing kernel support from an individual EINVAL.
+        if ops.read(0).is_some_and(|a| a.size < std::mem::size_of::<SchedAttr>() as u32) {
+            logi!("ikernel: thermal: bg backoff off (kernel lacks sched_attr utilization clamps)");
+            return None;
+        }
         let boot_cap = boot_init_uclamp_max();
         if let Some(cap) = boot_cap {
             logi!(
@@ -836,7 +891,7 @@ impl BgThermalBackoff {
                 BOOT_BG_PACE_WINDOW_NS / 1_000_000_000
             );
         }
-        Some(Self::with_ops_and_boot_cap_and_latch(Box::new(KernelBgSched { root }), boot_cap, battery_latched))
+        Some(Self::with_ops_and_boot_cap_and_latch(Box::new(ops), boot_cap, battery_latched))
     }
 
     #[cfg(test)]
@@ -872,6 +927,8 @@ impl BgThermalBackoff {
             // Restore any thread still carrying the inherited spawn ceiling back to 1024 (unbounded).
             if t.policy == super::realtime::SCHED_OTHER
                 && t.util_max == boot_cap
+                && self.ops.read(t.tid).is_some_and(|a| a.policy == t.policy && a.util_max == boot_cap)
+                && !self.battery_latched.load(Ordering::Acquire)
                 && self.ops.set_uclamp_max(t.tid, UCLAMP_MAX_UNBOUNDED).is_ok()
             {
                 lifted += 1;
@@ -886,35 +943,30 @@ impl BgThermalBackoff {
     }
 
     fn restore_locked(&self, st: &mut BgBackoffState, final_stop: bool) -> usize {
-        let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
-        let boot_cap = st.boot_init_cap;
-        let latched = !final_stop && self.battery_latched.load(Ordering::Acquire);
+        // The battery guard holds its ceiling (or a tighter one) all the way through return.
+        if self.battery_latched.load(Ordering::Acquire) {
+            return 0;
+        }
+        let was_active = st.active.active() || !st.applied.is_empty();
         let mut restored = 0usize;
         for (tid, cap) in std::mem::take(&mut st.applied) {
-            let base = if boot_cap.is_some_and(|b| cap.before == b) { UCLAMP_MAX_UNBOUNDED } else { cap.before };
-            // While the 55 C battery safeguard is latched, never lift any thread above the 60% ceiling.
-            let target = if latched { base.min(BATTERY_SAFEGUARD_UCLAMP_MAX) } else { base };
-            // Only restore threads whose uclamp.max is still the ceiling we applied.
-            if self.ops.read(tid).is_some_and(|t| t.util_max == cap.applied) {
-                let ok = if target < UCLAMP_MAX_UNBOUNDED {
-                    self.ops
-                        .read(tid)
-                        .is_some_and(|t| self.ops.set_uclamp_bounds(tid, t.util_min.min(target), target).is_ok())
-                } else {
-                    self.ops.set_uclamp_max(tid, target).is_ok()
-                };
-                if ok {
-                    restored += 1;
-                }
+            if self.ops.task_start(cap.pid, tid) != Some(cap.start) {
+                continue;
+            }
+            // A restore can only raise our own maximum. Leave any newer floor or ceiling alone.
+            if self.ops.read(tid).is_some_and(|t| t.util_max == cap.applied)
+                && !self.battery_latched.load(Ordering::Acquire)
+                && self.ops.set_uclamp_max(tid, cap.before).is_ok()
+            {
+                restored += 1;
             }
         }
-        st.active_ceiling = if latched { BATTERY_SAFEGUARD_UCLAMP_MAX } else { UCLAMP_MAX_UNBOUNDED };
-        st.active_bg_only = false;
+        st.active = BgPolicy::OFF;
         st.last_scan_ns = 0;
         if was_active {
             logi!("ikernel: thermal: bg backoff off (restored {} thread(s) to previous uclamp.max)", restored);
         }
-        if !latched && !st.boot_cap_lifted && boot_cap.is_some() {
+        if final_stop && !st.boot_cap_lifted && st.boot_init_cap.is_some() {
             let lifted = self.lift_boot_cap_locked(st);
             st.boot_cap_lifted = true;
             if lifted > 0 {
@@ -924,12 +976,66 @@ impl BgThermalBackoff {
         restored
     }
 
-    #[cfg(test)]
-    fn update(&self, level: u32, now_ns: u64) {
-        self.apply(level, thermal_bg_uclamp_max(level), now_ns, BG_BACKOFF_REFRESH_NS, false, false);
+    // A recycled workqueue thread keeps its identity but changes QoS. A recycled Linux
+    // TID is a different task, even if it happens to have the same ceiling. Read the
+    // start tick only when taking or changing a cap, never on every refresh of every TID.
+    fn reconcile(
+        &self,
+        t: &mut BgThreadSched,
+        previous: Option<BgCeiling>,
+        policy: BgPolicy,
+        app_tier: bool,
+    ) -> Result<Option<BgCeiling>, i32> {
+        let owned = |t: &BgThreadSched| previous.filter(|c| c.pid == t.pid && c.applied == t.util_max);
+        let ours = owned(t);
+        let before = ours.map_or(t.util_max, |c| c.before);
+        let target = |t: &BgThreadSched, before: u32, latched: bool| {
+            let limit = before.min(policy.ceiling_for(t, app_tier || t.app_marker()));
+            if latched {
+                limit.min(BATTERY_SAFEGUARD_UCLAMP_MAX).min(t.util_max)
+            } else {
+                limit
+            }
+        };
+        if target(t, before, self.battery_latched.load(Ordering::Acquire)) == t.util_max {
+            return Ok(ours);
+        }
+
+        let mut attempt = || {
+            let start = self.ops.task_start(t.pid, t.tid).ok_or(libc::ESRCH)?;
+            // The scan may have covered thousands of tasks since this TID. Recheck the
+            // floor, ceiling and QoS immediately before a write, keeping the GPU name.
+            let fresh = self.ops.read(t.tid).ok_or(libc::ESRCH)?;
+            (t.policy, t.nice, t.util_min, t.util_max) = (fresh.policy, fresh.nice, fresh.util_min, fresh.util_max);
+            let ours = owned(t).filter(|c| c.start == start);
+            let before = ours.map_or(t.util_max, |c| c.before);
+            let latched = self.battery_latched.load(Ordering::Acquire);
+            let target = target(t, before, latched);
+            if target == t.util_max {
+                return Ok(ours);
+            }
+            if latched && t.util_min > target {
+                self.ops.set_uclamp_bounds(t.tid, target, target)?;
+            } else {
+                self.ops.set_uclamp_max(t.tid, target)?;
+            }
+            Ok((target < before).then_some(BgCeiling { pid: t.pid, start, before, applied: target }))
+        };
+        match attempt() {
+            // A concurrent UiClamp floor can make an otherwise valid maximum illegal.
+            // Reconsider just this task once. A second refusal stays local to the task.
+            Err(libc::EINVAL) => attempt(),
+            result => result,
+        }
     }
 
-    fn apply(&self, level: u32, ceiling: u32, now_ns: u64, refresh_ns: u64, in_boot: bool, proactive_bg_only: bool) {
+    #[cfg(test)]
+    fn update(&self, level: u32, now_ns: u64) {
+        let policy = BgPolicy { sustained: thermal_bg_uclamp_max(level), ..BgPolicy::OFF };
+        self.apply(level, policy, now_ns, BG_BACKOFF_REFRESH_NS);
+    }
+
+    fn apply(&self, level: u32, policy: BgPolicy, now_ns: u64, refresh_ns: u64) {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.disabled {
             return;
@@ -938,7 +1044,7 @@ impl BgThermalBackoff {
         // Once the initial boot window ends (and battery safeguard is not latched), lift the inherited boot
         // uclamp.max (480 -> 1024) on all descendants so foreground/UI/GPU/apps run 100% unbounded, plus one
         // follow-up sweep 2 s later for any mid-lift forks.
-        if !latched && !in_boot && st.boot_init_cap.is_some() {
+        if !latched && !policy.in_boot && st.boot_init_cap.is_some() {
             if !st.boot_cap_lifted {
                 let lifted = self.lift_boot_cap_locked(&mut st);
                 st.boot_cap_lifted = true;
@@ -955,35 +1061,13 @@ impl BgThermalBackoff {
                 }
             }
         }
-        let ceiling = if latched { ceiling.min(BATTERY_SAFEGUARD_UCLAMP_MAX) } else { ceiling };
-        if ceiling >= UCLAMP_MAX_UNBOUNDED {
-            if st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty() {
-                if in_boot {
-                    let was_active = st.active_ceiling < UCLAMP_MAX_UNBOUNDED || !st.applied.is_empty();
-                    let mut restored = 0usize;
-                    for (tid, cap) in std::mem::take(&mut st.applied) {
-                        if self.ops.read(tid).is_some_and(|t| t.util_max == cap.applied)
-                            && self.ops.set_uclamp_max(tid, cap.before).is_ok()
-                        {
-                            restored += 1;
-                        }
-                    }
-                    st.active_ceiling = UCLAMP_MAX_UNBOUNDED;
-                    st.active_bg_only = false;
-                    st.last_scan_ns = 0;
-                    if was_active {
-                        logi!(
-                            "ikernel: thermal: bg backoff off (restored {} thread(s) to previous uclamp.max)",
-                            restored
-                        );
-                    }
-                } else {
-                    self.restore_locked(&mut st, false);
-                }
+        if !policy.active() && !latched {
+            if st.active.active() || !st.applied.is_empty() {
+                self.restore_locked(&mut st, false);
             }
             return;
         }
-        let mode_changed = st.active_ceiling != ceiling || st.active_bg_only != proactive_bg_only;
+        let mode_changed = st.active != policy;
         if !mode_changed && st.last_scan_ns != 0 && now_ns.saturating_sub(st.last_scan_ns) < refresh_ns {
             return;
         }
@@ -991,73 +1075,52 @@ impl BgThermalBackoff {
         let prev_applied = std::mem::take(&mut st.applied);
         let threads = self.ops.threads();
         let mut next_applied = HashMap::with_capacity(prev_applied.len().max(16));
-        let boot_cap = st.boot_init_cap;
-
-        for t in threads {
-            // A change by another scheduler replaces the baseline. Keep a
-            // stricter ceiling through cooldown and foreground promotion.
-            let ours = prev_applied.get(&t.tid).copied().filter(|c| c.applied == t.util_max);
-            let mut before = ours.map_or(t.util_max, |c| c.before);
-            if !in_boot && boot_cap.is_some_and(|b| before == b) {
-                before = UCLAMP_MAX_UNBOUNDED;
+        // Group by Linux process, never by the truncated (and non-unique) comm. Gather
+        // the app markers before applying so task directory order cannot affect a worker.
+        let mut apps = HashMap::new();
+        for t in &threads {
+            let marker = t.app_marker();
+            if t.tid == t.pid || marker {
+                *apps.entry(t.pid).or_insert(false) |= marker;
             }
-            let eligible = if proactive_bg_only {
-                is_proactive_soc_bg_eligible_thread(t.policy, t.nice, t.util_min, &t.proc_comm, &t.thread_comm)
-            } else {
-                is_thermal_bg_backoff_eligible_thread(
-                    t.policy,
-                    t.nice,
-                    t.util_min,
-                    &t.proc_comm,
-                    &t.thread_comm,
-                    in_boot,
-                )
-            };
-            let mut target = if eligible { ceiling.min(before) } else { before };
-            if latched {
-                target = target.min(BATTERY_SAFEGUARD_UCLAMP_MAX);
-            }
-            if t.util_max != target {
-                let res = if latched && t.util_min > target {
-                    self.ops.set_uclamp_bounds(t.tid, target, target)
-                } else {
-                    self.ops.set_uclamp_max(t.tid, target)
-                };
-                match res {
-                    Ok(()) => {}
-                    Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::EINVAL)) => {
-                        loge!("ikernel: thermal: bg backoff disabled (sched_setattr uclamp.max errno {})", e);
-                        st.applied = next_applied;
-                        for (tid, cap) in prev_applied {
-                            st.applied.entry(tid).or_insert(cap);
-                        }
-                        self.restore_locked(&mut st, false);
-                        st.disabled = true;
-                        return;
+        }
+        for mut t in threads {
+            let previous = prev_applied.get(&t.tid).copied();
+            // Missing leader (raced exit or incomplete scan): protect ambiguous normal work.
+            let app_tier = apps.get(&t.pid).copied().unwrap_or(true);
+            match self.reconcile(&mut t, previous, policy, app_tier) {
+                Ok(Some(cap)) => {
+                    next_applied.insert(t.tid, cap);
+                }
+                Ok(None) | Err(libc::ESRCH) => {}
+                Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::ENOSYS)) => {
+                    loge!("ikernel: thermal: bg backoff disabled (sched_setattr uclamp.max errno {})", e);
+                    st.applied = next_applied;
+                    for (tid, cap) in prev_applied {
+                        st.applied.entry(tid).or_insert(cap);
                     }
-                    Err(_) => {
-                        if let Some(cap) = ours {
-                            next_applied.insert(t.tid, cap);
-                        }
-                        continue;
+                    self.restore_locked(&mut st, true);
+                    st.disabled = true;
+                    return;
+                }
+                Err(_) => {
+                    if let Some(cap) = previous.filter(|c| c.pid == t.pid && c.applied == t.util_max) {
+                        next_applied.insert(t.tid, cap);
                     }
                 }
-            }
-            if target < before {
-                next_applied.insert(t.tid, BgCeiling { before, applied: target });
             }
         }
 
         st.applied = next_applied;
-        st.active_ceiling = ceiling;
-        st.active_bg_only = proactive_bg_only;
+        st.active = policy;
         st.last_scan_ns = now_ns.max(1);
         if mode_changed || (prev_count == 0 && !st.applied.is_empty()) {
             let tag = if level == NOMINAL { "soc-pace" } else { level_name(level) };
             logi!(
-                "ikernel: thermal: bg backoff {} (uclamp.max {} on {} background thread(s); foreground/UI/GPU uncapped)",
+                "ikernel: thermal: bg backoff {} (uclamp.max {} sustained, {} soc-pace, {} capped thread(s))",
                 tag,
-                ceiling,
+                policy.sustained,
+                policy.proactive,
                 st.applied.len()
             );
         }
@@ -1074,16 +1137,14 @@ impl BgThermalBackoff {
 // short intervening cool reading cancels a pending rise.
 struct BgRequest {
     level: u32,
-    ceiling: u32,
+    policy: BgPolicy,
     now_ns: u64,
     refresh_ns: u64,
-    in_boot: bool,
-    proactive_bg_only: bool,
 }
 
 impl BgRequest {
     fn run(self, bg: &BgThermalBackoff) {
-        bg.apply(self.level, self.ceiling, self.now_ns, self.refresh_ns, self.in_boot, self.proactive_bg_only);
+        bg.apply(self.level, self.policy, self.now_ns, self.refresh_ns);
     }
 }
 
@@ -1095,42 +1156,21 @@ struct BgPending {
 }
 
 impl BgPending {
-    #[cfg(test)]
-    fn sample(&mut self, state: &ThermalState, fast_soc: bool, now_ns: u64) {
-        let ceiling = if fast_soc { self.soc.update(state, now_ns) } else { thermal_bg_uclamp_max(state.level) };
-        let refresh_ns = if fast_soc && self.soc.active && state.soc_level >= onebridges::thermal::HEAVY {
-            S25_SOC_REFRESH_NS
-        } else {
-            BG_BACKOFF_REFRESH_NS
-        };
-        self.request = Some(BgRequest {
-            level: state.level,
-            ceiling,
-            now_ns,
-            refresh_ns,
-            in_boot: false,
-            proactive_bg_only: false,
-        });
-    }
-
     fn sample_live(&mut self, state: &ThermalState, s25_ultra: bool, proactive: bool, now_ns: u64) {
-        let base = if s25_ultra { self.soc.update(state, now_ns) } else { thermal_bg_uclamp_max(state.level) };
-        let (pro_ceiling, in_boot) =
+        let sustained = if s25_ultra { self.soc.update(state, now_ns) } else { thermal_bg_uclamp_max(state.level) };
+        let (proactive, in_boot) =
             if proactive { self.proactive.update(state.raw.soc, now_ns) } else { (UCLAMP_MAX_UNBOUNDED, false) };
-        let ceiling = base.min(pro_ceiling);
-        let proactive_bg_only = !in_boot && base >= UCLAMP_MAX_UNBOUNDED && pro_ceiling < UCLAMP_MAX_UNBOUNDED;
-        let refresh_ns = if ceiling < UCLAMP_MAX_UNBOUNDED {
-            if in_boot {
-                BOOT_BG_REFRESH_NS
-            } else if proactive_bg_only {
-                PROACTIVE_SOC_REFRESH_NS
-            } else {
-                S25_SOC_REFRESH_NS
-            }
-        } else {
+        let policy = BgPolicy { sustained, proactive, in_boot };
+        let refresh_ns = if !policy.active() {
             BG_BACKOFF_REFRESH_NS
+        } else if in_boot {
+            BOOT_BG_REFRESH_NS
+        } else if sustained == UCLAMP_MAX_UNBOUNDED {
+            PROACTIVE_SOC_REFRESH_NS
+        } else {
+            S25_SOC_REFRESH_NS
         };
-        self.request = Some(BgRequest { level: state.level, ceiling, now_ns, refresh_ns, in_boot, proactive_bg_only });
+        self.request = Some(BgRequest { level: state.level, policy, now_ns, refresh_ns });
     }
 }
 
@@ -1831,6 +1871,9 @@ mod tests {
         threads: Mutex<Vec<BgThreadSched>>,
         set_calls: Mutex<Vec<(i32, u32)>>,
         fail_errno: Option<i32>,
+        raced: Mutex<Option<BgThreadSched>>,
+        starts: Mutex<HashMap<i32, u64>>,
+        reads: Mutex<Vec<i32>>,
     }
 
     impl FakeBgOps {
@@ -1839,7 +1882,14 @@ mod tests {
         }
 
         fn with_err(threads: Vec<BgThreadSched>, fail_errno: Option<i32>) -> Arc<Self> {
-            Arc::new(Self { threads: Mutex::new(threads), set_calls: Mutex::new(Vec::new()), fail_errno })
+            Arc::new(Self {
+                threads: Mutex::new(threads),
+                set_calls: Mutex::new(Vec::new()),
+                fail_errno,
+                raced: Mutex::default(),
+                starts: Mutex::default(),
+                reads: Mutex::default(),
+            })
         }
 
         fn util_max_of(&self, tid: i32) -> u32 {
@@ -1854,17 +1904,38 @@ mod tests {
             self.0.threads.lock().unwrap().clone()
         }
 
-        fn read(&self, tid: i32) -> Option<BgThreadSched> {
-            self.0.threads.lock().unwrap().iter().find(|t| t.tid == tid).cloned()
+        fn read(&self, tid: i32) -> Option<SchedAttr> {
+            self.0.reads.lock().unwrap().push(tid);
+            let guard = self.0.threads.lock().unwrap();
+            let t = guard.iter().find(|t| t.tid == tid)?;
+            Some(SchedAttr {
+                policy: t.policy,
+                nice: t.nice,
+                util_min: t.util_min,
+                util_max: t.util_max,
+                ..Default::default()
+            })
+        }
+
+        fn task_start(&self, _pid: i32, tid: i32) -> Option<u64> {
+            Some(*self.0.starts.lock().unwrap().get(&tid).unwrap_or(&1))
         }
 
         fn set_uclamp_max(&self, tid: i32, util_max: u32) -> Result<(), i32> {
+            self.0.set_calls.lock().unwrap().push((tid, util_max));
             if let Some(err) = self.0.fail_errno {
                 return Err(err);
             }
-            self.0.set_calls.lock().unwrap().push((tid, util_max));
             let mut guard = self.0.threads.lock().unwrap();
             let t = guard.iter_mut().find(|t| t.tid == tid).ok_or(libc::ESRCH)?;
+            let mut race = self.0.raced.lock().unwrap();
+            if let Some(fresh) = race.take_if(|f| f.tid == tid) {
+                *t = fresh;
+                return Err(libc::EINVAL);
+            }
+            if t.util_min > util_max {
+                return Err(libc::EINVAL);
+            }
             t.util_max = util_max;
             Ok(())
         }
@@ -1885,6 +1956,7 @@ mod tests {
     #[test]
     fn bg_thermal_backoff_caps_only_background_daemons_and_restores_cleanly() {
         let sched = |tid, policy, nice, util_min, proc_comm: &str| BgThreadSched {
+            pid: tid,
             tid,
             policy,
             nice,
@@ -1902,7 +1974,7 @@ mod tests {
                 sched(105, 0, -4, 0, "MobileSafari"),
                 sched(106, 0, 0, 512, "searchd"),
                 sched(107, 0, 0, 0, "searchd"),
-                sched(108, 0, 4, 0, "photoanalysisd"),
+                sched(108, 0, 5, 0, "photoanalysisd"),
             ],
             false,
         );
@@ -1929,9 +2001,10 @@ mod tests {
         .enumerate()
         {
             ops.threads.lock().unwrap().push(BgThreadSched {
+                pid: 109 + i as i32,
                 tid: 109 + i as i32,
                 policy: 0,
-                nice: 4,
+                nice: 5,
                 util_min: 0,
                 util_max: 1024,
                 proc_comm: comm[..comm.len().min(15)].to_owned(),
@@ -2012,8 +2085,11 @@ mod tests {
                 self.resume.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
                 self.inner.threads()
             }
-            fn read(&self, tid: i32) -> Option<BgThreadSched> {
+            fn read(&self, tid: i32) -> Option<SchedAttr> {
                 self.inner.read(tid)
+            }
+            fn task_start(&self, pid: i32, tid: i32) -> Option<u64> {
+                self.inner.task_start(pid, tid)
             }
             fn set_uclamp_max(&self, tid: i32, max: u32) -> Result<(), i32> {
                 self.inner.set_uclamp_max(tid, max)
@@ -2024,6 +2100,7 @@ mod tests {
         }
         let ops = FakeBgOps::new(
             vec![BgThreadSched {
+                pid: 101,
                 tid: 101,
                 policy: 0,
                 nice: 0,
@@ -2067,6 +2144,7 @@ mod tests {
     fn s25_soc_burst_protects_new_background_threads_before_trapping_and_recovers() {
         use onebridges::thermal::{decide, Limits, TRAPPING};
         let daemon = |tid| BgThreadSched {
+            pid: tid,
             tid,
             policy: 0,
             nice: 0,
@@ -2088,7 +2166,7 @@ mod tests {
         assert_eq!((hot.level, peak.level, held.level, recovered.level), (HEAVY, TRAPPING, TRAPPING, NOMINAL));
         let mut pending = BgPending::default();
         let mut observe = |state: &ThermalState, now_ns| {
-            pending.sample(state, true, now_ns);
+            pending.sample_live(state, true, false, now_ns);
             pending.request.take().unwrap().run(&backoff);
         };
         observe(&cool, 1);
@@ -2122,6 +2200,7 @@ mod tests {
         let ops = FakeBgOps::new(
             (100..104)
                 .map(|tid| BgThreadSched {
+                    pid: tid,
                     tid,
                     policy: 0,
                     nice: 0,
@@ -2157,6 +2236,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, util_max)| BgThreadSched {
+                    pid: 100 + i as i32,
                     tid: 100 + i as i32,
                     policy: 0,
                     nice: 0,
@@ -2187,9 +2267,10 @@ mod tests {
 
     #[test]
     fn bg_thermal_backoff_disables_gracefully_on_eperm_and_unsupported_errnos() {
-        for err in [libc::EPERM, libc::E2BIG, libc::EOPNOTSUPP, libc::EINVAL] {
+        for err in [libc::EPERM, libc::E2BIG, libc::EOPNOTSUPP, libc::ENOSYS] {
             let ops = FakeBgOps::with_err(
                 vec![BgThreadSched {
+                    pid: 201,
                     tid: 201,
                     policy: 0,
                     nice: 0,
@@ -2207,12 +2288,163 @@ mod tests {
         }
     }
 
+    fn worker(pid: i32, tid: i32, nice: i32) -> BgThreadSched {
+        BgThreadSched {
+            pid,
+            tid,
+            policy: 0,
+            nice,
+            util_min: 0,
+            util_max: 1024,
+            proc_comm: "same-name".into(),
+            thread_comm: String::new(),
+        }
+    }
+
+    #[test]
+    fn combined_pressure_keeps_app_workers_and_daemon_limits_distinct() {
+        use onebridges::thermal::{MODERATE, TRAPPING};
+        // Same truncated comm, arbitrary task order. Only PID 10 has an app main thread.
+        let ops = FakeBgOps::new(
+            vec![
+                worker(10, 11, 0),
+                worker(10, 12, 10),
+                worker(10, 10, -4),
+                worker(20, 20, 0),
+                worker(20, 21, 5),
+                worker(20, 22, -2),
+            ],
+            false,
+        );
+        let bg = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        let mut pending = BgPending::default();
+        let mut sample = |level, sec| {
+            let state = ThermalState { level, raw: Raw { soc: 960, ..Default::default() }, ..Default::default() };
+            pending.sample_live(&state, false, true, sec * 1_000_000_000u64);
+            pending.request.take().unwrap().run(&bg);
+        };
+        let caps = || [11, 12, 10, 20, 21, 22].map(|tid| ops.util_max_of(tid));
+        sample(HEAVY, 1);
+        sample(HEAVY, 30);
+        assert_eq!(caps(), [1024, 192, 1024, 320, 192, 1024]);
+        // The strongest limit is unchanged. A change in either policy must still refresh now.
+        sample(MODERATE, 31);
+        assert_eq!(caps(), [1024, 192, 1024, 512, 192, 1024]);
+        sample(TRAPPING, 32);
+        assert_eq!(caps(), [1024, 192, 1024, 192, 192, 1024]);
+        sample(NOMINAL, 33);
+        assert_eq!(caps(), [1024, 192, 1024, 1024, 192, 1024]);
+        // iKernel reuses a background workqueue worker at utility, then default QoS.
+        ops.threads.lock().unwrap()[1].nice = 4;
+        sample(HEAVY, 34);
+        assert_eq!(caps(), [1024, 1024, 1024, 320, 192, 1024]);
+        ops.threads.lock().unwrap()[1].nice = 0;
+        sample(HEAVY, 39);
+        assert_eq!(caps(), [1024, 1024, 1024, 320, 192, 1024]);
+    }
+
+    #[test]
+    fn bg_uses_process_markers_without_relying_on_the_leaders_current_qos() {
+        let ops = FakeBgOps::new(
+            vec![
+                worker(1, 1, 0),
+                worker(1, 2, -4), // app helper at baseline
+                worker(3, 3, 0),
+                worker(3, 4, 4), // app utility
+                worker(5, 5, 0),
+                worker(5, 6, 14), // app maintenance
+                worker(7, 8, 0),  // missing leader
+            ],
+            false,
+        );
+        let bg = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        bg.update(HEAVY, 1);
+        bg.update(HEAVY, 1 + BG_BACKOFF_REFRESH_NS);
+        assert_eq!(*ops.set_calls.lock().unwrap(), [(6, 320)]);
+        assert_eq!(*ops.reads.lock().unwrap(), [6], "unchanged limits need no further checks");
+    }
+
+    #[test]
+    fn bg_rechecks_before_writing_a_stale_snapshot() {
+        let ops = FakeBgOps::new(vec![BgThreadSched { util_max: 128, ..worker(1, 1, 10) }], false);
+        let bg = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        let policy = BgPolicy { sustained: 320, ..BgPolicy::OFF };
+        let mut stale = worker(1, 1, 10);
+        assert!(bg.reconcile(&mut stale, None, policy, false).unwrap().is_none());
+        assert!(ops.set_calls.lock().unwrap().is_empty());
+        assert_eq!(ops.util_max_of(1), 128);
+    }
+
+    #[test]
+    fn bg_einval_rechecks_this_worker_only_and_respects_fresh_limits() {
+        for (nice, util_min, util_max, expected) in [
+            (10, 512, 1024, 1024), // a concurrent UI floor must never be lowered
+            (-4, 0, 1024, 1024),   // worker promotion
+            (4, 0, 1024, 1024),    // utility on a newly recognized app
+            (10, 0, 160, 160),     // tighter external maximum
+            (10, 0, 640, 320),     // eligible again, retry with a new baseline
+        ] {
+            let ops = FakeBgOps::new(vec![worker(1, 1, 10), worker(2, 2, 10), worker(3, 3, 5)], false);
+            *ops.raced.lock().unwrap() = Some(BgThreadSched { util_min, util_max, ..worker(2, 2, nice) });
+            let bg = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+            bg.update(HEAVY, 1);
+            assert_eq!([1, 2, 3].map(|tid| ops.util_max_of(tid)), [320, expected, 320]);
+            assert_eq!(ops.threads.lock().unwrap()[1].util_min, util_min);
+            assert_eq!(*ops.reads.lock().unwrap(), [1, 2, 2, 3]);
+            assert!(!bg.st.lock().unwrap().disabled);
+            bg.update(NOMINAL, 2);
+            assert_eq!(ops.util_max_of(2), util_max);
+        }
+        let ops = FakeBgOps::with_err(vec![worker(1, 1, 10)], Some(libc::EINVAL));
+        let bg = BgThermalBackoff::with_ops(Box::new(SharedBgOps(ops.clone())));
+        bg.update(HEAVY, 1);
+        assert_eq!(*ops.set_calls.lock().unwrap(), [(1, 320), (1, 320)]);
+        assert_eq!(*ops.reads.lock().unwrap(), [1, 1]);
+        assert!(!bg.st.lock().unwrap().disabled);
+    }
+
+    #[test]
+    fn bg_restore_checks_generation_and_does_not_claim_external_boot_values() {
+        let stat = b"98 (a) b) S 1 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 987654321 0";
+        assert_eq!(task_start_ticks(stat), Some(987654321));
+        assert_eq!(task_start_ticks(b"98 (partial) S 1"), None);
+        let ops = FakeBgOps::new(vec![worker(1, 1, 10), worker(1, 2, 10), worker(1, 3, 10)], false);
+        let bg = BgThermalBackoff::with_ops_and_boot_cap(Box::new(SharedBgOps(ops.clone())), Some(480));
+        bg.update(NOMINAL, 1);
+        bg.update(NOMINAL, 1 + BOOT_BG_REFRESH_NS);
+        ops.threads.lock().unwrap()[2].util_max = 480;
+        bg.update(HEAVY, 2 + BOOT_BG_REFRESH_NS);
+        // Same PID, TID and maximum, but a new worker with its own 320 ceiling.
+        ops.starts.lock().unwrap().insert(2, 99);
+        ops.threads.lock().unwrap()[1].nice = -4;
+        bg.update(onebridges::thermal::MODERATE, 3 + BOOT_BG_REFRESH_NS);
+        assert_eq!(ops.util_max_of(2), 320);
+        ops.starts.lock().unwrap().insert(1, 99);
+        bg.restore();
+        assert_eq!([1, 2, 3].map(|tid| ops.util_max_of(tid)), [512, 320, 480]);
+    }
+
+    #[test]
+    fn bg_promotion_and_stop_keep_stricter_latched_battery_cap() {
+        let ops = FakeBgOps::new(vec![worker(1, 1, 10)], false);
+        let latched = Arc::new(AtomicBool::new(false));
+        let bg = BgThermalBackoff::with_ops_and_latch(Box::new(SharedBgOps(ops.clone())), latched.clone());
+        bg.update(HEAVY, 1);
+        latched.store(true, Ordering::Release);
+        ops.threads.lock().unwrap()[0].nice = -4;
+        bg.update(NOMINAL, 2);
+        assert_eq!(ops.util_max_of(1), 320);
+        assert_eq!(bg.restore(), 0);
+        assert_eq!(ops.util_max_of(1), 320);
+    }
+
     #[test]
     fn proactive_boot_soc_backoff_paces_daemons_and_shader_compilers_while_protecting_ui_render() {
         use onebridges::thermal::{decide, Limits};
         let ops = FakeBgOps::new(
             vec![
                 BgThreadSched {
+                    pid: 301,
                     tid: 301,
                     policy: 0,
                     nice: 0,
@@ -2222,6 +2454,7 @@ mod tests {
                     thread_comm: "cloudd".into(),
                 },
                 BgThreadSched {
+                    pid: 302,
                     tid: 302,
                     policy: 0,
                     nice: 4,
@@ -2231,6 +2464,7 @@ mod tests {
                     thread_comm: "rvg-compile-0".into(),
                 },
                 BgThreadSched {
+                    pid: 303,
                     tid: 303,
                     policy: 0,
                     nice: 0,
@@ -2240,6 +2474,7 @@ mod tests {
                     thread_comm: "m2v-submit-0".into(),
                 },
                 BgThreadSched {
+                    pid: 304,
                     tid: 304,
                     policy: 0,
                     nice: -8,
@@ -2292,6 +2527,7 @@ mod tests {
         let ops = FakeBgOps::new(
             vec![
                 BgThreadSched {
+                    pid: 401,
                     tid: 401,
                     policy: 0,
                     nice: -8,
@@ -2301,6 +2537,7 @@ mod tests {
                     thread_comm: "SpringBoard".into(),
                 },
                 BgThreadSched {
+                    pid: 402,
                     tid: 402,
                     policy: 0,
                     nice: 0,
@@ -2338,6 +2575,7 @@ mod tests {
         let ops = FakeBgOps::new(
             vec![
                 BgThreadSched {
+                    pid: 501,
                     tid: 501,
                     policy: 0,
                     nice: 0,
@@ -2347,6 +2585,7 @@ mod tests {
                     thread_comm: "Preferences".into(),
                 },
                 BgThreadSched {
+                    pid: 502,
                     tid: 502,
                     policy: 0,
                     nice: 4,
@@ -2356,6 +2595,7 @@ mod tests {
                     thread_comm: "MercuryPosterEx".into(),
                 },
                 BgThreadSched {
+                    pid: 503,
                     tid: 503,
                     policy: 0,
                     nice: 4,
@@ -2365,6 +2605,7 @@ mod tests {
                     thread_comm: "rvg-compile-0".into(),
                 },
                 BgThreadSched {
+                    pid: 504,
                     tid: 504,
                     policy: 0,
                     nice: 10,
@@ -2374,6 +2615,7 @@ mod tests {
                     thread_comm: "photoanalysisd".into(),
                 },
                 BgThreadSched {
+                    pid: 505,
                     tid: 505,
                     policy: 0,
                     nice: 0,
@@ -2432,6 +2674,7 @@ mod tests {
             vec![
                 // Foreground compositor boosted with uclamp.min = 768 (above 614) and unbounded max.
                 BgThreadSched {
+                    pid: 10,
                     tid: 10,
                     policy: 0,
                     nice: -8,
@@ -2442,6 +2685,7 @@ mod tests {
                 },
                 // GPU host unbounded.
                 BgThreadSched {
+                    pid: 11,
                     tid: 11,
                     policy: 0,
                     nice: 0,
@@ -2452,6 +2696,7 @@ mod tests {
                 },
                 // Background daemon already under a stricter cap (320 < 614).
                 BgThreadSched {
+                    pid: 12,
                     tid: 12,
                     policy: 0,
                     nice: 0,
@@ -2521,6 +2766,7 @@ mod tests {
         // (b) Latch holds even if battery temp fluctuates below 55.0 C, newly spawned threads are clamped,
         // BgThermalBackoff cooldown cannot lift threads above 614, and return is requested only once.
         ops.threads.lock().unwrap().push(BgThreadSched {
+            pid: 13,
             tid: 13,
             policy: 0,
             nice: -4,

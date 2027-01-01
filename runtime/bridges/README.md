@@ -84,6 +84,20 @@ reply establishes [host-managed firmware](../../docs/cellular.md#host-managed-mo
 The guest opens its own channel. A separate discovery context keeps the
 NAS watcher alive across guest closes without periodic status polls.
 
+### Native speaker recovery
+
+On [MMAP fallback](../../docs/hardware-audio.md#recovering-a-disconnected-native-speaker)
+the writer bounds unread accepted frames by the last valid endpoint capacity. It
+tracks successful writes across
+[stale positions](../../docs/hardware-audio.md#accounting-for-native-writes-during-recovery),
+excludes helper silence from the replay and keeps any unsent guest tail
+separately. Run `cargo test --locked -p onebridges --lib -- native_mmap_ native_recovery_`
+in `runtime/` to check repeated and backwards positions, partial writes and normal
+recovery. Retryable open failures keep the requested stream and use the same
+backoff before or after the initial wait. If the speaker socket breaks,
+`NativeSpeaker` starts a new helper on PCM demand and resends START and the
+rejected packet once.
+
 ## Audio helper protocol
 
 [Each SOCK_SEQPACKET message](audio/proto.rs) starts with four bytes

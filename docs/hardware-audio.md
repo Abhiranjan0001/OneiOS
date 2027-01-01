@@ -57,6 +57,30 @@ cause remains unknown.
    after socket loss and no sustained rejections. Check mute, slider and
    One UI Media volume after return.
 
+#### Accounting for native writes during recovery
+
+On an S24 Ultra SM-S928B with iKernel 24C69 and runtime 0.1.128-dev the
+3,072-frame MMAP endpoint stalled after an idle pause. The speaker reported one
+overflow and 72,320 dropped frames at mixer fallback. The log does not show the
+individual write positions. In a host replay with a full ring and 300 accepted
+chunks of 240 frames at the same reported position, the old helper counted 72,000
+dropped frames during recovery.
+
+The writer counts the frames each write accepted to keep guest ranges distinct
+when the reported position repeats or goes backwards. Helper silence uses endpoint
+space but contributes no guest samples. Recovery uses the last valid MMAP capacity
+and keeps the exact unwritten tail of the interrupted chunk separately. In the
+full-ring replay the helper counts 3,072 drops.
+
+On 2027-01-01 the same phone booted the updated `bin/oneios-audio` on 24C69. The
+MMAP reader again stopped for 300 ms. At fallback the speaker reported 259,696
+played frames, zero overflows and zero drops. The mixer's first 10 s window
+overlapped a failed Music Library request and contained 485,440 silent guest
+frames. The `oneios-tool phone media-sample` WAV then played to 00:40 in Safari.
+Four speaker reports showed nonzero left and right peaks, 1,268,960 through
+2,710,880 played frames, zero drops and zero xruns. This verifies output after
+recovery. The underlying MMAP stall remains.
+
 #### Quiet gaps between native sounds
 
 S24 Ultra session 63 held received and played counts at 5,846,656 for 70 s.

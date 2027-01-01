@@ -50,6 +50,17 @@ optional `scanout_written` dirty callback unset.
 - On a texture size cache miss, try the [direct query](https://github.com/tiann/iDroid/pull/2124).
   Missing symbols, API errors or malformed results use control ring 0.
 
+The host supplies a matching `RvgMemoryRangeFile` for the IOSurface range when it
+can seal the memfd against resizing. Reims duplicates the descriptor. Retired
+ranges stay eligible for hole punching. The address-only fallback keeps the same
+wire version.
+
+The optional `rvg_android_reclaim_unused() -> uint32_t` export runs on the Android
+memory pressure worker. Bit 0 reports an idle pool trim request and bit 1 a
+successful jemalloc purge. Older libraries omit the export and keep the bionic
+purge. No guest wire change is required. Region blocks use the tightest free span
+that satisfies their alignment and retain both unused fragments.
+
 <a id="the-buffers"></a>
 ## Buffer layout and modifiers
 

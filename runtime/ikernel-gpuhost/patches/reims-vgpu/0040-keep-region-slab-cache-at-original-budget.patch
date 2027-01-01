@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 13:47:00 +0530
+Subject: [PATCH] Bound the region's idle slab cache independently of its VA size
+
+Keep the pre-expansion physical cache budget for each guest process.
+The sparse region may grow without increasing available RAM.
+
+diff --git a/guest/bundle/src/RgfxSlabs.cpp b/guest/bundle/src/RgfxSlabs.cpp
+--- a/guest/bundle/src/RgfxSlabs.cpp
++++ b/guest/bundle/src/RgfxSlabs.cpp
+@@ -92,7 +92,10 @@
+
+ uint64_t RgfxRegionSlabSource::capacity() const
+ {
+-	return m_region.size() > m_region.floor() ? m_region.size() - m_region.floor() : 0;
++	// Reims uses this figure for cached dedicated slabs. A wider sparse address
++	// window must not double the amount of idle physical memory a client keeps.
++	const uint64_t budget = std::min<uint64_t>(m_region.size(), 1ULL << 30);
++	return budget > m_region.floor() ? budget - m_region.floor() : 0;
+ }
+
+ bool RgfxRegionSlabSource::heaped(uint32_t options) const

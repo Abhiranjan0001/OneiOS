@@ -53,7 +53,7 @@ Save any prior `out/release-local/VERSION/`. The next run clears it.
   `oneios-tool build kit VERSION` needs the [guest toolchain](guest.md), `ldid`,
   `codesign_allocate`, pinned hakios sources and Unicorn 2.1.4. Keep Apple assets
   private. Check the archive with the phone-compatible reader and compare all four
-  compatibility libraries and both daemons against each runtime add-on. A mismatch
+  compatibility libraries (five, with the Music Radio observer) and both daemons against each runtime add-on. A mismatch
   blocks finalization, even locally.
 - For an Android-only update, use `--apk-only --no-kit`. Confirm the manager ID,
   certificate and SHA-256. The runtime remains GitHub's latest release.

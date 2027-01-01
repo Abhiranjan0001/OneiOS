@@ -808,12 +808,10 @@ fn main() {
     threads::install();
 
     // The scanout's buffers are the panel's mode. Its sides are the guest's exchanged where the picture is turned.
-    let (panel_width, panel_height) = cli.scanout_mode.unwrap_or_else(|| {
-        if cli.scanout_turn == 0 {
-            (cli.mode_width, cli.mode_height)
-        } else {
-            (cli.mode_height, cli.mode_width)
-        }
+    let (panel_width, panel_height) = cli.scanout_mode.unwrap_or(if cli.scanout_turn == 0 {
+        (cli.mode_width, cli.mode_height)
+    } else {
+        (cli.mode_height, cli.mode_width)
     });
     let scanout = matches!(cli.display, DisplayMode::Scanout(_));
     let display: Option<Arc<DisplayOut>> = match cli.display {

@@ -17,7 +17,7 @@ Use [release-notes](#preview-release-notes) to read public text without building
 | Lane | Default result and checks |
 | --- | --- |
 | Runtime | Hosted XNU, iKernel, Gunyah host, pinned kernels and guest plug-ins. `--gunyah-guest-kit` adds the guest seed. |
-| SAPD | Compares all four compatibility libraries, `oneios-anisetted` and `oneios-fairplayd` in every runtime add-on with the verified kit. A byte mismatch blocks publication even when signatures pass. |
+| SAPD | Compares all five compatibility libraries, `oneios-anisetted` and `oneios-fairplayd` in every runtime add-on with the verified kit. A byte mismatch blocks publication even when signatures pass. |
 | APK | Checks `com.akshaynexus.oneios`, version and signer. Writes `OneiOS-<app-version>-debug.apk` and SHA-256. |
 
 For an APK-only release add **both** `--apk-only --no-kit`. When explicitly published,

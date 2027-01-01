@@ -46,8 +46,8 @@ inside the switch namespace. Keep `bin/xnuhost`, `bin/ikernel` and
    `kernel/gpuaddon`. For replacement the default archive needs a matching
    kernel profile or bundle `oneios-target`. A conflicting target prevents
    refresh. Verify the archive hash in `runtime.json` and the signed
-   arm64/arm64e iOS file types. A matched archive can replace all four
-   compatibility libraries and both daemons, even in a complete kit.
+   arm64/arm64e iOS file types. A matched archive can replace all five
+   compatibility libraries (including `liboneios-musicbridge.dylib`) and both daemons, even in a complete kit.
    Missing members retain their checked source copies. Older archives
    without a manifest can only fill gaps. The selected source retains
    `sapd-ios`, Mescal and the Apple assets.
@@ -60,7 +60,8 @@ inside the switch namespace. Keep `bin/xnuhost`, `bin/ikernel` and
 
 [Process selection](../runtime/ikernel/src/proc.rs) covers the App Store,
 Weather, WeatherWidget, WeatherFace, weatherd, WeatherKit auth service,
-Stocks, Music and specific framework executables. Keep
+Stocks and specific framework executables. The system Music app receives only the
+[Radio observer](#native-android-corefplskd-helper-and-musicbridge). Keep
 [stock service definitions](guest-services.md#native-iphone-storefront-jobs)
 separate. Restoring missing definitions on an existing root needs its
 original launchd cache. The current iPhone launchd policy is `p1-2-v35`.
@@ -121,6 +122,62 @@ before treating a new failure as a known issue.
 | [S24 Ultra boot 36](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/sapd.md#L184-L192) | Five DNS errors, two deferrals, four failures and no successful signatures despite three applied rows. App Store started before usable Wi-Fi. |
 | [S24 Ultra v24 and v26](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/sapd.md#L193-L206) | v24 was ready with no completed requests. v26 showed eight successes, no deferrals, failures or DNS errors and a visible catalog. The search ads refusal (−1004) persisted in both. |
 | [S24 Ultra boot 39, 24B156](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/sapd.md#L174-L182) | Twelve `StocksKitAuthService` errors (AMS 12) preceded failed quotes. Host checks cover the stock `/Applications/Stocks.app/Stocks` executable and OS Cryptex aliases. Confirm quotes separately on the phone. |
+
+## Native FairPlay daemons
+
+On native iKernel `fpdec` (`oneios-anisetted`, `RW_FPDEC_BACKEND_AUTO`) registers
+keys through the emulated `/dev/oneios_fp` ioctls
+([key store](../runtime/ikernel/src/fairplay_keys.rs), matching
+`FairPlayPagerCore.h`), and the loader decrypts a `cryptid=1` Mach-O in RAM when a
+registered key set matches its `(dev, ino, file_size, slice_offset, cpu_type/subtype)`
+and crypt range. Without keys it logs and fails with `ENOEXEC`. `FairPlayIOKit`
+selector 40 answers a stable per-device derived value, and
+`iokit/fairplay.rs` also publishes `com_apple_driver_KeyDeliveryIOKit` beside
+`AvpFairPlayDriver` for `lskdP7d`.
+
+In `sapd` the paired Unicorn `fairplayd` VFS persists `/var/db/fpsd/SC Info`, `adi`
+and `dvp` files under `<SAPD_HOME>/fpsd-vfs`, or
+`/private/var/mobile/Library/Caches/oneios-fpsd-vfs` when `SAPD_HOME` is inside the
+read-only `/private/var/oneios/native-sapd` mount, or `$ONEIOS_FPSD_VFS_DIR`. It
+seeds `SC Info.sidb`/`.sids` from an imported `IPATFPA1` `.fpauth` file and exposes
+`POST /fairplay/reload-scinfo`. With `adid_26A434` and `lskdd_26A434` (from
+`oneios-tool sapd fairplay-fetch`) staged beside `fairplayd_26A434`, it also boots
+macOS `adid` and `lskdd` (`POST /fairplay/lskd-mach`, `POST /fairplay/lskd-xpc`)
+over the same `FairPlayIOKit_26A434` and VFS. [Process setup](../runtime/ikernel/src/proc.rs)
+injects `liboneios-fairplay.dylib` into `lskdP7d` and `lskdd` so early exits fall
+back to `sapd`. On SM-S928B (iOS 27.3 `24C69`) all four Unicorn daemons booted and
+`fairplayd_26A434` persisted DVP state.
+
+## Native Android CoreFP/LSKD helper and MusicBridge
+
+For Apple Music FairPlay Streaming (`skd://`) audio without hardware SEP, `sapd`
+embeds UniXNU's AArch64 ELF loader and Bionic shim (`tools/sapd/corefp_helper/`,
+BSD-2-Clause-Patent) and exposes its `CFP1` IPC at
+`POST http://127.0.0.1:8099/corefp/rpc` (up to 4 MiB per ALAC `KD_DECRYPT_BATCH`).
+Readiness is under `corefp_helper` in `GET /health` and at `GET /corefp/readyz`.
+`sapd` prebuilds the helper at startup, sets a persistent per-device identity from
+`oneios-anisetted`'s `platform_uuid` or
+`/private/var/oneios/adi/corefp/device_id`, and loads the six 16 KiB-aligned
+`arm64-v8a` Android Apple Music libraries from `fp-engines` (or auto-staged by
+`xnuhost` from the installed Android app) with `kd_fps` and `kd_fps_decrypt`.
+
+`liboneios-musicbridge.dylib` keeps its path in the runtime and SAPD kit.
+`oneios-tool build guest compat` builds it from
+[OneiOSRadioObserver.mm](../tools/sapd/compat/OneiOSRadioObserver.mm). Only Music
+receives it. It forwards the original Radio response and error and records a public
+station ID, the track count or the error chain in the app's temporary directory. It
+never substitutes media, changes a lease result or runs a second player. The older
+`OneiOSMusicBridge.mm` and `MusicFairPlayController.mm` sources are excluded from
+the target. `ONEIOS_MUSIC_BRIDGE_DISABLE=1` turns observation off.
+
+The system Music executable, including both cryptex paths, receives only this
+observer. The framework scan skips Music even when it links iTunesCloud. Account
+and Cloud Library daemons keep their roles. In Store and Cloud Library processes
+[the GUID hooks](../tools/sapd/compat/OneiOSStoreGuid.mm) answer the provider's
+12-digit store GUID for `+[AMSDevice deviceGUID]`, `+[AMSDevice uniqueDeviceId]`,
+`-[ICDeviceInfo deviceGUID]` and `-[ICDeviceInfo deviceFairPlayGUIDData]`. See the
+[S24 Ultra Radio results](guest-services.md#apple-music-subscription-lookup-on-the-s24-ultra)
+and the [benchmark criteria](phone-benchmark.md#apple-music-radio-and-streams).
 
 ## Hosted XNU
 
@@ -215,7 +272,7 @@ and allow network access only for the required build inputs.
 | `oneios-tool build guest sapd` | Host binary and verified assets in `out/sapd`. |
 | `oneios-tool build guest sapd --component host,ios` | Both binaries without fetching storefront assets. |
 | `oneios-tool build guest sapd --component host,ios,assets,inject` | Signer binaries, local assets and libraries. Check [daemon requirements](build/options.md#check-outputs) before treating this as a complete kit. |
-| `oneios-tool build guest compat` | Four signed compatibility libraries. No standalone service or asset fetch. |
+| `oneios-tool build guest compat` | Five signed libraries, including the Music Radio observer. No standalone service or asset fetch. |
 
 See [build components](../tools/oneios-tool/commands/components.md#build-guest-sapd)
 for architecture, archive and input selection, [kit checks](../tools/oneios-tool/commands/corefp.md#placement-and-sapd)

@@ -64,7 +64,8 @@ impl Frame {
     }
 }
 
-pub(super) fn run(adb: &Adb, out: &Path) -> Result<()> {
+/// Return the saved dimensions so only the standalone command prints a confirmation.
+pub(super) fn run(adb: &Adb, out: &Path) -> Result<(u32, u32)> {
     adb.need_root()?;
     let cmd = format!("{STAGE}/runtime/bin/oneios-tool phone screenshot --local");
     let mut child = adb.exec_out(&adb.root_cmd(&cmd))?;
@@ -82,8 +83,7 @@ pub(super) fn run(adb: &Adb, out: &Path) -> Result<()> {
     let frame = frame.context("fast capture requires an awake iKernel SDR session and an updated phone runtime")?;
     ensure!(status.success(), "ADB screen snapshot failed ({status})");
     screenshot::save_new(out, &frame.png()?)?;
-    println!("Screen snapshot saved to {} ({}x{} sRGB).", out.display(), frame.width, frame.height);
-    Ok(())
+    Ok((frame.width, frame.height))
 }
 
 #[cfg(target_os = "android")]

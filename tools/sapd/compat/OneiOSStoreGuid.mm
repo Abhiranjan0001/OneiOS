@@ -48,6 +48,30 @@ IMP g_orig_getter[kGetterCount];
 BOOL g_h_getter[kGetterCount];
 IMP g_orig_ic_guid = nullptr;
 BOOL g_h_ic_guid = NO;
+IMP g_orig_ic_fp_guid_data = nullptr;
+BOOL g_h_ic_fp_guid_data = NO;
+
+int hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+NSData *store_guid_bytes() {
+  NSString *guid = store_guid();
+  if (!guid) return nil;
+  const char *s = guid.UTF8String;
+  if (!s || strlen(s) != 12) return nil;
+  uint8_t bytes[6];
+  for (size_t i = 0; i < 6; ++i) {
+    int hi = hex_nibble(s[i * 2]);
+    int lo = hex_nibble(s[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return nil;
+    bytes[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return [NSData dataWithBytes:bytes length:sizeof(bytes)];
+}
 
 template <size_t N>
 id hook_getter(id self, SEL _cmd) {
@@ -57,6 +81,10 @@ const IMP kGetterHooks[kGetterCount] = {reinterpret_cast<IMP>(hook_getter<0>), r
 
 id hook_ic_device_guid(id self, SEL _cmd) {
   return store_guid() ?: reinterpret_cast<id (*)(id, SEL)>(g_orig_ic_guid)(self, _cmd);
+}
+
+id hook_ic_fp_guid_data(id self, SEL _cmd) {
+  return store_guid_bytes() ?: reinterpret_cast<id (*)(id, SEL)>(g_orig_ic_fp_guid_data)(self, _cmd);
 }
 
 }  // namespace
@@ -88,6 +116,9 @@ BOOL oneios_store_guid_activate(NSError **error) {
                                          reinterpret_cast<IMP>(hook_ic_device_guid), &g_orig_ic_guid, &g_h_ic_guid,
                                          @"+[ICDeviceInfo deviceGUID]", error);
     }
+    ok &= oneios_signin_replace_method(icDevice, "deviceFairPlayGUIDData", "@", kNoArgs, 2,
+                                       reinterpret_cast<IMP>(hook_ic_fp_guid_data), &g_orig_ic_fp_guid_data,
+                                       &g_h_ic_fp_guid_data, @"-[ICDeviceInfo deviceFairPlayGUIDData]", error);
   }
   return ok;
 }

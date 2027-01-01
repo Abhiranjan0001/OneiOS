@@ -277,11 +277,16 @@ int main(int argc, char **argv) {
   SIZE(RvgGraphicsDeviceConfig);
   FIELD(RvgGraphicsDeviceConfig, "callbacks", callbacks); FIELD(RvgGraphicsDeviceConfig, "window", window);
   FIELD(RvgGraphicsDeviceConfig, "memory_map", memory_map);
+  FIELD(RvgGraphicsDeviceConfig, "memory_files", memory_files);
   FIELD(RvgGraphicsDeviceConfig, "guest_arch", guest_arch);
   FIELD(RvgGraphicsDeviceConfig, "connected_displays", connected_displays);
   SIZE(RvgWindowConfig);
   FIELD(RvgWindowConfig, "mode_width", mode_width); FIELD(RvgWindowConfig, "mode_height", mode_height);
   SIZE(RvgMemoryRange);
   SIZE(RvgMemoryMap);
+  SIZE(RvgMemoryRangeFile);
+  FIELD(RvgMemoryRangeFile, "fd", fd);
+  FIELD(RvgMemoryRangeFile, "flags", flags);
+  FIELD(RvgMemoryRangeFile, "offset", offset);
   return 0;
 }

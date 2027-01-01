@@ -137,6 +137,15 @@ forces a synchronous scan. Worker creation failure restores inline collection.
 Mobile UID 501 defaults to bank persona 1000 unless explicitly assigned.
 Vouchers keep original holder and latest sender distinct after exit.
 
+`ikernel-log` and `ikernel-log-only` accept up to 128 ASCII letters, digits and
+commas. The program filter also accepts periods, as in `WebKit.GPU`.
+
+`ikernel-gpu-wide-region=0` restores the original 1 GiB Reims layout on the next
+switch. The default requests 2 GiB of address space only for S24 Ultra iKernel
+sessions with KGSL and a custom Vulkan driver, on a single arm64 display. Check
+`gpu-host: wire 3, region 2048 MiB` or `region 1024 MiB`. See
+[the admission limits](gpu-paths.md#shared-region-pressure-and-writeback).
+
 ### Standalone GSI and Mi A3
 
 After `androidboot.bootreason=TZ-xpu-uio` the first standalone GSI launch
@@ -572,6 +581,31 @@ a stricter ceiling until return. Interpret `thermal.level` separately from
   ordinary cadence and backoff at those thresholds. Compare case and SoC
   peaks, frames and return on matched workloads. Temperature reduction
   remains unverified on device.
+
+#### Per-thread background backoff
+
+Backoff evaluates sustained pressure and proactive SoC pacing separately for each
+thread. In `bg backoff heavy (uclamp.max 320 sustained, 192 soc-pace` an unboosted
+default daemon can receive 320. After boot only lower-priority work (nice +5 and
+up) and GPU housekeeping can also receive 192 from SoC pacing. The 28 s boot window
+still includes shader compilation.
+
+iKernel assigns nice -4 to app main threads and helpers, 0 to default workers and
++4 to utility workers. The host groups scheduler readings by Linux PID. A negative
+nice or boosted process leader, a missing leader, or a normal-policy thread at -4,
++4 or +14 protects that process's normal and utility workers. Explicit background
+and maintenance work in the same app stays eligible. This estimates the scheduling
+tier: without a frontmost-app signal, an app with only nice 0 threads looks like a
+default daemon. A reused worker's new priority takes effect at the next scan.
+
+Before changing a ceiling the host rechecks the task's start time and scheduler
+attributes. On promotion or cooldown it restores only a matching task and maximum.
+A concurrent floor change can make `sched_setattr` return `EINVAL`. The host
+rechecks that thread once and continues. The 55 C battery return and the latched
+60% or stricter ceiling still take precedence. Host tests, from `runtime/`:
+`cargo test --locked -p xnuhost --lib -- ikernel_host::thermal_link:: ikernel_host::realtime:: ikernel_host::kgsl_boost::`.
+The SM-S928B boot on 24C69 reached the post-boot backoff scan and a multi-core CPU
+trace showed all eight CPUs active. The trace cannot attribute a score change.
 
 ### iDroid features
 

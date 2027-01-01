@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 14:15:00 +0530
+Subject: [PATCH] Join copied GPU writebacks across disjoint Android pages
+
+On the S24 Ultra, 77% of GPU host CPU samples in a sustained compute
+workload were in the completion merge. On Android only, stripe large
+runs over the original completion thread and up to three persistent
+workers. Require a contiguous file mapping so the stripes cannot alias.
+Keep the base locked through the join. Preserve run, copy, retirement and
+completion order, untouched bytes and uninitialized baseline holes.
+
+Use a private rayon-core pool for safe scoped borrowing of the separate
+ranges. No thread or pool is created per merge. A refused pool or a view
+that might alias retains the existing ordered path.
+
+diff --git a/Cargo.lock b/Cargo.lock
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -76,6 +76,31 @@
+ ]
+
+ [[package]]
++name = "crossbeam-deque"
++version = "0.8.8"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
++dependencies = [
++ "crossbeam-epoch",
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-epoch"
++version = "0.9.21"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
++dependencies = [
++ "crossbeam-utils",
++]
++
++[[package]]
++name = "crossbeam-utils"
++version = "0.8.23"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
++
++[[package]]
+ name = "crypto-common"
+ version = "0.2.2"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -356,6 +381,16 @@
+ ]
+
+ [[package]]
++name = "rayon-core"
++version = "1.13.0"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
++dependencies = [
++ "crossbeam-deque",
++ "crossbeam-utils",
++]
++
++[[package]]
+ name = "redox_syscall"
+ version = "0.5.18"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -456,6 +491,7 @@
+  "objc2-foundation",
+  "objc2-metal",
+  "parking_lot",
++ "rayon-core",
+  "reims-vgpu-vulkan",
+  "sha2",
+  "windows-sys",
+diff --git a/crates/reims-vgpu-vulkan/Cargo.toml b/crates/reims-vgpu-vulkan/Cargo.toml
+--- a/crates/reims-vgpu-vulkan/Cargo.toml
++++ b/crates/reims-vgpu-vulkan/Cargo.toml
+@@ -45,6 +45,10 @@
+ [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+ libc.workspace = true
+
++[target.'cfg(target_os = "android")'.dependencies]
++# Scoped CPU workers for disjoint chunks of copied GPU output.
++rayon-core = "1.13"
++
+ # On Windows the OS services are this crate's own (`os/windows.rs`): threads, clocks, and the
+ # views of guest pages over pagefile-backed sections, with the exception handler that holds a
+ # thread across a view's remap, the user's local application data folder (the shell's), and a
+@@ -71,6 +75,7 @@
+ sha2.workspace = true
+
+ [dev-dependencies]
++rayon-core = "1.13"
+ # core's testkit for the integration tests (`tests/`), which link the library as other
+ # crates do.
+ reims-vgpu-vulkan = { path = ".", features = ["testkit"] }
+diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
+--- a/crates/reims-vgpu-vulkan/src/os.rs
++++ b/crates/reims-vgpu-vulkan/src/os.rs
+@@ -32,6 +32,16 @@
+ pub use compile_helper::TIME_MOST as COMPILE_HELPER_TIME_MOST;
+ #[cfg(any(any(target_os = "linux", target_os = "android"), windows))]
+ mod files;
++
++/// Only one contiguous stretch in a backing file proves that distinct
++/// host pages cannot alias each other within this range. In particular,
++/// two ranges of a gathered view can point back to the same file offset.
++#[cfg(target_os = "android")]
++pub(crate) fn single_file_stretch(first: u64, len: u64) -> bool {
++    let mut contiguous = false;
++    files::each_stretch(first, len, |_, _, size| contiguous = size == len) && contiguous
++}
++
+ #[cfg(unix)]
+ mod home;
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/copied.rs
+@@ -1900,6 +1900,38 @@
+     }
+
+     impl Base {
++        /// Disjoint groups of initialized chunks. Neither a worker nor its
++        /// caller may interpret an unwritten part of the baseline as u64s.
++        #[cfg(any(target_os = "android", test))]
++        pub(super) fn stripes(
++            &mut self,
++            range: std::ops::Range<usize>,
++            stride: usize,
++        ) -> impl Iterator<Item = impl Iterator<Item = (usize, &mut [u64; WORDS])>> {
++            let first = range.start;
++            let words = &mut self.words[first * WORDS..range.end * WORDS];
++            let flags = &self.given[range];
++            words
++                .chunks_mut(stride * WORDS)
++                .zip(flags.chunks(stride))
++                .enumerate()
++                .map(move |(group, (data, flags))| {
++                    data.chunks_exact_mut(WORDS)
++                        .zip(flags)
++                        .enumerate()
++                        .filter_map(move |(i, (chunk, &given))| {
++                            if !given {
++                                return None;
++                            }
++                            // SAFETY: give initialized all WORDS, the base lock
++                            // stays held, and chunks_exact_mut partitions the slice.
++                            let initialized =
++                                unsafe { &mut *chunk.as_mut_ptr().cast::<[u64; WORDS]>() };
++                            Some((first + group * stride + i, initialized))
++                        })
++                })
++        }
++
+         /// The base of `chunks` chunks, none given its base: its words taken, none written, so the
+         /// host backs none of their pages until a chunk is given its base where it backs a page at
+         /// its first write. `None` where the process has no memory for it.
+@@ -1969,6 +2001,33 @@
+
+ use base::Base;
+
++/// At least 256 KiB per parallel merge. Smaller completions do not hand work to
++/// another thread. The caller takes a stripe alongside up to three helpers.
++#[cfg(any(target_os = "android", test))]
++const MIN_PARALLEL_CHUNKS: usize = 256 * 1024 / CHUNK;
++
++#[cfg(any(target_os = "android", test))]
++fn merge_pool() -> Option<&'static rayon_core::ThreadPool> {
++    static POOL: OnceLock<Option<rayon_core::ThreadPool>> = OnceLock::new();
++    POOL.get_or_init(|| {
++        let workers = std::thread::available_parallelism()
++            .ok()?
++            .get()
++            .saturating_sub(1)
++            .min(3);
++        if workers == 0 {
++            return None;
++        }
++        rayon_core::ThreadPoolBuilder::new()
++            .num_threads(workers)
++            .thread_name(|n| format!("rvg-merge-{n}"))
++            .stack_size(512 * 1024)
++            .build()
++            .ok()
++    })
++    .as_ref()
++}
++
+ /// A copy of pages and its base (the module's docs).
+ pub struct Copied {
+     /// The pages' first byte.
+@@ -2000,6 +2059,10 @@
+     /// When `true`, cache read-only chunks in CPU-cached [`Self::base`] on first sync instead of
+     /// repeatedly reading from `self.copy` (avoids ~20x slower uncached/WC `vkMapMemory` reads).
+     shadow_reads: bool,
++    /// The import covers one linear file span, so distinct 4 KiB output
++    /// stripes cannot write the same underlying page. Fixed for its lifetime.
++    #[cfg(any(target_os = "android", test))]
++    linear: bool,
+ }
+
+ // SAFETY: the pointers are to the pages, which stay mapped until the copy's release runs, and to
+@@ -2087,6 +2150,11 @@
+             gpu_dirty: AtomicBool::new(false),
+             writers_in_flight: AtomicUsize::new(0),
+             shadow_reads: false,
++            #[cfg(target_os = "android")]
++            linear: chunks >= MIN_PARALLEL_CHUNKS
++                && crate::os::single_file_stretch(home.as_ptr().addr().to_u64(), len.to_u64()),
++            #[cfg(all(test, not(target_os = "android")))]
++            linear: false,
+         })
+     }
+
+@@ -2262,46 +2330,94 @@
+         let mut base = self.base.lock();
+         let mut written = 0;
+         let mut scanned = 0;
+-        for chunk in chunks.flatten() {
+-            let Some(was) = base.of(chunk) else {
+-                continue;
+-            };
+-            scanned += CHUNK.to_u64();
+-            let at = chunk * CHUNK;
+-            // Fast path: scan `copy` against `was` in 4-word (32-byte) branchless blocks so
+-            // unchanged chunks skip `home` entirely with zero 4 KiB stack copies.
+-            // SAFETY: `at` lies in `self.copy`, 8-byte aligned and readable (`new`'s contract).
+-            let copy_at = unsafe { self.copy.as_ptr().add(at) };
+-            // SAFETY: `copy_at` is the chunk's `CHUNK` bytes in the copy, 8-aligned and readable
+-            // until the copy goes (`new`'s contract), and `was` its base, which no one else
+-            // writes while the base's lock is held. The copy is not quiescent here: work still in
+-            // flight that can write it, another command buffer's, and a CPU write through rt
+-            // (`before_cpu_write`), which takes no lock of the copy's, may write it as the scan
+-            // reads it. The scan answers only where the words below are compared from, and each
+-            // is read again there (`read_word`): a word no one writes meanwhile reads the same in
+-            // both, and a word a write races that the scan misses stays in the copy unlike its
+-            // base, so a later merge back of the chunk, at the completion of the work that wrote
+-            // it or of the next that can write it, writes it into the pages, as it would a write
+-            // that landed just after this merge.
+-            if let Some(start) = unsafe { first_diff_words(copy_at, was.as_ptr().cast::<u8>()) } {
+-                for (i, was) in was.iter_mut().enumerate().skip(start) {
+-                    // SAFETY: `8 * i` lies within the chunk in `self.copy`.
+-                    let gpu = unsafe { read_word(copy_at.add(8 * i)) };
+-                    if gpu != *was {
+-                        // SAFETY: `at + 8 * i` lies in `self.home`, 8-byte aligned and writable.
+-                        let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
+-                        // SAFETY: as above.
+-                        let cpu = unsafe { read_word(to) };
+-                        // SAFETY: as above.
+-                        written += unsafe { store(to, gpu, *was, Some(cpu)) };
+-                        *was = gpu;
++        for run in chunks {
++            #[cfg(any(target_os = "android", test))]
++            if self.linear
++                && run.len() >= MIN_PARALLEL_CHUNKS
++                && run.end <= self.len / CHUNK
++                && let Some(pool) = merge_pool()
++            {
++                let stripe = run.len().div_ceil(pool.current_num_threads() + 1);
++                let mut sums = [(0_u64, 0_u64); 4];
++                // The original completion keeps the base locked until all
++                // of its stripes join. No other copy or run moves ahead.
++                // Workers only touch their own pages, taking no rt locks.
++                let mut lanes = base.stripes(run, stripe).zip(&mut sums);
++                let first = lanes.next();
++                pool.in_place_scope(|scope| {
++                    for (pages, count) in lanes {
++                        scope.spawn(move |_| *count = self.merge_pages(pages));
++                    }
++                    if let Some((pages, count)) = first {
++                        *count = self.merge_pages(pages);
+                     }
++                });
++                for (bytes, span) in sums {
++                    written += bytes;
++                    scanned += span;
++                }
++                continue;
++            }
++            for chunk in run {
++                if let Some(was) = base.of(chunk) {
++                    written += self.merge_chunk(chunk, was);
++                    scanned += CHUNK.to_u64();
+                 }
+             }
+         }
+         (written, scanned)
+     }
+
++    #[cfg(any(target_os = "android", test))]
++    fn merge_pages<'a>(
++        &self,
++        pages: impl Iterator<Item = (usize, &'a mut [u64; WORDS])>,
++    ) -> (u64, u64) {
++        let mut total = (0, 0);
++        for (chunk, was) in pages {
++            total.0 += self.merge_chunk(chunk, was);
++            total.1 += CHUNK.to_u64();
++        }
++        total
++    }
++
++    #[inline]
++    fn merge_chunk(&self, chunk: usize, was: &mut [u64; WORDS]) -> u64 {
++        let mut written = 0;
++        let at = chunk * CHUNK;
++        // Fast path: scan `copy` against `was` in 4-word (32-byte) branchless blocks so
++        // unchanged chunks skip `home` entirely with zero 4 KiB stack copies.
++        // SAFETY: `at` lies in `self.copy`, 8-byte aligned and readable (`new`'s contract).
++        let copy_at = unsafe { self.copy.as_ptr().add(at) };
++        // SAFETY: `copy_at` is the chunk's `CHUNK` bytes in the copy, 8-aligned and readable
++        // until the copy goes (`new`'s contract), and `was` its base, which no one else
++        // writes while the base's lock is held. The copy is not quiescent here: work still in
++        // flight that can write it, another command buffer's, and a CPU write through rt
++        // (`before_cpu_write`), which takes no lock of the copy's, may write it as the scan
++        // reads it. The scan answers only where the words below are compared from, and each
++        // is read again there (`read_word`): a word no one writes meanwhile reads the same in
++        // both, and a word a write races that the scan misses stays in the copy unlike its
++        // base, so a later merge back of the chunk, at the completion of the work that wrote
++        // it or of the next that can write it, writes it into the pages, as it would a write
++        // that landed just after this merge.
++        if let Some(start) = unsafe { first_diff_words(copy_at, was.as_ptr().cast::<u8>()) } {
++            for (i, was) in was.iter_mut().enumerate().skip(start) {
++                // SAFETY: `8 * i` lies within the chunk in `self.copy`.
++                let gpu = unsafe { read_word(copy_at.add(8 * i)) };
++                if gpu != *was {
++                    // SAFETY: `at + 8 * i` lies in `self.home`, 8-byte aligned and writable.
++                    let to = unsafe { self.home.as_ptr().add(at + 8 * i) };
++                    // SAFETY: as above.
++                    let cpu = unsafe { read_word(to) };
++                    // SAFETY: as above.
++                    written += unsafe { store(to, gpu, *was, Some(cpu)) };
++                    *was = gpu;
++                }
++            }
++        }
++        written
++    }
++
+     /// Writes the whole of the pages into the copy again, the GPU's writes to it put back ("Writes
+     /// dropped", "Unchanging pages"); the pages are never written: the bytes written.
+     fn copy_whole(&self) -> u64 {
+@@ -3499,6 +3615,53 @@
+         assert_eq!(word[0], u64::from_ne_bytes(kept));
+     }
+
++    /// The completion joins all stripes, skips missing bases and preserves
++    /// concurrent CPU bytes, uneven ends and gaps between runs.
++    #[test]
++    fn striped_writeback_preserves_holes_cpu_changes_and_next_merge() -> Result<(), &'static str> {
++        let n = MIN_PARALLEL_CHUNKS * 3 + 7;
++        let mut home = chunks(n);
++        let ptr = NonNull::new(home.as_mut_ptr().cast::<u8>()).ok_or("pages")?;
++        // SAFETY: the aligned test buffers are disjoint and outlive the copy.
++        let mut copied = unsafe { copy_of(ptr, n * CHUNK, Kind::Merges) }.ok_or("copy")?;
++        copied.linear = true;
++        let missing = 17;
++        let gap = MIN_PARALLEL_CHUNKS + 3;
++        let runs = || [1..gap, gap + 2..n - 1].into_iter();
++        let used = || [0..missing, missing + 1..n].into_iter();
++        copied.copy_in_use(used(), Some(&Ranges::All));
++        for (page, words) in home.chunks_exact_mut(WORDS).enumerate() {
++            words[0] = 0x77;
++            // SAFETY: one aligned word within each distinct test page.
++            unsafe {
++                copied
++                    .copy
++                    .as_ptr()
++                    .cast::<u64>()
++                    .add(page * WORDS)
++                    .write(0x1234);
++                copied
++                    .copy
++                    .as_ptr()
++                    .cast::<u64>()
++                    .add((page + 1) * WORDS - 1)
++                    .write(u64::MAX);
++            }
++        }
++        let count = (n - 5).to_u64();
++        assert_eq!(
++            copied.merge_back(runs()),
++            (9 * count, CHUNK.to_u64() * count)
++        );
++        for (page, words) in home.chunks_exact(WORDS).enumerate() {
++            let selected = page != missing && runs().any(|r| r.contains(&page));
++            assert_eq!(words[0], if selected { 0x1277 } else { 0x77 });
++            assert_eq!(words[WORDS - 1], if selected { u64::MAX } else { 0 });
++        }
++        assert_eq!(copied.merge_back(runs()), (0, CHUNK.to_u64() * count));
++        Ok(())
++    }
++
+     /// All CPU/GPU overlap masks, including a newer write after the CPU
+     /// snapshot on every excluded lane. No write may touch those bytes.
+     #[test]

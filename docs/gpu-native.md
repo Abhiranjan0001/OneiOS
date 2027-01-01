@@ -125,6 +125,16 @@ about every 4 s in a 120 Hz stream restarting the 2 s burst and 1,200 ms hold.
 Host tests replay these gaps and touch during GPU-only holds. Phone verification
 remains open. See [power validation](port-handoff/ikernel-power.md#validation).
 
+With the panel on, a fresh `gpu-host: compute demand` record can briefly raise
+GPU and matching application CPU floors between display flips. Only the GPU
+child's records are accepted. Thermal limits, screen-off handling and the One UI
+return guard take precedence. The host counts nonoverlapping, recently completed
+work by app: a first notification needs 100 ms of GPU work in a second, renewals
+within two seconds need 50 ms, and a completion older than 500 ms cannot extend
+the boost, so long split buffers can underreport demand. The
+`gpu-host: memory totals` line keeps numeric import and copy counters from Reims
+reports longer than a normal log line.
+
 ### Native AOD input and wake latency
 
 Raw touch and pen reach iOS in AOD without starting CPU/GPU holds. Side key,

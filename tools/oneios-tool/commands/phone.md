@@ -176,14 +176,23 @@ root ownership and mode 0644 under a 0700 directory. No manifest or image list c
 `phone log --list` shows [named logs](../crates/oneios-common/src/logs.rs) and earlier
 `logs/xnuhost-EPOCH.log` files with sizes and times. `--file` accepts `xnuhost` (default),
 `ioslog`, `treble-init`, `switch`, `return`, `outcome`, `display`, `bootui`, `cpu-cap`,
-`watchdog` and `usb`. Where two paths exist, newer Treble `logs/` files supersede OneOS
+`watchdog`, `usb` and `musicbridge`. Where two paths exist, newer Treble `logs/` files supersede OneOS
 `session/` or `control/` files. OneOS wins ties.
 
 ```sh
 oneios-tool phone log --follow --markers --save-auto
 oneios-tool phone log --file cpu-cap --tail 50
 oneios-tool phone ioslog --follow --grep SpringBoard
+oneios-tool phone log --file musicbridge --tail 100
+oneios-tool phone log --file musicbridge --save out/private/radio.log
 ```
+
+`--file musicbridge` selects the newest regular
+`<UUID>/tmp/oneios-music-bridge.log` in the native app data directory. Each read
+verifies the open file's path and rejects links. For this log `--save` and
+`--save-auto` create a new mode `0600` file, reject existing files and symlinks and
+include lines hidden by display filters. `--tail 0` checks access and prints no
+lines. With `--follow` it starts at the end.
 
 - `--save FILE` and `--save-auto` (`out/session-logs/DATE/live-HHMMSS.log`) keep **all**
   lines read. `--since SECONDS` uses the log's `[seconds.millis]` clock.

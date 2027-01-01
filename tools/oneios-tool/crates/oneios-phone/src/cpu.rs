@@ -5,6 +5,8 @@
 //! - the CPUs of Android's cpusets (top-app, foreground, background, system-background);
 //! - in a session, xnuhost's threads (TID, the CPU it last ran on, nice, cpuset, uclamp) and the iOS threads of its task
 //!   processes, counted by the CPU they last ran on and their uclamp.min.
+//! - the KGSL clock, load and power level limits when the driver exports them.
+//!
 //! `--trace SECONDS` also records a Perfetto trace (sched, freq, idle) of that long and copies it to `--out`
 //! (default `oneios-cpu.pftrace`).
 //!
@@ -35,6 +37,15 @@ cur $(cat $f/scaling_cur_freq 2>/dev/null) gov $(cat $f/scaling_governor 2>/dev/
 top $(cat $f/scaling_available_frequencies 2>/dev/null | tr ' ' '\\n' | sort -n | tail -1)\"\n";
     s += "done\n";
     s += "echo \"boost $(cat /sys/devices/system/cpu/cpufreq/boost 2>/dev/null)\"\n";
+    s += r#"d=/sys/class/kgsl/kgsl-3d0
+if [ -d "$d" ]; then
+  for field in clock_mhz gpu_busy_percentage min_pwrlevel max_pwrlevel thermal_pwrlevel; do
+    if [ -r "$d/$field" ] && read -r value unit < "$d/$field"; then
+      echo "kgsl $field $value"
+    fi
+  done
+fi
+"#;
     s += "for c in top-app foreground background system-background; do echo \"cpuset $c $(cat /dev/cpuset/$c/cpus 2>/dev/null)\"; done\n";
     s += &format!("p=$(cat {STAGE}/session/xnuhost.pid 2>/dev/null)\n");
     s += "if [ -n \"$p\" ] && [ -e /proc/$p/cmdline ] && tr '\\0' ' ' < /proc/$p/cmdline | grep -q xnuhost; then\n";
@@ -128,6 +139,17 @@ pub fn render(out: &str) -> String {
             );
         } else if let Some(v) = line.strip_prefix("boost ") {
             text += &format!("cpufreq boost: {}\n", if v.is_empty() { "(no switch)" } else { v });
+        } else if let Some(v) = line.strip_prefix("kgsl ") {
+            if let Some((field, raw)) = v.split_once(' ') {
+                if let Ok(n) = raw.trim_end_matches('%').parse::<u32>() {
+                    match field {
+                        "clock_mhz" => text += &format!("KGSL clock {n} MHz\n"),
+                        "gpu_busy_percentage" if n <= 100 => text += &format!("KGSL busy {n}%\n"),
+                        "min_pwrlevel" | "max_pwrlevel" | "thermal_pwrlevel" => text += &format!("KGSL {field} {n}\n"),
+                        _ => {}
+                    }
+                }
+            }
         } else if let Some(v) = line.strip_prefix("cpuset ") {
             let (name, cpus) = v.split_once(' ').unwrap_or((v, ""));
             text += &format!("cpuset {name:<18} cpus {}\n", if cpus.is_empty() { "?" } else { cpus });
@@ -268,6 +290,15 @@ mod tests {
         assert!(!s.contains("ls /proc") && !s.contains("ls /sys") && !s.contains("find "), "no directory walk");
         assert!(s.contains("/sys/devices/system/cpu/cpu$n") && s.contains("for n in 0 1 2 3 4 5 6 7"));
         assert!(s.contains("/proc/$p/task/$t/sched") && s.contains("ps -T -p $p"));
+    }
+
+    #[test]
+    fn kgsl_samples_are_optional_and_validated() {
+        assert!(cpu_script().contains("gpu_busy_percentage"));
+        let report =
+            render("kgsl clock_mhz 903\nkgsl gpu_busy_percentage 94%\nkgsl min_pwrlevel 2\nkgsl thermal_pwrlevel 0\n");
+        assert!(report.contains("KGSL clock 903 MHz\nKGSL busy 94%\nKGSL min_pwrlevel 2\nKGSL thermal_pwrlevel 0"));
+        assert!(!render("kgsl gpu_busy_percentage 128\nkgsl clock_mhz -1\nkgsl other 4\n").contains("KGSL"));
     }
 
     #[test]

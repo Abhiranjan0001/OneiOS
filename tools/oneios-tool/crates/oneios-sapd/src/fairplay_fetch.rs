@@ -48,6 +48,10 @@ pub const IPSW_URL: &str = crate::nac_fetch::IPSW_URL;
 
 /// Installed cache file name for `fairplayd` inside `--out`.
 pub const FAIRPLAYD_CACHE_NAME: &str = "fairplayd_26A434";
+/// Installed cache file name for `adid` inside `--out`.
+pub const ADID_CACHE_NAME: &str = "adid_26A434";
+/// Installed cache file name for `lskdd` inside `--out`.
+pub const LSKDD_CACHE_NAME: &str = "lskdd_26A434";
 /// Pinned macOS root filesystem AEA member inside the restore IPSW.
 pub const FILESYSTEM_MEMBER: &str = "043-70867-640.dmg.aea";
 /// Pinned encrypted size of `043-70867-640.dmg.aea`.
@@ -56,10 +60,22 @@ pub const FILESYSTEM_ENCRYPTED_SIZE: u64 = 11_274_289_152;
 pub const FILESYSTEM_PLAIN_SIZE: u64 = 14_189_330_432;
 /// Path of `fairplayd` inside the macOS filesystem APFS volume.
 pub const FAIRPLAYD_APFS_PATH: &str = "/System/Library/PrivateFrameworks/CoreFP.framework/Versions/A/fairplayd";
+/// Path of `adid` inside the macOS filesystem APFS volume.
+pub const ADID_APFS_PATH: &str = "/System/Library/PrivateFrameworks/CoreADI.framework/Versions/A/adid";
+/// Path of `lskdd` inside the macOS filesystem APFS volume.
+pub const LSKDD_APFS_PATH: &str = "/System/Library/PrivateFrameworks/CoreLSKD.framework/Versions/A/lskdd";
 /// Exact pinned size of the thinned `arm64e` `fairplayd` Mach-O (`17,389,744` B).
 pub const FAIRPLAYD_SIZE: u64 = 17_389_744;
 /// Exact pinned SHA-256 of the thinned `arm64e` `fairplayd` Mach-O.
 pub const FAIRPLAYD_SHA256: &str = "1e58d37e9602dd0ca5e24b14762063b6c310248b4d3a94272771d815e4ea1784";
+/// Exact pinned size of the thinned `arm64e` `adid` Mach-O (`3,047,808` B).
+pub const ADID_SIZE: u64 = 3_047_808;
+/// Exact pinned SHA-256 of the thinned `arm64e` `adid` Mach-O.
+pub const ADID_SHA256: &str = "43419a206c28bc93ecb8884256088d18306a0a462350f83adbced8e60a94e390";
+/// Exact pinned size of the thinned `arm64e` `lskdd` Mach-O (`15,252,800` B).
+pub const LSKDD_SIZE: u64 = 15_252_800;
+/// Exact pinned SHA-256 of the thinned `arm64e` `lskdd` Mach-O.
+pub const LSKDD_SHA256: &str = "958c01884bba34fa9be65ed8278d1e0236db58ca02a8c40b2e805cc6f730c24a";
 
 /// Installed cache file name for `FairPlayIOKit` inside `--out`.
 pub const FAIRPLAY_KEXT_CACHE_NAME: &str = "FairPlayIOKit_26A434";
@@ -186,6 +202,30 @@ pub fn verify_fairplayd(data: &[u8]) -> Result<String> {
     let digest = sha256_hex(data);
     if digest != FAIRPLAYD_SHA256 {
         bail!("fairplayd SHA-256 mismatch: got {digest}, expected {FAIRPLAYD_SHA256}");
+    }
+    Ok(digest)
+}
+
+/// Verify in-memory bytes against the pinned `arm64e` `adid` size and SHA-256.
+pub fn verify_adid(data: &[u8]) -> Result<String> {
+    if data.len() as u64 != ADID_SIZE {
+        bail!("adid has size {}, expected {ADID_SIZE}", data.len());
+    }
+    let digest = sha256_hex(data);
+    if digest != ADID_SHA256 {
+        bail!("adid SHA-256 mismatch: got {digest}, expected {ADID_SHA256}");
+    }
+    Ok(digest)
+}
+
+/// Verify in-memory bytes against the pinned `arm64e` `lskdd` size and SHA-256.
+pub fn verify_lskdd(data: &[u8]) -> Result<String> {
+    if data.len() as u64 != LSKDD_SIZE {
+        bail!("lskdd has size {}, expected {LSKDD_SIZE}", data.len());
+    }
+    let digest = sha256_hex(data);
+    if digest != LSKDD_SHA256 {
+        bail!("lskdd SHA-256 mismatch: got {digest}, expected {LSKDD_SHA256}");
     }
     Ok(digest)
 }
@@ -368,6 +408,8 @@ pub(crate) fn check_cached_kext(path: &Path) -> Result<Option<(u64, String)>> {
 /// (`fairplayd_26A434` and `FairPlayIOKit_26A434`) into `opts.out`.
 pub fn fetch(opts: &Opts) -> Result<FetchResult> {
     let fairplayd_dest = opts.out.join(FAIRPLAYD_CACHE_NAME);
+    let adid_dest = opts.out.join(ADID_CACHE_NAME);
+    let lskdd_dest = opts.out.join(LSKDD_CACHE_NAME);
     let kext_dest = opts.out.join(FAIRPLAY_KEXT_CACHE_NAME);
 
     let fairplayd_cached = match check_cached_pin(&fairplayd_dest, FAIRPLAYD_SIZE, FAIRPLAYD_SHA256) {
@@ -377,6 +419,8 @@ pub fn fetch(opts: &Opts) -> Result<FetchResult> {
             return Err(err.context("cached fairplayd failed integrity check"));
         }
     };
+    let adid_cached = check_cached_pin(&adid_dest, ADID_SIZE, ADID_SHA256).unwrap_or(false);
+    let lskdd_cached = lskdd_dest.is_file() && fs::read(&lskdd_dest).ok().is_some_and(|b| verify_lskdd(&b).is_ok());
     let kext_cached = match check_cached_kext(&kext_dest) {
         Ok(hit) => hit,
         Err(err) => {
@@ -388,10 +432,18 @@ pub fn fetch(opts: &Opts) -> Result<FetchResult> {
     if fairplayd_cached {
         eprintln!("fairplay-fetch: verified cache hit at {}", fairplayd_dest.display());
     }
+    if adid_cached {
+        eprintln!("fairplay-fetch: verified cache hit at {}", adid_dest.display());
+    }
+    if lskdd_cached {
+        eprintln!("fairplay-fetch: verified cache hit at {}", lskdd_dest.display());
+    }
     if kext_cached.is_some() {
         eprintln!("fairplay-fetch: verified cache hit at {}", kext_dest.display());
     }
-    if let (true, Some((kext_size, kext_sha256))) = (fairplayd_cached, kext_cached.as_ref()) {
+    if let (true, true, true, Some((kext_size, kext_sha256))) =
+        (fairplayd_cached, adid_cached, lskdd_cached, kext_cached.as_ref())
+    {
         return Ok(FetchResult {
             fairplayd_path: fairplayd_dest,
             fairplayd_size: FAIRPLAYD_SIZE,
@@ -452,7 +504,7 @@ pub fn fetch(opts: &Opts) -> Result<FetchResult> {
         (size, digest)
     };
 
-    if !fairplayd_cached {
+    if !fairplayd_cached || !adid_cached || !lskdd_cached {
         let entry = locate_pinned_entry(&zip, FILESYSTEM_MEMBER, FILESYSTEM_ENCRYPTED_SIZE)?;
         let remote: Arc<dyn RandomAccess> = Arc::new(WindowedSource::new(zip.source));
         eprintln!("fairplay-fetch: opening root filesystem AEA ({FILESYSTEM_MEMBER}, {} bytes)", entry.size);
@@ -460,17 +512,44 @@ pub fn fetch(opts: &Opts) -> Result<FetchResult> {
         if aea.size() != FILESYSTEM_PLAIN_SIZE {
             bail!("root filesystem plain size is {}, expected {FILESYSTEM_PLAIN_SIZE}", aea.size());
         }
-        eprintln!("fairplay-fetch: mounting root filesystem APFS and reading {FAIRPLAYD_APFS_PATH}");
+        eprintln!("fairplay-fetch: mounting root filesystem APFS");
         let volume = ApfsVolume::open(aea).context("mount root filesystem APFS volume")?;
-        let file = volume.open_file(FAIRPLAYD_APFS_PATH).context("open fairplayd inside APFS")?;
-        let arm64e = read_arm64e_slice(&*file).context("extract arm64e slice from fairplayd")?;
-        verify_fairplayd(&arm64e)?;
-        install_atomic_0600(&fairplayd_dest, &arm64e)?;
-        eprintln!(
-            "fairplay-fetch: installed verified {} ({} bytes, sha256={FAIRPLAYD_SHA256})",
-            fairplayd_dest.display(),
-            arm64e.len()
-        );
+        if !fairplayd_cached {
+            eprintln!("fairplay-fetch: reading {FAIRPLAYD_APFS_PATH}");
+            let file = volume.open_file(FAIRPLAYD_APFS_PATH).context("open fairplayd inside APFS")?;
+            let arm64e = read_arm64e_slice(&*file).context("extract arm64e slice from fairplayd")?;
+            verify_fairplayd(&arm64e)?;
+            install_atomic_0600(&fairplayd_dest, &arm64e)?;
+            eprintln!(
+                "fairplay-fetch: installed verified {} ({} bytes, sha256={FAIRPLAYD_SHA256})",
+                fairplayd_dest.display(),
+                arm64e.len()
+            );
+        }
+        if !adid_cached {
+            eprintln!("fairplay-fetch: reading {ADID_APFS_PATH}");
+            let file = volume.open_file(ADID_APFS_PATH).context("open adid inside APFS")?;
+            let arm64e = read_arm64e_slice(&*file).context("extract arm64e slice from adid")?;
+            verify_adid(&arm64e)?;
+            install_atomic_0600(&adid_dest, &arm64e)?;
+            eprintln!(
+                "fairplay-fetch: installed verified {} ({} bytes, sha256={ADID_SHA256})",
+                adid_dest.display(),
+                arm64e.len()
+            );
+        }
+        if !lskdd_cached {
+            eprintln!("fairplay-fetch: reading {LSKDD_APFS_PATH}");
+            let file = volume.open_file(LSKDD_APFS_PATH).context("open lskdd inside APFS")?;
+            let arm64e = read_arm64e_slice(&*file).context("extract arm64e slice from lskdd")?;
+            let lskdd_sha = verify_lskdd(&arm64e)?;
+            install_atomic_0600(&lskdd_dest, &arm64e)?;
+            eprintln!(
+                "fairplay-fetch: installed verified {} ({} bytes, sha256={lskdd_sha})",
+                lskdd_dest.display(),
+                arm64e.len()
+            );
+        }
     }
 
     Ok(FetchResult {

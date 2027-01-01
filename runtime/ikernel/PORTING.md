@@ -47,6 +47,17 @@ Run focused checks with `runtime/ikernel/test-host.sh -- FILTER...`.
 Android linking from phone runs. Unless a device is named, behavior below
 describes implementation and host contracts.
 
+## Dispatch worker reuse
+
+A workqueue request reserves distinct idle workers under the worker list lock.
+The requesting thread drops the lock before waking them. An early worker that
+finishes and parks again cannot consume several slots in that request.
+When a stack returns, the IPC table clears the worker's voucher and restores
+its stable thread port in one critical section. The wake still validates the
+port before the next upcall. A failed host priority change leaves the cached
+priority unknown so that the worker can retry it. These changes do not set
+the thread count of an application or override Android thermal limits.
+
 ## Explicit phone layouts
 
 `--phone-display WxH@SCALE` accepts heights up to 22.5:9 rounded to even

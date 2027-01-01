@@ -58,8 +58,8 @@ The [local release](release-local.md#select-guest-builds) supplies these automat
   `NativeAdrenoMetal.build.json` and `camera/H9ISP.mediacapture`. The camera requires
   its matching Metal bundle. Image creation selects the bundle by `oneios-target`.
 - `METAL_BOOT_ADDON=1` packages `kernel/gpuaddon` and `gpuaddon.cdhashes` for each
-  slot. This NGPUADD2 archive includes the graphics and capture plug-ins, four
-  compatibility libraries and two daemons. The [image's own sidecar](../runtime/xnuhost/src/addon.rs)
+  slot. This NGPUADD2 archive includes the graphics and capture plug-ins, five
+  compatibility libraries (with the Music Radio observer) and two daemons. The [image's own sidecar](../runtime/xnuhost/src/addon.rs)
   takes precedence. Otherwise the matching runtime sidecar supplies updated files
   and trust hashes for that boot. Mismatches leave the image's plug-in in place.
   [Check each CDHash against the archived bytes](#check-a-runtime-stage).
@@ -251,10 +251,10 @@ unless you pass `--no-kit` or `--no-sapd`.
 | `sapd-ios`, `oneios-init` | Signed storefront service and arm64e service manager |
 | `oneios-anisetted`, `oneios-fairplayd` | Required Anisette/ADI and FairPlay services |
 | `lib/libhakios-{mescal,store}.dylib` | Two inject libraries |
-| `lib/liboneios-{fairplay,appleid,activation,location}.dylib` | Four compatibility libraries |
+| `lib/liboneios-{fairplay,appleid,activation,location,musicbridge}.dylib` | Five compatibility libraries |
 | `NOTICE`, optional `oneios-oslog` | Attribution and optional live log reader |
 
-[Local releases](release-local.md) compare **both services and all four compatibility
+[Local releases](release-local.md) compare **both services and all five compatibility
 libraries** byte for byte with each runtime add-on, even in `--build-only` mode.
 Publication puts the kit on the separate `sapd-kit-<VERSION>` prerelease after the
 main release. A kit failure fails the command. `--no-kit` omits the kit and its

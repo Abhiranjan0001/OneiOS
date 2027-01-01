@@ -4,7 +4,7 @@
 [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a).
 The [builder](../../../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
 enables Android at Linux configuration sites, then applies 55 [manifest entries](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/reims-vgpu/series),
-28 runtime patches and three [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
+the numbered runtime patches here and three [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 Keep numbering gaps and one commit per patch. See the [December 26 replay](../../../../docs/port-handoff/gpu-patches.md).
 
 Build matching components with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`.
@@ -67,6 +67,82 @@ Wallpaper can look less fluid and a dependent compositor can still stall.
 Match runtime, wallpaper, starting temperature and marked gesture. Compare
 foreground deadlines and visible motion separately with pacing off/on and
 a static control. Verify normal return. Admission counts cannot establish FPS.
+
+### Select changed GPU writeback bytes eight at a time
+
+[Patch 0041](0041-select-changed-bytes-in-one-word.patch): Reims compares eight
+bytes together when reconciling copied buffers and writes only the changed bytes
+the other side has left untouched.
+
+### Distribute large GPU writebacks across disjoint Android memory ranges
+
+[Patch 0042](0042-join-large-writebacks-on-disjoint-page-ranges.patch): for
+contiguous file mappings Android merges runs of at least 256 KiB on the completion
+thread and up to three helpers. All ranges finish before the baseline lock is
+released. Potentially aliased mappings stay ordered.
+
+### Merge only writable buffer slots on Metal compute dispatch
+
+[Patch 0043](0043-merge-only-writable-compute-slots.patch): compute dispatches use
+the shader's writable slots to limit writeback within a shared allocation. Unbound
+writes still cover every slot. A host regression with a 4 KiB output reduced
+completion comparisons from 270,336 bytes to 4,096 bytes.
+
+### Android memory pressure
+
+[0038](0038-android-reclaim-idle-memory-and-jemalloc.patch) exports the optional
+`uint32_t rvg_android_reclaim_unused(void)` from the Android arm64 and x86-64
+library. Call it from the GPU host's pressure worker. The return value has two
+independent bits.
+
+| Bit | Set when |
+| --- | --- |
+| 0 (1) | The existing device accepted a new [Metal2Vulkan idle pass](../metal2vulkan/README.md#idle-memory-under-host-pressure). The pass runs asynchronously. |
+| 1 (2) | The library's own prefixed jemalloc returned success for `arena.4096.purge` (all arenas). |
+
+The call skips missing, busy or closing devices and leaves pending passes alone.
+It drops the device and pool locks before purging jemalloc, even when no pass was
+queued. The allocator call can take time. Neither bit measures bytes freed. The
+host still purges bionic separately. This cannot enlarge the guest's shared region
+or release live allocations.
+
+Rebuild with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`. In
+the prepared Reims tree on Linux x86-64, run
+`RVG_COMMITTED_METALLIBS=1 cargo test --locked --lib --no-default-features -p reims-vgpu-c -p reims-vgpu-vulkan pressure_ -- --test-threads=1`
+to check the no-device purge and the unopened and busy device paths. An isolated
+lavapipe test returned 2 before opening the device, 3 with it open and 2 after
+release. The Android arm64 debug library linked with the export and a local
+`_rjem_mallctl`. A later SM-S928B boot logged idle trim requests and purges of
+both allocators under load.
+
+### Sparse region for single-display iKernel
+
+[0039](0039-android-opt-in-to-a-wide-shared-region.patch) gives the Android GPU
+host a 2 GiB shared address range for an arm64 guest with one display when
+`ONEIOS_GPU_WIDE_REGION=1` at device creation. Every other value, including unset,
+and every other layout uses 1 GiB. Restart with `ONEIOS_GPU_WIDE_REGION=0` to
+revert. Check `gpu-host: wire 3, region 2048 MiB` or `region 1024 MiB`.
+
+The extra space lets a contiguous grant cross 1 GiB. Only devices with an actual
+BAR 5 classify its range as secondary scanout memory. The memfd stays sparse until
+pages are touched or pinned. Live allocations can still exhaust RAM or fragment
+the region. Surface RAM, Metal capabilities, the working set and buffer size
+limits are unchanged.
+
+Rebuild with `oneios-tool build ikernel gpu --gpu-parts sources,lib`. In the
+prepared Reims tree run
+`RVG_COMMITTED_METALLIBS=1 cargo test --locked --lib --no-default-features -p reims-vgpu -- wide_region a_buffer_s_bytes_are_named --test-threads=1`.
+The fake device grants 573,734,912 bytes across the old boundary and imports a
+16 KiB buffer above it. This verifies the host layout. Only a phone run can show
+whether Geekbench completes the affected workloads on the driver.
+
+### 0040 keeps the original region cache budget
+
+The guest retains dedicated Shared and Managed slabs up to one sixteenth of the
+source capacity. A larger sparse window adds no RAM, so this calculation uses the
+original 1 GiB region less the same reserved prefix. Smaller regions and other
+slab sources keep their limits. Live allocations can still span the wider window.
+Rebuild the guest with `oneios-tool build ikernel gpu --gpu-parts bundle`.
 
 ## Superseded patches and replay evidence
 

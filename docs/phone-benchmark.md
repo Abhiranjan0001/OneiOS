@@ -109,26 +109,72 @@ An SM-S928B capture took 8.8 s for 99 MB of traces and 47 KiB of selected text.
 
 ## Apple Music radio and streams
 
-Start with Music open in a live iKernel session. Check the control positions first.
-`radio` is the default. Use `observe` without `--dismiss-alert` to avoid taps.
+Open Apple Music in a live iKernel session. Select the Radio tab for the station
+check or queue a song for the stream check. Use a fresh private output directory
+for each run.
 
 ```sh
-oneios-tool phone --serial SERIAL benchmark apple-music out/bench-radio --mode radio --tap-xy 18,19 --wait-secs 6
-oneios-tool phone --serial SERIAL benchmark apple-music out/bench-stream --mode stream --tap-xy 79,88.5 --wait-secs 6
-oneios-tool phone --serial SERIAL benchmark apple-music out/bench-obs --mode observe --wait-secs 4
-oneios-tool phone benchmark apple-music --analyze out/bench-radio --json
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-radio --mode radio
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-stream --mode stream
+oneios-tool phone --serial SERIAL benchmark apple-music out/bench-obs --mode observe --no-screenshots
+oneios-tool phone benchmark apple-music --analyze out/bench-radio --mode radio --json
 ```
 
-`--wait-secs` accepts 1–30 (default 4). `--dismiss-alert` first taps OK at 50,55.5%.
-`--dyld-cache MAIN` overrides cache detection. `--no-screenshots` skips the
-[direct GPU snapshot](phone-takeover-screenshot.md).
+Radio is the default mode. Tap coordinates are screen percentages, `18,19` for
+Radio and `79,88.5` for stream. Override them with `--tap-xy X,Y` or use
+`--dismiss-alert` to tap OK at `50,55.5` first. Observe mode rejects both tap
+options. The CLI takes a [direct GPU snapshot](phone-takeover-screenshot.md) unless
+you pass `--no-screenshots`. `--json` writes one verdict to stdout. A failed check
+exits nonzero. `--dyld-cache MAIN` overrides cache detection.
 
-[Capture](../tools/oneios-tool/crates/oneios-phone/src/benchmark/apple_music.rs) batches
-PID, SAPD health, log offsets and phone UTC. It reads recent Persist and Special traces
-since that point, linking `native/db/uuidtext` to `<out_parent>/.oneios-uuidtext-cache/<pid>/`.
-Check `sapd_health`, `fairplay_mach`, `amd_headers`, `radio_get_tracks`, `lskd_drm`
-(`SIGILL` or early exit) and `playback_active` (excludes microphone-only activity).
+Radio tiles can move, so check the grid with
+`oneios-tool phone screenshot --out out/private/radio-grid.png` first. On the S24
+Ultra on 2027-01-01 the default tap selected Club. Apple Music 1 was the center
+tile at `--tap-xy 50,19`.
+
+The default window is 12 s because the speaker reports every 10 s and on stop.
+`--wait-secs N` accepts 1 through 30. Shorter runs can miss the speaker report.
+`playback_active` requires both of these in the captured logs with no playback
+errors.
+
+- The last recognized player state from Music is playing.
+- The speaker report shows played frames and a nonzero guest PCM peak.
+
+A recognized `MPCEnginePlayerError Code=8` cancellation with the exact
+`[Queue replaced]` reason clears only when the same Music process later reports
+playing. An unresolved cancellation, a mixed error, another process or a later
+idle state still fails. A direct station failure or native player error 13 (asset
+load) or 20 (lease prevention) leads the summary ahead of an AMD header warning,
+and the warning still fails its own check. An asset error alone does not show that
+Music displayed "Sign-In Required". Microphone input, a successful request, a
+synthetic lease response and a requested playback rate do not establish playback.
+A failed check can mean a signal was missing from the capture. The speaker report
+covers all guest audio and cannot establish what was audible.
+
+[Capture](../tools/oneios-tool/crates/oneios-phone/src/benchmark/apple_music.rs)
+records the session PID, phone UTC clock, service health and starting offsets of
+the host, service and MusicBridge logs in one ADB call. When the MusicBridge log
+exists at the start, new entries are saved in `bridge.log`.
+`phone log --file musicbridge` selects the newest regular
+`<UUID>/tmp/oneios-music-bridge.log` under the native app data directory and
+rejects symlinks. A Radio request failure there supplies the domain, code and up
+to two underlying errors even if `ioslog.txt` is empty. A station failure or a
+callback with no tracks fails the request check even when another request in the
+window succeeds. A positive track count alone cannot establish playback. Offline
+analysis accepts captures without `bridge.log` and leaves the original reports
+unchanged. Use `--mode radio` for every station, including International
+Broadcasters.
+
+After the wait window the CLI pulls the newest `.tracev3` files from
+`diagnostics/Persist` and `diagnostics/Special`, caching `uuidtext/` per session
+PID under `<out_parent>/.oneios-uuidtext-cache/<pid>/`.
 
 SM-S928B on iKernel 24C69 transferred about 90 MB in 19 s cold and 6 MB in 10.8 s
-with cached UUID text, including a 6 s playback wait. Host tests `apple_music` and
-`pulllog::native` in `oneios-phone` cover classification and cache layout.
+with cached UUID text, including a 6 s playback wait. Run
+`cargo test -p oneios-phone` from `tools/oneios-tool` to check the classifier,
+file handling and cache layout. On 2027-01-01 offline replay of 13 Radio, seven
+stream and one observe capture removed two false `playback_active` passes based on
+microphone input. All 21 overall verdicts remained failures. A separate 12 s
+observe run on the S24 Ultra produced one JSON verdict identical to the saved
+report, with no playing state or nonzero speaker PCM. Live playback results are in
+[the Apple Music record](guest-services.md#s24-ultra-playback-checks-2027-01-01).

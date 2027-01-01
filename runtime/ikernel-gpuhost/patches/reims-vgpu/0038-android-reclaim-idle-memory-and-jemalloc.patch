@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 13:10:00 +0530
+Subject: [PATCH] Android: reclaim idle GPU memory and free jemalloc pages
+
+The host's bionic purge cannot reach the library's prefixed jemalloc.
+Expose a pressure-worker call that borrows only the already-open device,
+queues an idle pass via Metal2Vulkan 0043, then purges jemalloc independently.
+Report the two outcomes separately. The allocator binding is already locked
+through tikv-jemallocator.
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 899bcf7cc20b3e8c57fab2b60b756c0577329ad3..fee721c950489b79bc3a6b802f2ae58ca017faa1 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -408,6 +408,7 @@ dependencies = [
+  "reims-vgpu-graphics",
+  "reims-vgpu-vulkan",
+  "reims-vgpu-wireless",
++ "tikv-jemalloc-sys",
+  "tikv-jemallocator",
+  "windows-sys",
+ ]
+diff --git a/Cargo.toml b/Cargo.toml
+index bccb4d28e6e29c76bbc82410b4baba4c5297d17e..78a65051061c81c9fce25b70c3b02a624a9ada69 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -90,6 +90,7 @@ memchr = "2.8.3"
+ # The library's allocator on the targets that ship (reims-vgpu-c's global allocator): jemalloc,
+ # built from the crate's bundled source, with its symbols prefixed.
+ tikv-jemallocator = "0.7.0"
++tikv-jemalloc-sys = { version = "0.7.1", default-features = false }
+
+ # Architecture 17.4. reims-vgpu-vulkan's core module adds its stricter set in core.rs.
+ [workspace.lints.rust]
+diff --git a/crates/reims-vgpu-c/Cargo.toml b/crates/reims-vgpu-c/Cargo.toml
+index 3609082e5155b7f08ed4c1f8c7debeb13e8b3e12..e6c92b2b179d207288de1e628d5de369cb46782c 100644
+--- a/crates/reims-vgpu-c/Cargo.toml
++++ b/crates/reims-vgpu-c/Cargo.toml
+@@ -43,6 +43,11 @@ tikv-jemallocator.workspace = true
+ [target.'cfg(all(target_os = "android", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+ # Android loads libreims_vgpu.so dynamically; avoid initial-exec TLS slots.
+ tikv-jemallocator = { workspace = true, features = ["disable_initial_exec_tls"] }
++tikv-jemalloc-sys.workspace = true
++
++[target.'cfg(all(target_os = "linux", target_arch = "x86_64"))'.dev-dependencies]
++# Exercise the Android pressure export with the same prefixed allocator.
++tikv-jemalloc-sys.workspace = true
+
+ [target.'cfg(target_os = "macos")'.dependencies]
+ # `exception::catch` around every call of a host function (`ffi::host_call`, `ffi/catch/macos.rs`).
+diff --git a/crates/reims-vgpu-c/src/lib.rs b/crates/reims-vgpu-c/src/lib.rs
+index 859423416c0312a55454720ee459462b188d7bc4..636e66188e65baeae9edb9683daa77ea9b470bad 100644
+--- a/crates/reims-vgpu-c/src/lib.rs
++++ b/crates/reims-vgpu-c/src/lib.rs
+@@ -61,6 +61,43 @@ pub use status::RvgStatus;
+ #[global_allocator]
+ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
++/// Called on the host's memory-pressure worker. Bit 0 means a new idle pass was queued,
++/// bit 1 means jemalloc accepted the purge. Neither reports how many bytes were freed.
++#[cfg(any(
++    all(
++        target_os = "android",
++        any(target_arch = "aarch64", target_arch = "x86_64")
++    ),
++    all(test, target_os = "linux", target_arch = "x86_64")
++))]
++#[unsafe(no_mangle)]
++pub extern "C" fn rvg_android_reclaim_unused() -> u32 {
++    ffi::export(|| {
++        use std::ptr::null_mut;
++
++        let queued = reims_vgpu::singleton::request_idle_reclaim();
++        // Purge our allocator independently of the pool and bionic, with no GPU locks held.
++        // SAFETY: 4096 is jemalloc's MALLCTL_ARENAS_ALL. The purge command takes a
++        // NUL-terminated name and neither reads nor writes a value.
++        let result = unsafe {
++            tikv_jemalloc_sys::mallctl(
++                c"arena.4096.purge".as_ptr(),
++                null_mut(),
++                null_mut(),
++                null_mut(),
++                0,
++            )
++        };
++        u32::from(queued) | (u32::from(result == 0) << 1)
++    })
++}
++
++#[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
++#[test]
++fn pressure_purges_jemalloc_without_a_gpu() {
++    assert_eq!(rvg_android_reclaim_unused(), 2);
++}
++
+ /// The platform every handle is made on: the platform over metal2vulkan-runtime (architecture 2.2)
+ /// (`reims_vgpu::DefaultPlatform`).
+ #[cfg(not(test))]
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform.rs b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+index 3cd2121172fb32cbb9e4db739ba8856680c5df40..ee711c5546e4be7921db6b65469a88345d2dd43b 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform.rs
+@@ -328,6 +328,16 @@ impl RtPlatform {
+         }
+     }
+
++    /// Tries to queue an idle pass on the current device. Borrow the slot only for the
++    /// nonblocking request, so a concurrent open or teardown never waits on a new handle.
++    pub fn request_idle_reclaim(&self) -> bool {
++        let Some(slot) = self.device.try_lock() else {
++            return false;
++        };
++        !crate::exit_gate::closed()
++            && matches!(slot.as_ref(), Some(Ok(device)) if device.rt().request_idle_reclaim())
++    }
++
+     /// `MTLCreateSystemDefaultDevice()`: the process's one device ([`device`]'s docs), made at the
+     /// first ask; `None` where rt refuses to make it, counted at each ask under the kind of its
+     /// refusal, and logged at the first.
+@@ -652,6 +662,15 @@ mod tests {
+     use super::*;
+     use crate::core::platform::descriptor::TextureDescriptor;
+
++    #[test]
++    fn pressure_skips_an_unopened_or_busy_device_slot() {
++        let platform = RtPlatform::new();
++        assert!(!platform.request_idle_reclaim());
++        let slot = platform.device.lock();
++        assert!(slot.is_none());
++        assert!(!platform.request_idle_reclaim());
++    }
++
+     /// The platform installs the trace's clock at its start, so a run with the trace's file
+     /// writes events on rt as on the Vulkan platform: an event after the platform's start is a
+     /// line of the file, on the clock's time.
+diff --git a/crates/reims-vgpu/src/singleton.rs b/crates/reims-vgpu/src/singleton.rs
+index a61133ff744e16672c9db2ec4756ff6288b3f292..74896a5d2e38e470002d13711995cc362e3dcca4 100644
+--- a/crates/reims-vgpu/src/singleton.rs
++++ b/crates/reims-vgpu/src/singleton.rs
+@@ -22,6 +22,11 @@ pub(crate) fn made() -> Option<&'static Arc<RtPlatform>> {
+     PLATFORM.get()
+ }
+
++/// For host memory pressure, without initializing the platform or opening a device.
++pub fn request_idle_reclaim() -> bool {
++    made().is_some_and(|platform| platform.request_idle_reclaim())
++}
++
+ /// The process's platform (D17), made on first use: the panic hook first, the logger, then one
+ /// `RtPlatform`.
+ pub fn platform() -> Arc<RtPlatform> {

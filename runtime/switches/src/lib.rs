@@ -1209,6 +1209,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-turnip-uncompressed"),
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
     flag("ikernel-gpu-deadline-submit"),
+    flag("ikernel-gpu-wide-region"),
     flag("ikernel-scanout-ubwc"),
     flag("ikernel-jailbreak"),
     flag("ikernel-tweaks"),

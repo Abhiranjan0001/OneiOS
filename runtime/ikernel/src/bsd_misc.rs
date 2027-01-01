@@ -1181,7 +1181,7 @@ mod tests {
         assert!(fetch(p + 68, &mut id));
         assert_eq!(id, 1000);
         assert_eq!(pid_info(c.th), process);
-        crate::threads::clear_worker_voucher(port);
+        assert_eq!(port.restore_after_work(), port);
         assert_eq!(get(c.th), initial);
         assert_eq!(ipc::thread_voucher_persona_by_key(port.key), None);
         assert_eq!(crate::bsd::bsd(&mut c, B_bsdthread_ctl, &[0x100, 0, u32::MAX.into(), 2]), Sys::fail(d::ENOENT_));

@@ -177,6 +177,17 @@ measured 151 GL exports and an 8,819,328-byte two-bundle archive.
 
 <a id="the-storefront-signing-service-toolssapd"></a>
 
+### Compatibility libraries
+
+`oneios-tool build guest compat` builds five signed libraries,
+`liboneios-appleid.dylib`, `liboneios-activation.dylib`,
+`liboneios-location.dylib`, `liboneios-fairplay.dylib` and
+`liboneios-musicbridge.dylib`. The last observes Radio results in Music and has no
+player of its own. The guest build reuses the libraries from the SAPD build when
+enabled and packs them with the Metal bundle and camera plug-in into
+`kernel.kc.gpuaddon` and `.cdhashes`. The [release gate](../releases.md)
+recomputes all five CDHashes from the add-on.
+
 ### Storefront service
 
 `oneios-tool build guest sapd` builds the host service and verifies private assets

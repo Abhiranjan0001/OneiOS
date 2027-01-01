@@ -10,6 +10,19 @@ separately. Keep private logs, media and identifiers out of public reports.
 [Hardware bridges](#bridges-follow-project-treble--gsi-standards-where-a-hal-is-reachable) ·
 [Builds and updates](#builds-and-updates)
 
+## S24 Ultra playback and performance (PR #708)
+
+[PR #708](https://github.com/akshaynexus/OneiOS/pull/708) tracks the SM-S928B on iKernel, iOS 27.3 `24C69`.
+
+- [x] Confirm [native Radio and Library failures](guest-services.md#apple-music-subscription-lookup-on-the-s24-ultra)
+  separately from local speaker playback.
+- [x] Recover Video Filter and finish a Geekbench 7.1.0 Metal run with eight nonzero workloads. The score rose from 149 to 325.
+- [ ] Rerun all 11 workloads after the [GPU memory and writeback changes](gpu-paths.md#shared-region-pressure-and-writeback).
+  Check Photo Filter, Feature Matching and Path Tracer for zero throughput and recheck Fluid Simulation.
+- [ ] Measure single-core and multi-core performance after the
+  [worker changes](../runtime/ikernel/PORTING.md#dispatch-worker-reuse) under comparable thermal conditions.
+- [ ] Verify authorized Radio and Library playback with nonzero speaker output.
+
 ## Device reports
 
 These are regression checks from [December 2026 reports](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/TODO.md#after-01100-open-work-2026-12-19).

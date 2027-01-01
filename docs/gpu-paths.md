@@ -173,6 +173,43 @@ remains unproven.
 See [native surfaces, compilation and power](gpu-native.md) and
 [the original device notes](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/gpu-paths.md#native-ikernel-graphics) for supporting evidence.
 
+### Shared region, pressure and writeback
+
+On SM-S928B a Geekbench 7.1.0 Metal run exhausted a 40,239,104-byte allocation
+three times. Linux reported a global OOM kill of Geekbench on the retry while the
+GPU host was already purging bionic. The first run's log does not distinguish
+fragmentation from exhaustion.
+
+- The host picks the smallest free span in the shared Reims region that fits the
+  size and alignment. A refusal logs total free bytes, largest span and alignment.
+  Live buffers stay in place.
+- On the S24 Ultra with Turnip, KGSL and one iKernel display the host requests a
+  [sparse 2 GiB region](../runtime/ikernel-gpuhost/patches/reims-vgpu/README.md#sparse-region-for-single-display-ikernel).
+  It reserves no physical RAM. Grants beyond the original usable space are counted
+  against a fresh `MemAvailable` sample, keeping both the One UI reserve and 12%
+  free. An unavailable reading blocks extra grants.
+  `ikernel-gpu-wide-region=0` restores the 1 GiB layout on the next switch.
+- The PSI worker acts at or below `ram-session-reserve` (passed to both native
+  processes as `ONEIOS_RETURN_RESERVE_BYTES`) or below 12% available.
+  `rvg_android_reclaim_unused`, where present, requests an idle pool trim and
+  purges Reims' jemalloc heap. Bionic reclaim runs independently. A trim request
+  does not measure bytes freed.
+- The IOSurface memory file is registered with Reims so eligible pages can be
+  imported on demand. Without sealing Reims gets the mapping alone. A driver that
+  rejects the import still uses synchronized copies.
+- Android releases idle Vulkan allocations after three seconds when a memory class
+  holds over 64 MiB of spare capacity beyond its reserve. Allocations in use or
+  awaiting retirement stay.
+- Writeback compares eight bytes at a time and writes only changed bytes the other
+  side left untouched. Contiguous file mappings merge runs of at least 256 KiB on
+  the completion thread and up to three helpers before the baseline lock is
+  released. Potentially aliased mappings stay ordered. Compute dispatches merge
+  only the shader's writable slots. A host regression with a 4 KiB output cut
+  completion comparisons from 270,336 to 4,096 bytes.
+
+To verify, check the complete Metal result and the host and kernel logs for
+allocation refusals and OOM victims.
+
 ## Gunyah guest plug-in
 
 For iOS 27.3 `24C69` only the Gunyah guest kit carries this [hook set](../userland/metal/hooks/iPhone18,2-24C69.json).

@@ -98,6 +98,28 @@ Before December 21, 40 tests passed separately without feedback or unified layou
 and 142 on lavapipe and desktop GPUs (desktop fallback). The [subsequent replay](../../../../docs/port-handoff/gpu-patches.md#verification)
 passed 91 per run with eight userland patches then present. No S23 Ultra boot.
 
+## Idle memory under host pressure
+
+[0043](0043-request-an-idle-pass-without-waiting.patch) adds
+`Device::request_idle_reclaim()` for [Reims 0038](../reims-vgpu/README.md#android-memory-pressure).
+It tries the pool lock once and returns true only after queuing a new request
+on the existing block-maker thread. A closed device, stopped or busy pool,
+or pending request returns false. The pressure caller never waits for GPU work.
+
+The request uses the same idle pass as `Pool::free_idle_now`. The worker
+rechecks ownership and completion before freeing an allocation and keeps the
+usual reserves. Synchronous allocation retries still wait for their own pass.
+From the prepared Metal2Vulkan tree, run
+`cargo test -p metal2vulkan-runtime --lib pressure_requests_skip_busy_pending_and_stopped_pools`.
+
+### Release excess retired Vulkan allocations during continuous Android activity
+
+[Patch 0044](0044-android-age-excess-idle-allocations.patch)
+
+Android can release idle Vulkan allocations after three seconds when
+a memory class holds over 64 MiB of spare capacity beyond its reserve.
+Allocations still in use or awaiting retirement remain protected.
+
 ## Pinned source compatibility
 
 The complete runtime series applied to 2d78d33a on macOS, including separate

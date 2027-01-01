@@ -31,6 +31,9 @@ const SHORT_CLASS: &[u8] = b"FairPlayIOKit";
 const USER_CLIENT_CLASS: &[u8] = b"com_apple_driver_FairPlayIOKitUserClient";
 const AVP_CLASS: &[u8] = b"AvpFairPlayDriver";
 const AVP_USER_CLIENT_CLASS: &[u8] = b"AvpFairPlayUserClient";
+const KEYDELIVERY_CLASS: &[u8] = b"com_apple_driver_KeyDeliveryIOKit";
+const KEYDELIVERY_SHORT_CLASS: &[u8] = b"KeyDeliveryIOKit";
+const KEYDELIVERY_USER_CLIENT_CLASS: &[u8] = b"com_apple_driver_KeyDeliveryIOKitUserClient";
 
 const IDENTITY_MAGIC: u32 = 0x4f46_5031; // 'OFP1'
 const IDENTITY_VERSION: u32 = 1;
@@ -553,12 +556,46 @@ pub(super) fn publish(model: &[u8]) {
     nodes[parent].children.push(avp_index);
     nodes.push(avp);
 
+    // KeyDeliveryIOKit (looked up by lskdP7d / CoreLSKD for FairPlay Streaming key delivery):
+    // publish it alongside FairPlayIOKit and AvpFairPlayDriver so lskdP7d's startup service lookup
+    // finds a node and routes unhandled selectors through fairplay_relay to sapd's Unicorn runtime.
+    let Some(kd_id) = nodes.iter().map(|n| n.id).max().and_then(|top| top.checked_add(1)) else { return };
+    let mut kd = Node {
+        name: KEYDELIVERY_SHORT_CLASS.to_vec(),
+        cls: KEYDELIVERY_CLASS.to_vec(),
+        chain: chain(&[
+            KEYDELIVERY_CLASS,
+            KEYDELIVERY_SHORT_CLASS,
+            SHORT_CLASS,
+            b"IOService",
+            b"IORegistryEntry",
+            b"OSObject",
+        ]),
+        id: kd_id,
+        planes: 1,
+        parent: parent as c_int,
+        ..Default::default()
+    };
+    set_prop(&mut kd.props, b"IOClass", vstr(KEYDELIVERY_CLASS));
+    set_prop(&mut kd.props, b"CFBundleIdentifier", vstr(b"com.apple.driver.FairPlayIOKit"));
+    set_prop(&mut kd.props, b"IOMatchCategory", vstr(KEYDELIVERY_CLASS));
+    set_prop(&mut kd.props, b"IOProviderClass", vstr(b"IOResources"));
+    set_prop(&mut kd.props, b"IOUserClientClass", vstr(KEYDELIVERY_USER_CLIENT_CLASS));
+    set_prop(&mut kd.props, b"OneiOSFairPlayMode", vstr(b"software-device-identity"));
+    let kd_index = nodes.len() as c_int;
+    nodes[parent].children.push(kd_index);
+    nodes.push(kd);
+
     let root_kind = if store_keyed { c"device-identity root" } else { c"constant fallback root" };
     let model_ptr = if model_c[0] != 0 { model_c.as_ptr().cast::<c_char>() } else { c"unknown".as_ptr() };
     logf!("ikernel: oneios-fairplay: FairPlayIOKit started in software (%s, model=%s)", root_kind.as_ptr(), model_ptr);
     logf!(
         "ikernel: oneios-fairplay: AvpFairPlayDriver published (fairplayd.H2's AVP lookup, opens %s)",
         c"AvpFairPlayUserClient".as_ptr()
+    );
+    logf!(
+        "ikernel: oneios-fairplay: KeyDeliveryIOKit published (lskdP7d lookup, opens %s)",
+        c"com_apple_driver_KeyDeliveryIOKitUserClient".as_ptr()
     );
 }
 
@@ -650,6 +687,9 @@ fn word_u64(bytes: &mut &[u8]) -> Result<u64, i32> {
 fn dispatch_selector(dev: &DeviceState, selector: u32, input: &[u8], out_cap: usize) -> Result<Vec<u8>, i32> {
     if !dev.self_tested {
         return Err(kIOReturnUnsupported);
+    }
+    if selector == 1 && input.is_empty() && out_cap == STATUS_WORD_SIZE {
+        return Ok(1u32.to_le_bytes().to_vec());
     }
     if selector <= 5 {
         return Ok(Vec::new());
@@ -1232,8 +1272,8 @@ mod tests {
             assert!(!REGISTRY_READY.load(Ordering::Acquire));
         });
         assert!(REGISTRY_READY.load(Ordering::Acquire));
-        // com_apple_driver_FairPlayIOKit plus the AvpFairPlayDriver spelling fairplayd.H2 looks up.
-        assert_eq!(g_nodes().iter().filter(|n| handles(n)).count(), 2);
+        // com_apple_driver_FairPlayIOKit, AvpFairPlayDriver, and com_apple_driver_KeyDeliveryIOKit.
+        assert_eq!(g_nodes().iter().filter(|n| handles(n)).count(), 3);
         // SAFETY: the only builder has finished in this isolated process.
         let state = unsafe { *STATE.get() };
         assert_eq!(state.root, sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", b"volume\0", b"seed\0"]));
@@ -1278,21 +1318,37 @@ mod tests {
         let nodes = g_nodes();
         let main = nodes.iter().position(|n| n.cls == CLASS).expect("main service published");
         let avp = nodes.iter().position(|n| n.cls == AVP_CLASS).expect("AvpFairPlayDriver published");
+        let kd = nodes.iter().position(|n| n.cls == KEYDELIVERY_CLASS).expect("KeyDeliveryIOKit published");
 
         // iOS 27.3 fairplayd.H2's startup lookup: exactly the Avp node answers it.
         assert!(matches(avp as i32, &provider(AVP_CLASS)));
         assert!(!matches(main as i32, &provider(AVP_CLASS)));
+        assert!(!matches(kd as i32, &provider(AVP_CLASS)));
 
-        // The com_apple spelling keeps matching only the main service, FairPlayIOKit both.
+        // lskdP7d's KeyDeliveryIOKit lookup: exactly the KeyDelivery node answers it.
+        assert!(matches(kd as i32, &provider(KEYDELIVERY_CLASS)));
+        assert!(matches(kd as i32, &provider(KEYDELIVERY_SHORT_CLASS)));
+        assert!(!matches(main as i32, &provider(KEYDELIVERY_CLASS)));
+        assert!(!matches(avp as i32, &provider(KEYDELIVERY_CLASS)));
+
+        // The com_apple spelling keeps matching only the main service, FairPlayIOKit all three.
         assert!(matches(main as i32, &provider(CLASS)));
         assert!(!matches(avp as i32, &provider(CLASS)));
+        assert!(!matches(kd as i32, &provider(CLASS)));
         assert!(matches(main as i32, &provider(SHORT_CLASS)));
         assert!(matches(avp as i32, &provider(SHORT_CLASS)));
+        assert!(matches(kd as i32, &provider(SHORT_CLASS)));
 
-        // The Avp node shares the selector dispatch and the identity state, and names its user client.
+        // The Avp and KeyDelivery nodes share the selector dispatch and identity state.
         assert!(handles(&nodes[avp]));
         assert_eq!(nodes[avp].name, AVP_CLASS);
         assert_eq!(nodes[avp].props.get(b"IOUserClientClass").map(|v| v.s.as_slice()), Some(AVP_USER_CLIENT_CLASS));
+        assert!(handles(&nodes[kd]));
+        assert_eq!(nodes[kd].name, KEYDELIVERY_SHORT_CLASS);
+        assert_eq!(
+            nodes[kd].props.get(b"IOUserClientClass").map(|v| v.s.as_slice()),
+            Some(KEYDELIVERY_USER_CLIENT_CLASS)
+        );
         // SAFETY: the builder finished in this isolated process.
         let state = unsafe { *STATE.get() };
         assert!(state.self_tested);
