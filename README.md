@@ -1,10 +1,31 @@
 # OneiOS
 
-OneiOS runs iOS alongside Android on rooted ARM64 phones. The reference device is
-the Galaxy S24 Ultra (`SM-S928B`, Snapdragon 8 Gen 3). A standard installation keeps
-the Android kernel and stores iOS under `/data/local/tmp/oneios`.
+> [!WARNING]
+> Some Apple ID and iCloud sign-ins work, but FairPlay services such as Apple Music playback do not work yet.
 
-[Check your model](#devices) · [First installation](#using-a-release-on-device) ·
+[![Join the OneiOS Discord](https://img.shields.io/badge/Discord-Join%20community-5865F2?style=flat-square&logo=discord&logoColor=white)](https://discord.gg/wpWrNSDP7v)
+[![CI status on main](https://img.shields.io/github/actions/workflow/status/akshaynexus/OneiOS/release.yml?branch=main&event=push&label=CI&style=flat-square&logo=githubactions&logoColor=white)](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml?query=branch%3Amain+event%3Apush)
+[![Latest release](https://img.shields.io/github/v/release/akshaynexus/OneiOS?label=Release&style=flat-square&logo=github&color=007AFF)](https://github.com/akshaynexus/OneiOS/releases/latest)
+[![Total release downloads](https://img.shields.io/github/downloads/akshaynexus/OneiOS/total?label=Downloads&style=flat-square&color=0D9488)](https://github.com/akshaynexus/OneiOS/releases)
+[![GitHub stars](https://img.shields.io/github/stars/akshaynexus/OneiOS?label=Stars&style=flat-square&color=D97706)](https://github.com/akshaynexus/OneiOS/stargazers)
+[![Contributors](https://img.shields.io/github/contributors/akshaynexus/OneiOS?label=Contributors&style=flat-square&color=7957D5)](https://github.com/akshaynexus/OneiOS/graphs/contributors)
+
+Run **iOS** alongside Android on rooted ARM64 phones. The primary test device is the
+**Samsung Galaxy S24 Ultra** (`SM-S928B`, Snapdragon 8 Gen 3). Other phones have different
+levels of support; check the [device list](#devices) for your exact model and iOS version.
+A standard installation keeps the Android kernel and stores iOS under `/data/local/tmp/oneios`.
+
+![Device](https://img.shields.io/badge/Primary-Galaxy%20S24%20Ultra%20%7C%20SM8650-555555?style=flat-square)
+![iOS](https://img.shields.io/badge/iOS-27.3%20%2F%2027.2.1%20%2F%2027.0.1-007AFF?style=flat-square&logo=apple&logoColor=white)
+![Runtime](https://img.shields.io/badge/Runtime-Rust%20%2B%20iKernel%20%2F%20XNU-DEA584?style=flat-square&logo=rust&logoColor=white)
+[![Tracker](https://img.shields.io/badge/Status-iOSOnAnd%20Tracker-2EA44F?style=flat-square)](https://hackios.appaiproxy.com/device/s24-ultra)
+[![License](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](LICENSE)
+
+[What works](#what-works) · [Devices](#devices) · [Install and build](#install-and-build) ·
+[Desktop GUI](#desktop-gui-optional) · [Known issues](#known-issues) ·
+[Repository layout](#repository-layout) · [Credits](#credits) · [License](#license)
+
+[First installation](#using-a-release-on-device) ·
 [Boot an existing installation](docs/build/phone.md#boot-an-installed-system) ·
 [Build from source](#building-from-source) · [Documentation](docs/README.md) ·
 [Community](https://discord.gg/wpWrNSDP7v)
@@ -12,6 +33,8 @@ the Android kernel and stores iOS under `/data/local/tmp/oneios`.
 **Return to One UI** from hosted XNU or iKernel by holding both volume keys for
 three seconds. Check that Android responds. If it does not, follow the
 [recovery guide](oneos/recovery.md). Gunyah has a separate return path.
+
+---
 
 ## How it works
 
@@ -24,8 +47,13 @@ runtime, image and settings. Keep the existing engine for a normal boot.
 | [Hosted XNU](docs/booter.md) | Runs XNU in the Rust `xnuhost` process. Used for the iOS 16.5 image, an explicit hosted selection or a runtime without iKernel. |
 | [Gunyah VM](oneos/startup.md#4c-gunyah-readiness) | Experimental, explicit selection only. A base S25 has a boot report. Locked SM8650 firmware is blocked. The volume chord takes 1.5 seconds and the packaged default returns by reboot. |
 
-See [runtime settings](docs/switches.md), [graphics](docs/gpu.md) and the separate
-[macOS experiment](docs/macos-ikernel.md).
+[Architecture](docs/architecture.md) · [Native iKernel runtime](docs/native-runtime.md) ·
+[Runtime switches and boot-args](docs/switches.md) · [GPU stack](docs/gpu.md) ·
+[macOS experiment](docs/macos-ikernel.md) ·
+[S24 Ultra firmware facts](docs/s24u-firmware-mining.md) ·
+[S Pen as Apple Pencil demo](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/)
+
+---
 
 ## What works
 
@@ -57,9 +85,10 @@ The [Settings updater](docs/native-runtime.md#native-iphone-software-update) sti
 fails the installed-system check. For 27.2.1 see [migration evidence](docs/migration-24b156-2026-12-04.md#s24-ultra-upgrade-result)
 and [app recovery](docs/building.md#system-apps-after-an-ios-upgrade).
 
-[Hardware bridges](docs/hardware.md) · [S24 Ultra firmware](docs/s24u-firmware-mining.md) ·
-[S Pen demonstration](https://www.reddit.com/r/hackios/comments/1y7j0oz/s_pen_emulated_as_apple_pencil_on_ios_27/) ·
-[Release history](docs/releases.md)
+[Hardware bridge details](docs/hardware.md) · [Release history](docs/releases.md) ·
+[Kernel patch series](kernel/patches/oneios-hosted/README.md)
+
+---
 
 ## Devices
 
@@ -100,7 +129,9 @@ runtime, root, DRM takeover and iKernel with hardware Metal. **GPU not supported
 or `ONEIOS_GPU_UNSUPPORTED` means [graphics initialization failed](docs/gpu.md#automatic-profile-graphics).
 For Mali, check [#549](https://github.com/akshaynexus/OneiOS/issues/549).
 After returning to Android, use [Report a device test](CONTRIBUTING.md#report-a-device-test).
-To add a profile, follow the [porting guide](docs/porting.md).
+
+> **Porting another phone?** Start with the [device porting guide](docs/porting.md): collect a
+> hardware baseline, add a hosted profile, and verify it before opening a PR.
 
 <details>
 <summary>Detailed tracker results and port credits</summary>
@@ -127,6 +158,8 @@ Device photos © Samsung Electronics ([Samsung](https://www.samsung.com/us/smart
 Samsung Newsroom), used for identification. Galaxy A56 photo by
 [Captainmorlypogi1959 via Wikimedia Commons](https://commons.wikimedia.org/wiki/File:Samsung_Galaxy_A56_5G_2025_(cropped).jpg)
 (CC BY-SA 4.0).
+
+---
 
 ## Install and build
 
@@ -185,6 +218,8 @@ running an installation or update. Start it with
 The interface uses [Rune](https://github.com/anomalyco/rune) and adapts
 [OpenCode Desktop](https://github.com/anomalyco/opencode-rune) (MIT).
 
+---
+
 ## Known issues
 
 | Area | What to check |
@@ -197,18 +232,32 @@ The interface uses [Rune](https://github.com/anomalyco/rune) and adapts
 | [Software face unlock](docs/native-storage.md#native-iphone-passcode-state) | No TrueDepth or verified liveness. Hardware Face ID, Wallet and Apple Pay remain unsupported. |
 | [A56 graphics](docs/a56.md#remaining-checks) | Check the [AMFI and black-screen report](https://github.com/akshaynexus/OneiOS/issues/98) before filing another issue. |
 
+---
+
 ## Repository layout
 
-| Area | Start here |
+| Path | Contents |
 | --- | --- |
-| Host and guest | [Runtime](runtime/RUST.md), [kernel](kernel/README.md), [hosted patches](kernel/patches/oneios-hosted/README.md), [drivers](drivers/README.md), [userland](docs/userland.md) |
-| Devices and packaging | [Profiles](profiles), [CLI](tools/oneios-tool/README.md), [Android manager](app), [session ABI](oneos/interface.md) |
-| Maintenance | [Documentation](docs/README.md), [CI](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml), [tracker sync](scripts/tracker/sync-readme.sh) |
+| [`runtime/`](runtime) | Rust `xnuhost` runner, loader, iKernel, display helper, hardware bridges and packaging ([runtime/RUST.md](runtime/RUST.md)) |
+| [`kernel/`](kernel/README.md) | Hosted XNU build, [`oneios-hosted` patch series](kernel/patches/oneios-hosted/README.md), device profiles and `kernel.kc` prelink |
+| [`drivers/`](drivers/README.md) | iOS-side kernel drivers for the host bridges |
+| [`userland/`](userland) | iOS root and Data tweaks, guest helpers, Metal and camera plug-ins ([guide](docs/userland.md)) |
+| [`tools/`](tools) | [`oneios-tool`](tools/oneios-tool/README.md) Rust CLI, [`oneios-gui`](tools/oneios-gui/README.md) desktop app and hardware probes |
+| [`profiles/`](profiles) | Pinned IPSW manifests and per-device host profiles (`host-*.toml`) |
+| [`scripts/`](scripts) | Fetch, setup and release scripts, and [tracker sync](scripts/tracker/sync-readme.sh) |
+| [`oneos/`](oneos) and [`app/`](app) | [Session ABI](oneos/interface.md) and the Android manager submodule |
+| [`docs/`](docs/README.md) | Architecture, build guide, hardware, GPU stack, switches, device ports and fork backports |
+
+[CI](https://github.com/akshaynexus/OneiOS/actions/workflows/release.yml)
+
+---
 
 ## Contributing and project rules
 
 See [contributing](CONTRIBUTING.md), [project standards](CLAUDE.md),
 [fork backports](docs/fork-backport.md) and [contributors](https://github.com/akshaynexus/OneiOS/graphs/contributors).
+
+---
 
 ## Credits
 
@@ -238,6 +287,8 @@ See [contributing](CONTRIBUTING.md), [project standards](CLAUDE.md),
 | [orumanayurpanjayat-ux/OneiOS](https://github.com/orumanayurpanjayat-ux/OneiOS) | leusernamealadeen, orumanayurpanjayat-ux | Native refresh-rate takeover, Adreno shader fix switch, CI kernel fallback, and Bash 3.2 Metal build fixes |
 
 [Individual contributions](CREDITS.md) · [Upstream pins and licenses](docs/references.md)
+
+---
 
 ## License
 
