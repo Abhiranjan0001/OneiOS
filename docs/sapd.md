@@ -283,6 +283,13 @@ binary whose SHA-256 the daemon reported as verified when its own signature chec
 role is new (`kOneiOSAppleIDRoleInstall`), so the shim does nothing else in that process. When the daemon
 has no credential or authorization yet, the hooks leave the old path unchanged.
 
+The SINFs a purchase answers with (`songList`, the package's `sinf`/`sinfs`) are kept in memory and written to
+`/private/var/oneios/fairplay/sinf/oneios-fairplay-sinf-ITEM.bin`, which survives a reboot. They used to go to
+`/private/var/tmp`, which iOS empties at every boot (`dirs_cleaner`). A download that `appstored` resumed after a
+reboot then had no SINF: `oneios-fairplayd` logged `decrypt: SINF manifest source is missing` and the App Store
+installed the encrypted binary, which the loader refuses (`FairPlay-encrypted (cryptid=1)`, exit 127; HITMAN World
+of Assassination on the Tab S9, 2027-01-01). A SINF in the old folder is still read.
+
 On native iKernel, `fpdec` (`oneios-anisetted`, `RW_FPDEC_BACKEND_AUTO`) registers per-page keys through the
 emulated `/dev/oneios_fp` ioctls (`runtime/ikernel/src/fairplay_keys.rs`, matching
 `FairPlayPagerCore.h`), and the loader decrypts a `cryptid=1` Mach-O in RAM when a registered key set matches
@@ -766,7 +773,10 @@ the remaining hooks of the same activator from being installed, and the activato
     viewer refused it with `Legacy web view not allowed`, for the same missing bag rule. `+[AMSOpenURL openStandardURL:]`
     now sends the page to that viewer through the App Store's own `action=account` link, and `-[AMSURLParser typeForURL:]`
     answers 1, the type the viewer accepts (`oneios_store_review_activate`). A `,13`
-    storefront (and Configurator's `,34`) is turned back into iOS's `,29` as `,32` already was. The change of client and
+    storefront (and Configurator's `,34`) is turned back into iOS's own platform as `,32` already was: `,29` on an
+    iPhone, `,30` on an iPad (`oneios_store_native_platform_c`, from `uname()`'s machine). With `,29` on the Tab S9's
+    `iPad17,3`, the account's storefront swapped between `,29` and the iPad's `,30` about 100 times a minute, and each
+    swap made the App Store drop its bag and reload (2027-01-01). The change of client and
     these two hooks are phone-booted (SM-S918B, iOS 27.3 `24C69`, 2026-12-31: the page opens). Next then failed with
     "We've run into a problem": the page signs each step with `-[SUScriptFairPlayContext signData:]`, which had no
     session, as the bag has no `account-flow-url-patterns` either. When iOS gives no signature, that method now returns

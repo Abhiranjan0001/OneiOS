@@ -146,6 +146,9 @@ void cache_sinf(unsigned long long itemId, NSString *bid, NSData *sinf) {
   if (itemId > 0) {
     char path[256] = "";
     if (oneios_fairplay_sinf_cache_path_c(path, sizeof path, itemId)) {
+      // The folder survives reboots; make it (and its fairplay parent) when this is the first SINF.
+      (void)mkdir("/private/var/oneios/fairplay", 0700);
+      (void)mkdir(ONEIOS_FAIRPLAY_SINF_CACHE_DIR, 0700);
       int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
       if (fd >= 0) {
         ssize_t ignored = write(fd, sinf.bytes, sinf.length);
@@ -170,6 +173,10 @@ NSData *load_sinf(unsigned long long itemId, NSString *bid) {
   if (itemId > 0) {
     char path[256] = "";
     if (oneios_fairplay_sinf_cache_path_c(path, sizeof path, itemId)) {
+      NSData *disk = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
+      if (disk.length > 0) return disk;
+    }
+    if (oneios_fairplay_sinf_legacy_cache_path_c(path, sizeof path, itemId)) {
       NSData *disk = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:path]];
       if (disk.length > 0) return disk;
     }

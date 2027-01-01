@@ -1071,6 +1071,17 @@ static inline const char *oneios_store_mac_platform_c(const char *storefront)
     return NULL;
 }
 
+/*
+ * The storefront platform an iOS device of this model uses: ",30" on an iPad, ",29" on an iPhone (and anything
+ * else). A Mac or Configurator storefront is turned into this one. On the Tab S9's iPad17,3 the App Store's own
+ * bag requests carry ",30"; turning ",34" into the iPhone's ",29" made the two writers swap the account's storefront
+ * about 100 times a minute, and each swap dropped the App Store's bag and reloaded its pages (2027-01-01).
+ */
+static inline const char *oneios_store_native_platform_c(const char *machine)
+{
+    return (machine && !strncmp(machine, "iPad", 4)) ? ",30" : ",29";
+}
+
 /* OS version triple for the externalVersionId compatibility search (redfin's os_ver_t). */
 typedef struct {
     long major;
@@ -1177,7 +1188,11 @@ static inline int oneios_store_should_auto_download_stdq_c(int is_iap, int statu
 #define ONEIOS_FAIRPLAY_ASSET_STATUS_PATH "/v1/fairplay/asset/status"
 #define ONEIOS_FAIRPLAY_ASSET_REMOVE_PATH "/v1/fairplay/asset/remove"
 #define ONEIOS_FAIRPLAY_VERIFIED_PATH "/v1/fairplay/verified"
-#define ONEIOS_FAIRPLAY_SINF_CACHE_DIR "/private/var/tmp"
+/* The store SINFs a download needs, kept across reboots: iOS empties /private/var/tmp at boot (dirs_cleaner), and a
+ * download appstored resumes after a reboot then found no SINF, so fairplayd could not decrypt it and the App Store
+ * installed the encrypted binary (HITMAN, Tab S9, 2027-01-01). The old folder is still read. */
+#define ONEIOS_FAIRPLAY_SINF_CACHE_DIR "/private/var/oneios/fairplay/sinf"
+#define ONEIOS_FAIRPLAY_SINF_LEGACY_CACHE_DIR "/private/var/tmp"
 
 /* Loopback hosts the daemon-served package URLs use (iauth: 127.0.0.1, localhost, ::1). */
 static inline int oneios_fairplay_is_loopback_host_c(const char *host)
@@ -1398,6 +1413,16 @@ static inline int oneios_fairplay_sinf_cache_path_c(char *out, size_t cap, unsig
     if (!out || cap == 0 || item_id == 0)
         return 0;
     const int n = snprintf(out, cap, "%s/oneios-fairplay-sinf-%llu.bin", ONEIOS_FAIRPLAY_SINF_CACHE_DIR, item_id);
+    return n > 0 && (size_t)n < cap;
+}
+
+/* Where a SINF cached before the move to ONEIOS_FAIRPLAY_SINF_CACHE_DIR was written. */
+static inline int oneios_fairplay_sinf_legacy_cache_path_c(char *out, size_t cap, unsigned long long item_id)
+{
+    if (!out || cap == 0 || item_id == 0)
+        return 0;
+    const int n =
+        snprintf(out, cap, "%s/oneios-fairplay-sinf-%llu.bin", ONEIOS_FAIRPLAY_SINF_LEGACY_CACHE_DIR, item_id);
     return n > 0 && (size_t)n < cap;
 }
 

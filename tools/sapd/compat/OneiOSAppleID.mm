@@ -12,7 +12,8 @@
 //   - store role (appstored/itunesstored/AppStore/amsaccountsd/accountsd, from ios-redfin):
 //     SSV FairPlay SAP signing to OneiOS's loopback sapd (http://127.0.0.1:8099/sign, env
 //     ONEIOS_SAPD_URL), one consistent store User-Agent (env ONEIOS_STORE_UA), storefront
-//     suffix normalization (,13 and ,32 -> ,29) on ACAccount and *.itunes.apple.com response headers,
+//     suffix normalization (,13, ,32 and ,34 -> ,29, or ,30 on an iPad) on ACAccount and
+//     *.itunes.apple.com response headers,
 //     and the APSR reverse-push disable; the STDRDL/STDQ purchase-download path lands behind
 //     ONEIOS_STORE_DOWNLOAD=0 disables the STDQ/STDRDL store download path (default on).
 // Apple-side contracts identified by oosexgang/hakios-xnu-kernel.
@@ -53,6 +54,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <time.h>
 #include <unistd.h>
 #include <zlib.h>
@@ -974,8 +976,16 @@ static NSString *oneios_store_normalized_storefront(NSString *storefront)
     const char *platform = oneios_store_mac_platform_c(text);
     if (!platform)
         return storefront;
+    /* The device's own platform (",30" on an iPad), read once: uname() needs no Objective-C class. */
+    static NSString *native = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        struct utsname name;
+        const char *machine = uname(&name) == 0 ? name.machine : NULL;
+        native = [NSString stringWithUTF8String:oneios_store_native_platform_c(machine)];
+    });
     /* Everything up to the platform is ASCII, so its byte offset is its character offset. */
-    NSString *fixed = [storefront stringByReplacingCharactersInRange:NSMakeRange(platform - text, 3) withString:@",29"];
+    NSString *fixed = [storefront stringByReplacingCharactersInRange:NSMakeRange(platform - text, 3) withString:native];
     os_log(OS_LOG_DEFAULT, "OneiOSAppleID: normalized storefront %{public}@ -> %{public}@", storefront, fixed);
     return fixed;
 }
@@ -2699,7 +2709,7 @@ static id oneios_ns_download_task_comp(id self, SEL selector, id request, id com
     return original(self, selector, oneios_align_session_request_headers(request), completionHandler);
 }
 
-/* --- Storefront suffix normalization (,13, ,32 and ,34 -> ,29) --- */
+/* --- Storefront suffix normalization (,13, ,32 and ,34 -> ,29, or ,30 on an iPad) --- */
 static void oneios_ac_set_storefront(id self, SEL selector, id storefront)
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id)>(oneios_original_ac_set_storefront);
@@ -5543,8 +5553,8 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_store_review_activate(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(store-review): %{public}@", error);
-            /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29): kills the storefront ping-pong
-             *    bag-invalidation loop after MZAuth. */
+            /* 3. Storefront normalization (,13, ,32 and ,34 -> ,29, or ,30 on an iPad): kills the storefront
+             *    ping-pong bag-invalidation loop after MZAuth. */
             error = nil;
             if (!oneios_appleid_activate_storefront(objc_getClass("ACAccount"), objc_getClass("NSHTTPURLResponse"),
                                                     &error))

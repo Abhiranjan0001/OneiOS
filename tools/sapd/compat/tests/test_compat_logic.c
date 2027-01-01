@@ -364,8 +364,13 @@ static void test_fairplay_helpers(void)
     assert(!strcmp(buf, "b:com.example.app"));
     assert(oneios_fairplay_cache_key_bundle_c(buf, sizeof buf, "") == 0);
     assert(oneios_fairplay_sinf_cache_path_c(buf, sizeof buf, 12345) == 1);
-    assert(!strcmp(buf, "/private/var/tmp/oneios-fairplay-sinf-12345.bin"));
+    // Kept across reboots: iOS empties /private/var/tmp at boot, and a resumed download then had no SINF.
+    assert(!strcmp(buf, "/private/var/oneios/fairplay/sinf/oneios-fairplay-sinf-12345.bin"));
     assert(oneios_fairplay_sinf_cache_path_c(buf, sizeof buf, 0) == 0);
+    // A SINF cached before the move is still found where it was written.
+    assert(oneios_fairplay_sinf_legacy_cache_path_c(buf, sizeof buf, 12345) == 1);
+    assert(!strcmp(buf, "/private/var/tmp/oneios-fairplay-sinf-12345.bin"));
+    assert(oneios_fairplay_sinf_legacy_cache_path_c(buf, sizeof buf, 0) == 0);
 }
 
 static void test_anisette_provider_procs(void)
@@ -876,6 +881,11 @@ static void test_storefront_normalization(void)
     assert(!oneios_store_mac_platform_c("143441,130"));
     assert(!oneios_store_mac_platform_c("143441"));
     assert(!oneios_store_mac_platform_c(NULL));
+    // It becomes the device's own platform: an iPad's ,30 (what the Tab S9's bag requests carry), else ,29.
+    assert(!strcmp(oneios_store_native_platform_c("iPad17,3"), ",30"));
+    assert(!strcmp(oneios_store_native_platform_c("iPhone18,2"), ",29"));
+    assert(!strcmp(oneios_store_native_platform_c(""), ",29"));
+    assert(!strcmp(oneios_store_native_platform_c(NULL), ",29"));
 }
 
 static void test_os_version_helpers(void)
