@@ -114,7 +114,7 @@ void hook_session_headers(id self, SEL _cmd, id session, NSURLSessionTask *task,
       oneios_signin_note([NSString
           stringWithFormat:@"iCloud token exchange: iOS's own serial %d, replaced %d", own != nil,
                            own && serial && ![own isEqual:serial]]);
-    done(retry, identity ? oneios_identity_aligned_fields(headers, identity, required_keys(NO)) : headers);
+    done(retry, identity ? oneios_identity_aligned_fields(headers, identity, required_keys(login)) : headers);
   });
 }
 
