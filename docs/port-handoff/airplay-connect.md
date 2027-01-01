@@ -1,82 +1,56 @@
 # Native AirPlay connections after discovery
 
-S24 Ultra, 24B156, 2026-12-14, [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
-The owner saw both receivers in Boot 39 and “Unable to Connect” for each.
-[Hosted XNU](airplay-main.md) reached TV playback with its own BSD stack.
-Boot 40 ran the native networking changes below. The guest found both receivers
-over Bonjour. Connection, pairing and sustained playback require separate checks.
+On S24 Ultra 24B156 both [Boot 39](airplay-resolver.md) receivers
+reported “Unable to Connect”. [Recovered logs](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/airplay-connect.md#evidence)
+show two IPv6 port 7000 attempts. CoreUtils reported
+`SocketGetInterfaceInfo interface not found` then `-6727`
+(`kNotFoundErr`). Enumeration exposed only link-local IPv6.
 
-## Evidence
+Earlier Network.framework records showed “Protocol not available”
+for `TCP_CONNECTION_INFO` and `IP_DONTFRAG`. Host tests reproduced
+Darwin 42 for both and 45 before a loopback connection with initial
+vectors. The [earlier iDroid source](https://github.com/tiann/iDroid/blob/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/kernel/bsd_net.cpp#L1508-L1549)
+also rejected vectors. These errors cannot be attributed to specific
+receiver attempts.
 
-In `out/session-logs/2026-12-14/boot39/airplay-failed.log`, lines 404–406 show the
-lease and multicast routes, line 770 shows `airplayd`, and lines 905–974 show
-short AirPlay traffic registrations and clears. These records do not establish
-a TCP handshake, a receiver response or the cause of the picker error.
+## Native socket contract
 
-The later native log recovery captured two IPv6 connections to port 7000.
-At guest times 13:41:02 and 13:41:10, CoreUtils reported
-`SocketGetInterfaceInfo interface not found` for the local socket address.
-The connection handler then returned `-6727` (`kNotFoundErr`). The old
-interface list included a link-local IPv6 address and omitted the selected
-interface's other assigned IPv6 addresses.
+- [Wi-Fi enumeration](../../runtime/ikernel/src/bsd_if.rs) includes
+  scoped link-local, stable and temporary IPv6 unicast addresses and
+  masks for the selected interface. Keep allocations off the packet
+  path. IPv6 address and mask ioctls expose link-local. Translate the
+  embedded Darwin zone, rejecting conflicting explicit zones.
+- Leave final `local` labels to [stock mDNSResponder](airplay-resolver.md).
+  Unscoped local-subnet IPv4 and mapped IPv4 can use en0 with cellular
+  primary. Honor explicit scopes and [NECP policy](boot42-quic.md).
+- [`connectx`](../../runtime/ikernel/src/bsd_net.rs) validates source,
+  destination and vectors before binding. Reuse verified bindings.
+  A failed scope cannot switch uplinks. On synchronous success send
+  once and report accepted bytes. On EINPROGRESS report zero and
+  leave writing to the caller. No Fast Open or deferred replay.
+- `TCP_CONNECTION_INFO` has a 112-byte public Darwin arm64 layout.
+  `TCP_INFO` is private. `TCP_NOPUSH` uses Linux corking, `IP_DONTFRAG`
+  selects path MTU discovery and `IPV6_DONTFRAG` passes through.
 
-The decoded archive in `ios-fail/fmt.jsonl` shows Network.framework reporting
-“Protocol not available” for `TCP_CONNECTION_INFO` (101770, 108960) and
-`IP_DONTFRAG` (104718). Those records are dated December 13. They establish
-client use of the options, without tying either failure to these two attempts.
-Host tests reproduced Darwin error 42 for both. The
-[pinned iDroid implementation](https://github.com/tiann/iDroid/blob/3bf37771725bf09e4e95c1e4a2e5e5575ac6e889/kernel/bsd_net.cpp#L1508-L1549)
-also rejects initial vectors in `connectx`. Native returned error 45 before
-contacting the loopback test server.
+[Earlier code](https://github.com/akshaynexus/OneiOS/commit/6fc91bac)
+counted every index above 1 as Wi-Fi, then [reported 2](https://github.com/akshaynexus/OneiOS/commit/8f6154f2)
+for all non-loopback TCP connections. [The fix](https://github.com/akshaynexus/OneiOS/commit/36f83a85)
+uses `connected_out_if` for `TCP_INFO.last_outif` and `IP_OUT_IF`.
+`SIOCGCONNINFO64` shares the connected tuple lookup. Use source IPv4 (including mapped), IPv6 scope,
+binding or primary route. Listeners have no connected path.
+[`translate_tcp_info`](../../runtime/ikernel/src/carplay.rs) counts
+Wi-Fi only for en0 (4) and awdl0 (6), preserving totals on lo0 (1)
+and pdp_ip0 (5). This is a snapshot without packet history.
 
-## Changes
+## Verification
 
-- **Wi-Fi addresses.** Darwin interface enumeration now includes the selected
-  Wi-Fi interface's stable and temporary IPv6 unicast addresses with their masks.
-  It keeps the scoped link-local address, excludes other interfaces, and leaves
-  the hot packet path free of address-list allocation. A regression test for
-  both route-list formats failed with one address before the fix and passed
-  with all four expected addresses afterwards. The phone had two Wi-Fi
-  unicast IPv6 addresses during Boot 40.
+[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) passed 281 native tests in parallel and serial, plus Android
+target checks. Both route-list fixtures went from one to all four
+expected addresses. Boot 40 exposed two Wi-Fi unicast IPv6 addresses
+and found both receivers via Bonjour.
 
-- **Resolution.** The unicast `resolve4` sysctl returns zero addresses for a
-  final `local` label, case insensitive with an optional trailing dot, before
-  invoking Android or configured resolvers. Stock mDNSResponder remains
-  responsible for multicast lookups. The sysctl cannot resolve these names
-  for a guest helper that only uses unicast.
-- **Routing.** An unscoped NECP remote IPv4 or mapped IPv4 endpoint on the
-  connected Wi-Fi subnet follows `en0` even with a cellular default. The live
-  mask and lease determine the match. IPv6 address and mask ioctls expose the
-  link-local address from the interface list. Socket translation removes the
-  embedded Darwin zone and maps it to a Linux interface, rejecting conflicting
-  explicit zones. `SIOCGCONNINFO64` shares the tuple lookup used by
-  [TCP_INFO and IP_OUT_IF](https://github.com/akshaynexus/OneiOS/commit/36f83a85).
-- **Connections.** `connectx` validates the source, destination and vector
-  descriptors before binding. A repeated scope can reuse a verified binding.
-  A failed scope cannot silently switch uplinks. On synchronous success the
-  socket sends once and reports the accepted byte count. On `EINPROGRESS`
-  it reports zero bytes and the caller retains the write. This uses a normal
-  handshake without Fast Open or deferred replay.
-- **Options.** Public `TCP_CONNECTION_INFO` uses the 112-byte Darwin arm64
-  layout and Linux TCP statistics. Private `TCP_INFO` retains its separate layout.
-  `TCP_NOPUSH` maps to Linux corking. `IP_DONTFRAG` translates a boolean to
-  Linux path MTU discovery modes and `IPV6_DONTFRAG` passes through.
-  Listener admission, authentication and pairing rules are unchanged.
-
-## Verification and staging
-
-In `runtime/ikernel`, `cargo fmt --all --check`, `cargo test --locked --offline`
-and `cargo test --locked --offline -- --test-threads=1` passed (281 tests each).
-`cargo check --locked --offline --target aarch64-linux-android` passed. The
-additional `cargo clippy --locked --offline --all-targets` check stops on the
-existing raw argv dereference in `src/main.rs` at line 165.
-
-From the repository root, `oneios-tool build ikernel rust --out out/airplay-connect`
-built a static Android arm64 executable. Stage `out/airplay-connect/bin/ikernel`
-in the matching runtime with iOS stopped. This socket change requires no root
-refresh. Guest resolver and service updates have separate staging requirements.
-
-On a fresh phone boot verify scoped target resolution and a connection on
-`en0`, complete normal pairing and check audio and [moving video](airplay-codec.md)
-on the receivers. Stop and reconnect, then return to One UI. Keep receiver
-addresses, names, pairing material and raw logs private.
+Run `bash runtime/ikernel/test-host.sh airplay`. For an authorized
+socket-only update run `oneios-tool build ikernel rust` and follow the
+[stopped-root iKernel procedure](../build/v54.md#update-a-stopped-native-v54-root).
+No root refresh is needed. Verify en0 connection and
+[receiver behavior](airplay-main.md#receiver-checks) separately.

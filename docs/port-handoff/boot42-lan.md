@@ -1,170 +1,92 @@
-# Local PC-to-phone Wi-Fi download
+# Measure local Wi-Fi download speed
 
-S24 Ultra, [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
-The WebKit and AirPlay sessions produced widely varying Internet download
-rates. This check measures a separate path over the LAN so the phone's
-Wi-Fi and local TCP performance can be compared with Safari on the same
-association. It needs no website, receiver or streaming account.
+Compare Safari with 64 MiB of zeros over local TCP on the same association.
+Use an authorized root-enabled phone selected through ADB and a PC on the
+same private IPv4 subnet. Prefer wired Ethernet to avoid sharing airtime
+twice. Match band and competing traffic. This test includes Android,
+the PC and LAN. It excludes the guest stack, Internet and AirPlay playback.
 
-## Use
+1. Run `oneios-tool phone wifi lan`. The PC listens on one ephemeral
+   port and accepts only the phone within eight seconds.
+2. If the firewall blocks that direction, run `oneios-tool phone wifi lan --phone-listen`.
+   The PC connects once. Data still travels PC to phone. VPN or client
+   isolation can block either mode. Keep firewall and routing intact.
+3. Require exact receipt, valid timing and receiver cleanup. Compare
+   decimal Mbps. Fast LAN with slow Safari warrants checking the guest,
+   browser, route and service separately.
 
-Connect the PC and the phone to the same private IPv4 subnet, preferably
-with the PC on wired Ethernet. Select the authorized root-enabled phone
-through ADB as usual and run
+## Privacy and limits
 
-```sh
-oneios-tool phone wifi lan
-```
+The [sender](../../tools/oneios-tool/crates/oneios-phone/src/wifi/lan.rs) takes no target argument. Require one private unicast
+IPv4 on `wlan0` and an active broadcast-capable PC interface. Each
+address must be on-link for the other. A UDP route lookup selects the
+PC source without sending data. Android verifies `wlan0`, source and
+absence of a gateway. ADB carries control and numeric results. Traffic
+is unencrypted. The test saves no payload, address list or capture and
+leaves radio and guest settings unchanged.
 
-If the PC cannot accept incoming connections, keep the firewall settings
-and ask the PC to initiate the connection instead. The data direction stays
-PC to phone.
+In phone-listen mode foreground Toybox `nc` binds the selected address
+and a random high port without detaching or executing a command. Android
+rechecks address, route and listener. Both sides verify the peer and
+independent single-use 128-bit markers from ADB. Setup allows 8 s. The
+shell stops and reaps its listener on setup failure or control loss.
+`nc` permits 8 s idle and 205 s after marker EOF. Both modes impose
+a 200 s transfer deadline (about 179 s needed at 3 Mbps).
 
-```sh
-oneios-tool phone wifi lan --phone-listen
-```
+## Timing
 
-The command sends 64 MiB of zero bytes over TCP from the PC. ADB carries
-setup, control and numeric results. The Android receiver counts the first
-byte separately, reads `/proc/uptime`, counts the rest through EOF with
-`wc -c` and takes a final uptime reading. Both listener modes now exclude
-the connection or final ADB handshake from the headline seconds and decimal
-Mbps. The interval includes receiver counting overhead and has 10 ms
-resolution. Comparing very fast runs requires allowing for that granularity.
+Android counts one byte, samples `/proc/uptime`, counts through EOF
+with `wc -c` and samples again. Allow 10 ms resolution and counting
+overhead. The wider receiver interval must contain PC writes, and PC
+time through receipt must contain timed payload, with 20 ms rounding
+tolerance. After `shutdown(Write)` the PC waits for the report.
 
-The original, wider receiver interval must cover the PC writes. The PC
-interval through receipt of the report must cover the timed payload. Both
-checks allow 20 ms for timestamp rounding. A bad interval, failed receiver
-cleanup or byte count other than exactly 64 MiB fails the command.
-
-## Read the timing and socket counters
-
-The [sender](../../tools/oneios-tool/crates/oneios-phone/src/wifi/lan.rs)
-keeps its socket open after `shutdown(Write)` until Android confirms delivery.
-`LAN timing` reports four separate measurements.
-
-| Field | Meaning |
+| Field | Interpretation |
 | --- | --- |
-| `setup_to_first_ms` | Phone time from starting the client or announcing acceptance to counting the first payload byte. |
-| `enqueue_us` | PC time from starting the payload to the last successful socket write. Data may still be queued. |
-| `max_write_us` | Longest blocking write, up to 128 KiB per call. Scheduling and partial writes affect it. |
-| `enqueue_to_report_us` | Time from that last write until the PC reads the receiver report. This upper bound on the remaining delivery time includes EOF handling and ADB latency. |
+| `setup_to_first_ms` | Phone client start or acceptance announcement to first byte |
+| `enqueue_us` | PC payload start to last socket write, including queued data |
+| `max_write_us` | Longest blocking write, ≤128 KiB per call, sensitive to scheduling and partial writes |
+| `enqueue_to_report_us` | Upper bound on remaining delivery time including EOF and ADB latency |
 
-On Linux with glibc or musl the [TCP_INFO helper](../../tools/oneios-tool/crates/oneios-phone/src/wifi/lan/tcp.rs)
-samples the existing socket before writing, after completed writes and after
-receipt. It never polls for ACKs. Other systems retain the timing lines.
-Unavailable fields are omitted.
+On Linux glibc or musl the [TCP_INFO helper](../../tools/oneios-tool/crates/oneios-phone/src/wifi/lan/tcp.rs) samples before payload,
+after writes and at receipt. It omits unavailable fields. Other hosts
+report timings only.
 
-- `retrans`, `reord_seen`, `rehash`, `timeouts` and `rto_recovery_ms`
-  are final socket totals. They include setup where applicable. A rehash
-  can also be a load-balancing decision.
-- `rtt_us`, `min_rtt_us`, `cwnd_segs` and `rto_us` are the final smoothed
-  RTT, minimum RTT, congestion window and retransmission timeout.
-  `max_sample_rto_us` is the highest RTO observed at a write return or
-  receipt. A higher value during a blocked write may go unobserved.
-- `app_limited` describes the kernel's last delivery rate sample.
-  `busy_us`, `rwnd_limited_us` and `sndbuf_limited_us` measure increases
-  in TCP busy time, time limited by the peer's receive window and time
-  limited by the sender's socket buffer since payload setup.
-- `drain_busy_us` measures the part of TCP busy time **after** the final
-  write. Idle ADB return time contributes nothing. Compare
-  `queued_notsent_bytes` and `queued_unacked_segs` at enqueue with
-  `final_notsent_bytes` and `final_unacked_segs` at receipt. A delayed
-  final ACK can still be outstanding when the phone confirms its byte count.
-
-A fast local result with a slow Safari download points to additional work in
-the guest stack, browser, Internet route or service. A slow local result also
-includes the PC, local network and phone's Android socket path. Wi-Fi on
-both ends can use the same airtime twice. Compare runs on the same band,
-with similar competing traffic. This test does not measure AirPlay playback.
-
-## Limits and privacy
-
-The command takes no target argument. It requires one private unicast IPv4
-address on `wlan0`. A local UDP route lookup selects the PC source without
-sending a datagram. Each endpoint must fall within the other's connected
-prefix, with an active broadcast-capable PC interface. Android checks that
-the route selects `wlan0`, the expected source and no gateway.
-
-By default the PC binds one ephemeral TCP port on the selected private
-address, accepts one connection within eight seconds and closes the listener.
-Only the expected phone address can receive data.
-
-With `--phone-listen`, the phone's shell starts a single-use foreground
-Toybox `nc` listener bound to the selected `wlan0` IPv4 address and a random
-high port. The explicit port keeps `nc` from detaching. It runs no command.
-The phone rechecks its address, route and bound socket before the PC makes
-one connection attempt. Both endpoints check the expected peer address and
-independent, random 128-bit markers supplied through ADB before payload
-transfer. The markers are single-use and the test traffic is unencrypted.
-The PC allows eight seconds for setup. The shell stops its own listener on
-failed setup or control disconnect, then reaps it. During transfer `nc`
-has an eight-second idle limit and a 205-second limit after marker input EOF.
-
-Both modes enforce a 200-second transfer deadline, enough for about 179
-seconds at 3 Mbps. There is no firewall, routing, radio or guest configuration
-change. No payload, address list or capture is saved. Client isolation, a VPN
-or a firewall can prevent the test.
+| Counters | Interpretation |
+| --- | --- |
+| `retrans`, `reord_seen`, `rehash`, `timeouts`, `rto_recovery_ms` | Final totals include setup. Load balancing can cause rehashes. |
+| `rtt_us`, `min_rtt_us`, `cwnd_segs`, `rto_us` | Final smoothed and minimum RTT, congestion window and timeout |
+| `max_sample_rto_us` | Maximum observed timeout. A blocked write can hide a peak. |
+| `app_limited` | Last delivery-rate sample |
+| `busy_us`, `rwnd_limited_us`, `sndbuf_limited_us` | Increases since setup in busy, peer-window-limited and sender-buffer-limited time |
+| `drain_busy_us` | TCP busy after last write, excluding idle ADB time |
+| `queued_notsent_bytes`, `queued_unacked_segs` | Compare with `final_notsent_bytes` and `final_unacked_segs` at receipt. A delayed ACK can remain. |
 
 ## Validation
 
-From `tools/oneios-tool`, run
+From `tools/oneios-tool` run `cargo test --locked --offline -p oneios-phone wifi::lan::`.
+On Linux with Bash, mksh, ip and Ncat append `-- --include-ignored`.
+[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) passed 12 ordinary and four shell tests in parallel and serial.
+They cover route, peer, marker, deadlines, report and counter checks,
+both transfer modes and early port release. The fixture waits on a private
+pipe for Ncat to bind. On mksh R59, SIGCHLD interrupted a final timed
+read. Waiting for `nc` directly preserves its exit status.
 
-```sh
-export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-cargo test --locked --offline -p oneios-phone wifi::lan::
-cargo fmt --all --check
-```
-
-Twelve Linux host tests cover address and prefix checks, direct route
-enforcement, receiver reports, short and long setup intervals, a full
-loopback transfer, rejection of an unexpected peer or marker, deadlines for
-missing or stalled clients, short kernel structures and TCP counter deltas.
-On Linux with
-`bash`, `mksh`, `ip` and `ncat` on the path, also run the loopback shell tests.
-
-```sh
-cargo test --locked --offline -p oneios-phone wifi::lan:: -- --include-ignored
-cargo test --locked --offline -p oneios-phone wifi::lan:: -- --include-ignored --test-threads=1
-```
-
-All 16 tests passed in serial and parallel runs. The shell tests use Ncat in
-place of Toybox and loopback in place of the phone. They verify exact 64 MiB
-downloads in both listener modes and immediate port release if control closes
-before the PC connects. The Ncat fixture waits for its bind event on a
-private pipe before checking the route and listener. This avoids racing a
-fast local control message against Ncat startup in parallel tests.
-
-On Boot 42 the PC listener timed out with a host firewall active. The
-first phone-listener run passed the byte-count and time checks but reported
-a shell error. On the host, mksh R59 reproduced that error when the exit of
-`nc` interrupted a final timed read with `SIGCHLD`. Waiting directly for
-`nc` after authorizing the transfer fixes this while retaining the child's
-exit status check.
-
-After that shell fix, the Boot 42 pre-update baseline with the S24 Ultra
-idle and its screen locked was `LAN PC to wlan0 64 MiB in 4.13 s (129.99 Mbps)`
-using `--phone-listen`. The last radio sample showed 5220 MHz. This is one
-local TCP download. It does not establish a Safari or AirPlay rate. The
-explicit failure guard for a mismatched route was host-tested separately.
+S24 Ultra Boot 42 timed out behind a PC firewall. With the shell fix
+and phone listening, locked idle at 5220 MHz, 4.13 s yielded 129.99 Mbps.
+The mismatched-route guard has host evidence only.
 
 ## Boot 43 on the S24 Ultra
 
-In `out/session-logs/2026-12-14/boot43/`, the earlier `lan-lit.log` run
-overlapped a browser upload (11.14 Mbps). Afterward `lan-post.log`
-recorded 16.35 Mbps over 32.84 seconds. Both used the old timing window.
+[Original logs and timing windows](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/boot42-lan.md#boot-43-on-the-s24-ultra)
+recorded 11.14 Mbps during browser upload and 16.35 Mbps in 32.84 s
+afterward under the old clock. `lan-clock.log` measured 70 ms setup,
+then 37.02 s (14.50 Mbps). At 34.120 s enqueue left 1,986,512 bytes
+unsent and 195 segments unacknowledged. Both reached zero by receipt
+2.963 s later. Longest write was 4.221 s.
 
-With the updated command, `lan-clock.log` lines 1–3 recorded a 70 ms setup
-and 64 MiB received in 37.02 seconds (14.50 Mbps). The PC finished writing
-after 34.120 seconds, with 1,986,512 bytes still unsent and 195 segments
-unacknowledged. The longest write took 4.221 seconds. The receipt arrived
-2.963 seconds after enqueue, with both remaining counts at zero.
-
-The socket recorded 1,755 retransmissions, zero reordering events, 17
-timeouts and 11.324 seconds in timeout recovery. The highest sampled RTO
-was 6.334 seconds. Final smoothed RTT was 17.956 ms and minimum RTT was
-4.340 ms. Neither the peer window nor the sender buffer accrued limited
-time. The final delivery rate sample was application-limited. This
-establishes substantial TCP recovery during the local transfer. These
-sender counters alone cannot locate the loss. The later `drain_busy_us`
-field was validated on loopback only.
+There were 1,755 retransmissions, no reordering, 17 timeouts and 11.324 s
+in recovery. Peak sampled RTO was 6.334 s, final smoothed/minimum RTT
+17.956 ms / 4.340 ms, both limiting times zero and last sample application-limited.
+This demonstrates TCP recovery. [Radio evidence](boot43-awdl.md)
+is needed to locate loss. `drain_busy_us` has loopback evidence only.

@@ -489,7 +489,10 @@ impl<'a> SapdBuild<'a> {
             Some(dir) => dir.clone(),
             None => build_compat_with_jobs(self.root, Some(work.join("compat")), jobs)?,
         };
-        for name in oneios_ios::addon::COMPAT_DYLIBS.into_iter().chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB]) {
+        for name in oneios_ios::addon::COMPAT_DYLIBS
+            .into_iter()
+            .chain([oneios_ios::addon::FAIRPLAY_COMPAT_DYLIB, oneios_ios::addon::MUSICBRIDGE_COMPAT_DYLIB])
+        {
             copy_artifact(&compat_dir.join(name), &self.out.join("lib").join(name))?;
         }
         println!(
@@ -513,7 +516,7 @@ struct CompatSpec {
     needs_mobile_gestalt: bool,
 }
 
-const COMPAT_SPECS: [CompatSpec; 4] = [
+const COMPAT_SPECS: [CompatSpec; 5] = [
     CompatSpec {
         source: "OneiOSAppleID.mm",
         // The iOS-27 clean sign-in/sign-out hooks (GPL-3.0, ported from tiann/iauth) ship in the
@@ -563,9 +566,19 @@ const COMPAT_SPECS: [CompatSpec; 4] = [
         libraries: &[],
         needs_mobile_gestalt: false,
     },
+    CompatSpec {
+        // Preserve the add-on name used by both the kit and iKernel. Music owns the player.
+        source: "OneiOSRadioObserver.mm",
+        extra_sources: &[],
+        dylib: oneios_ios::addon::MUSICBRIDGE_COMPAT_DYLIB,
+        identifier: "org.oneios.compat.musicbridge",
+        frameworks: &["Foundation"],
+        libraries: &[],
+        needs_mobile_gestalt: false,
+    },
 ];
 
-/// Compile and sign the three in-tree compatibility shims and FairPlay companion into `out`
+/// Compile and sign the three in-tree compatibility shims, FairPlay companion and Radio observer into `out`
 /// (default: `out/compat`). Uses OneiOS's built-in Rust signer (`oneios_ios::sign::sign`,
 /// falling back to `ldid -S` only if `codesign_allocate` is absent) and verifies every output
 /// via `oneios_tweaks::macho::describe`.
@@ -625,7 +638,7 @@ fn build_compat_with_jobs(root: &Path, out: Option<PathBuf>, jobs: usize) -> Res
                 Command::new(root.join(if objc { "scripts/ios/ios-clang++" } else { "scripts/ios/ios-clang" }));
             clang.args(["-dynamiclib", "-O2", "-Wl,-not_for_dyld_shared_cache"]);
             if objc {
-                clang.args(["-Wall", "-Wextra", "-Werror", "-fobjc-arc"]);
+                clang.args(["-std=c++17", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"]);
             }
             clang
                 .arg("-install_name")
@@ -1438,6 +1451,15 @@ fn copy_artifact(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_addon_only_builds_the_radio_observer() {
+        let music = COMPAT_SPECS.iter().find(|s| s.dylib == oneios_ios::addon::MUSICBRIDGE_COMPAT_DYLIB).unwrap();
+        assert_eq!(music.source, "OneiOSRadioObserver.mm");
+        assert!(music.extra_sources.is_empty());
+        assert_eq!(music.frameworks, &["Foundation"]);
+        assert!(music.libraries.is_empty());
+    }
 
     fn scratch(name: &str) -> job::Temp {
         let path = std::env::temp_dir().join(format!("oneios-unicorn-{name}-{}", std::process::id()));

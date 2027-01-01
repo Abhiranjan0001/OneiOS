@@ -1,105 +1,59 @@
 # Native baseband transport
 
-The [native radio in PR 275](https://github.com/akshaynexus/OneiOS/pull/275)
-uses separate QRTR sockets for platform discovery and guest QMUX traffic.
-The host calls `Backend::try_set_native_power` on the native worker. Acceptance
-means that the power request entered the queue. This API never resets or
-power-cycles the Android modem.
+[PR #275](https://github.com/akshaynexus/OneiOS/pull/275) separates physical
+QRTR discovery from guest QMUX traffic. `Backend::try_set_native_power`
+acknowledges queue admission on the native worker. It never resets or
+power-cycles the Android modem. See [cellular services](../../../docs/cellular.md)
+for device gates, SIM policy, firmware handoff and validation.
 
 ## Discovery and guest clients
 
-Power-on opens a private QMUX1 proxy. Once QRTR advertises NAS, the worker
-allocates a temporary client, reads Get Serving System and releases the client.
-The proxy continues listening for NAS removal and reannouncement. A failed
-exchange discards the proxy and restarts discovery without retrying the exchange.
-Private replies never enter the guest queues. Only a validated reply supplies
-a serving sample, which expires after 30 seconds. Guest QMUX1 serving reports
-can refresh it. NAS removal clears it even if another socket still advertises NAS.
+| Owner | Lifetime and responsibility |
+|---|---|
+| Private QMUX1 watcher | Starts on power-on, reuses the proxy across online requests and PCI closes, exits on explicit off. Watches NAS withdrawal and reannouncement. |
+| Temporary NAS client | Reads Get Serving System, releases its ID and keeps replies private. A failed exchange discards the proxy and resumes discovery without retrying that exchange. |
+| Guest interfaces 4 and 5 | Separate proxies and client ID tables. Closing one frees its clients, even those the guest leaked. Without a watcher, open channels report their own QRTR availability. Hosted XNU retains per-open discovery. |
+| Backend generation | Session reset and shutdown retire all three proxies. Guest readers borrow the PDN owner until they join. Discovery has no PDN pointer. |
 
-Guest interfaces 4 and 5 have independent proxies and client ID tables.
-A close frees the corresponding clients, including any unreleased by the guest.
-Closing both interfaces leaves powered discovery intact. Repeated online
-requests reuse the watcher. Explicit off releases it. With no watcher, open
-guest channels report their own QRTR availability. Session reset and shutdown
-release all three proxies. Hosted XNU keeps its per-open behavior.
+A validated serving sample expires after 30 seconds. Guest QMUX1 reports
+can refresh it. NAS removal invalidates it even if another socket advertises
+NAS. A searching modem can reply with no subscription.
 
-The [firmware handoff](../../../docs/cellular.md#host-managed-modem-startup)
-requires a live physical modem response. A searching modem can answer with no
-active subscription. Neither transport discovery nor a successful QMUX exchange
-proves carrier registration. The native guest's eUICC restrictions apply on
-both interfaces.
+After [Boot 37](../../../docs/cellular.md#s24-ultra-transport-evidence),
+check for one `native QMUX1 startup NAS serving` per uninterrupted online
+period, bidirectional `guest QMUX` and no `host state: link 0` solely from
+PCI close. Count `ResetModem unsupported` separately, including during return.
 
 ## Native packet data session ownership
 
-The [native packet data worker](../../../docs/cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
-owns the WDS client and cleanup for the whole backend generation. It binds
-only the selected SIM, or a single verified SIM when no slot is selected.
-Discovery has no PDN pointer. Guest interfaces borrow the session until their
-readers exit. The packet reader never changes link flags.
-
-The S25 Ultra enables this path by default. The S26 Ultra uses `s26-cellular=1`.
-The S23 Ultra, [S24 Ultra](../../../docs/cellular.md#s24-ultra-packet-data-in-ikernel)
-and named or automatic NX809J profiles require explicit `native-cellular=1`.
-Each needs a matching physical board. The S24 Ultra check requires `SM-S928*`,
-`e3q` and `SM8650` together and has only been host-tested. These profiles use
-the worker's modem DNS and bearer identity when Wi-Fi drops.
-`ONEIOS_S25_PDN=0` restores legacy link discovery.
-
-The worker copies the optional `native-cellular-apn` at session creation. It is used
-only if the attach APN is unavailable. The host configuration parser checks the
-same 100-byte total and 63-byte label limits as the C session constructor.
-
-`vendor/baseband/pdn_net.c` records link state before changing it and deletes
-only addresses, routes and rules created by that transaction. An exclusive
-add returning `EEXIST` grants no ownership. Partial setup failures and normal
-shutdown use the same cleanup. The worker removes only its own unchanged
-`pdn-dns.state` sidecar; `NetUplink` publishes the resolver and uplink files.
-Run `sh runtime/tests/pdn.sh` from the repository root to exercise the
-transactions and concurrent handoff without a modem. The revised S25 Ultra
-code has not been phone-booted.
-
-## Boot 37 and validation
-
-On the S24 Ultra, `boot37/before-return.log` lines 310–324 show a reset request,
-two PCI closes, link down, another private NAS exchange and 12 startup callbacks.
-One online request produced 1,693 private exchanges. Later resets continued
-without further link drops. This change addresses the repeated discovery and
-link transitions. The initial reset remains unexplained.
-
-Host-tested only, **not booted**. From `runtime`, the following checks passed.
-
-```sh
-cargo test --locked --offline -p onebridges -p xnuhost --lib baseband
-cargo clippy --locked --offline -p onebridges --all-targets -- -D warnings
-cargo check --locked --offline -p onebridges --lib --target aarch64-linux-android
-```
-
-Stage the rebuilt `bin/xnuhost` with the host power-request integration.
-Check for one `native QMUX1 startup NAS serving` per uninterrupted online period,
-bidirectional `guest QMUX` traffic and no `host state: link 0` caused by a PCI
-close alone. Check `ResetModem unsupported` separately.
+The [WDS worker](../../../docs/cellular.md#native-packet-data-on-s25-ultra-and-s26-ultra)
+owns its client and copies the validated fallback APN at session creation.
+It binds only a verified subscription. The packet reader never changes
+link flags. [pdn_net.c](vendor/baseband/pdn_net.c) records link state and
+undoes only successful creations on partial failure or shutdown. `EEXIST`
+confers no ownership. Only `NetUplink` publishes resolver and uplink files.
 
 ## Native call notifications
 
-On a physical iKernel VOICE endpoint the proxy requests call notifications
-after opening or reconnecting the socket. The registration reply stays private.
-CommCenter can still change the registration. All Call Status indications and
-successful Get All Call Info replies with a call list update the audio route.
-Each QMUX interface tracks the latest request separately for each subscription.
-A newer query or a valid indication on any VOICE client of that subscription
-supersedes older snapshots. Rebinding a client discards its pending snapshot.
-The proxy still forwards each reply to the guest with its original transaction ID.
-Incoming setup, ringing and waiting leave the ringtone with iOS.
+Physical iKernel VOICE connections subscribe on open and reconnect. The
+registration reply stays private. CommCenter can change the registration.
+All Call Status indications and successful Get All Call Info replies with
+a list update the audio route. Incoming setup, ringing and waiting leave
+the ringtone with iOS.
 
-On a physically matched NX809J the worker sends Android audio policy
-`IN_CALL` on a routed call and `NORMAL` on teardown. It skips Samsung's
-`g_call_sim_slot` and `g_call_state` parameters, whose failure would otherwise
-abort the mode change. A failed reset is retried on the next cleanup.
+Each QMUX interface tracks the latest query per subscription. A newer
+query or valid indication on any VOICE client for that subscription
+supersedes older snapshots. Rebinding discards that client's pending
+snapshot. Replies still reach the guest with their original transaction IDs.
 
-For [REDMAGIC 11 Pro+ #642](https://github.com/akshaynexus/OneiOS/issues/642),
-the submitted log shows AudioRecord preparation with capture stopped. It cannot
-confirm microphone samples or the vendor's call route. Host fixtures in
-`runtime/tests/pdn.sh` cover registration, invalid replies and out-of-order
-snapshots across multiple clients on two subscriptions.
-Verify incoming ringing, answer, two-way speech, hangup and Android audio
-restoration on NX809J before claiming device support.
+A physically matched NX809J uses Android policy `IN_CALL` and `NORMAL`
+directly. Samsung `g_call_sim_slot` and `g_call_state` failures would block
+the transition. A failed reset retries at the next cleanup. For
+[REDMAGIC #642](../../../docs/hardware-radio.md#native-call-routing-on-redmagic),
+verify ringing, answer, two-way speech, hangup and Android audio restoration
+on the phone.
+
+From the repository root, `sh runtime/tests/pdn.sh` exercises transactions,
+handoff, registration, invalid replies and out-of-order VOICE snapshots
+across clients and subscriptions without a modem. For Rust checks use
+`cargo test --locked --manifest-path runtime/Cargo.toml -p onebridges -p xnuhost --lib baseband`.

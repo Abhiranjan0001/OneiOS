@@ -279,12 +279,10 @@ pub fn nice_for_bsdthread_create(tier: ProcessSchedTier, flags: u32) -> c_int {
 
 /// Applies a Linux `SCHED_OTHER` nice value to host thread `tid` (`0` = calling thread).
 /// Best-effort: never switches scheduling policy and stays within `RLIMIT_NICE`.
-fn set_thread_nice(tid: c_int, nice: c_int) {
+fn set_thread_nice(tid: c_int, nice: c_int) -> bool {
     let clamped = nice.clamp(kNiceFloor, kNiceCeiling);
     // SAFETY: setpriority(PRIO_PROCESS, tid, nice) adjusts only the target thread's CFS nice.
-    unsafe {
-        libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, clamped);
-    }
+    unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, clamped) == 0 }
 }
 
 pub(crate) fn reset_helper_nice() {
@@ -498,7 +496,7 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
         // A new workqueue thread: build its upcall here, where waiting is allowed.
         while !wq_start_regs(s.worker, s.kevent_flags, &mut s.regs) {
             park_until_request(s.worker);
-            sync_worker_port(th, s.worker);
+            sync_worker_port(th, s.worker, false);
             s.kevent_flags = 0;
         }
     }
@@ -549,6 +547,16 @@ static g_manager_busy: AtomicBool = AtomicBool::new(false); // one event manager
 
 const kNiceUnset: c_int = i32::MIN;
 
+// A failed pre-wake promotion must not suppress the retry by the worker itself.
+fn apply_worker_nice(cache: &AtomicI32, nice: c_int, write: impl FnOnce() -> bool) {
+    cache.store(if write() { nice } else { kNiceUnset }, Ordering::Release);
+}
+
+fn needs_pre_wake_nice(previous: c_int, wanted: c_int) -> bool {
+    previous == kNiceUnset || wanted < previous
+}
+
+#[cfg_attr(test, derive(Default))]
 struct Worker {
     stack_base: u64, // guard page at stack_base
     port: ipc::ThreadPort,
@@ -809,8 +817,7 @@ fn wq_regs(w: *mut Worker, flags: u32, reuse: bool, out: &mut GuestRegs, changes
             th.base_nice.store(want_nice, Ordering::SeqCst);
         }
         if touched || w.last_nice.load(Ordering::Relaxed) != want_nice {
-            set_thread_nice(0, want_nice);
-            w.last_nice.store(want_nice, Ordering::Release);
+            apply_worker_nice(&w.last_nice, want_nice, || set_thread_nice(0, want_nice));
         }
     }
     *out = r;
@@ -852,140 +859,178 @@ fn detached_attr(f: impl FnOnce(*const libc::pthread_attr_t) -> c_int) -> c_int 
     }
 }
 
-/// Hands `rq` to an idle worker or spawns a new one. All heavy operations (stack mmap/mprotect,
-/// IPC port creation, pthread_create, setpriority, futex_wake) run outside `g_wq_lock`.
-fn dispatch_worker_request(rq: &Request) {
+enum Dispatch {
+    Draining,
+    Pending,
+    Wake(*mut Worker, c_int),
+    Spawn,
+}
+
+/// Admit a batch of identical requests under g_wq_lock. Reserve the idle prefix before
+/// the first wake so a fast return to the LIFO list cannot displace another idle worker.
+/// Cold starts and pending requests still consume one request at a time.
+fn reserve_workers(q: &mut Wq, rq: &Request, n: c_int) -> Dispatch {
+    debug_assert!(n > 0);
     let constrained = is_constrained(rq);
-    let want_nice = nice_for_upcall_flags(current_process_sched_tier(), scheduled_flags(rq.upcall_flags, rq.sched_qos));
-
-    enum Action {
-        Done,
-        Wake(*mut Worker),
-        Spawn,
-    }
-
-    let action = {
-        let _h = Hold::new(wq_lock());
-        // SAFETY: under g_wq_lock.
-        let q = unsafe { wq() };
-        if q.draining {
-            Action::Done
-        } else if constrained && q.constrained >= kMaxConstrained {
-            if !enqueue_pending(&mut q.pending, &mut q.npending, *rq) {
-                logf!("ikernel: workqueue: constrained request dropped (queue full)");
-            }
-            Action::Done
-        } else if !q.idle.is_null() {
-            if constrained {
-                q.constrained += 1;
-            }
+    if q.draining {
+        Dispatch::Draining
+    } else if constrained && q.constrained >= kMaxConstrained {
+        if !enqueue_pending(&mut q.pending, &mut q.npending, *rq) {
+            logf!("ikernel: workqueue: constrained request dropped (queue full)");
+        }
+        Dispatch::Pending
+    } else if !q.idle.is_null() {
+        let first = q.idle;
+        let limit = if constrained { n.min(kMaxConstrained - q.constrained) } else { n };
+        let mut count = 0;
+        while count < limit && !q.idle.is_null() {
             let w = q.idle;
-            // SAFETY: an idle worker parked in park_until_request; its fields are ours until we
-            // store wake = 1 below (outside g_wq_lock).
+            // SAFETY: park_until_request published this worker under the lock. We own
+            // its request and next_idle link until publishing wake = 1.
             unsafe {
                 q.idle = (*w).next_idle;
                 (*w).constrained = constrained;
                 (*w).req = *rq;
             }
-            Action::Wake(w)
-        } else if q.nworkers + q.spawning >= kMaxThreads {
-            let _ = enqueue_pending(&mut q.pending, &mut q.npending, *rq);
-            Action::Done
-        } else {
-            if constrained {
-                q.constrained += 1;
-            }
-            q.spawning += 1;
-            Action::Spawn
+            count += 1;
         }
-    };
+        if constrained {
+            q.constrained += count;
+        }
+        Dispatch::Wake(first, count)
+    } else if q.nworkers + q.spawning >= kMaxThreads {
+        let _ = enqueue_pending(&mut q.pending, &mut q.npending, *rq);
+        Dispatch::Pending
+    } else {
+        if constrained {
+            q.constrained += 1;
+        }
+        q.spawning += 1;
+        Dispatch::Spawn
+    }
+}
 
-    match action {
-        Action::Done => {}
-        Action::Wake(w) => {
-            // SAFETY: w was popped off q.idle and still sleeps on wake == 0, so this thread has
-            // exclusive ownership of w until wake.store(1, Release) below. Boost a previously
-            // demoted worker's nice BEFORE releasing wake = 1 and calling futex_wake so CFS
-            // schedules it immediately at the new priority with zero race against reuse.
-            unsafe {
-                let prev = (*w).last_nice.load(Ordering::Acquire);
-                let tid = (*w).host_tid.load(Ordering::Acquire);
-                if tid > 0 && prev != kNiceUnset && want_nice < prev {
-                    set_thread_nice(tid, want_nice);
-                    (*w).last_nice.store(want_nice, Ordering::Release);
-                }
-                (*w).wake.store(1, Ordering::Release);
-                futex(&(*w).wake, FUTEX_WAKE_PRIVATE, 1);
-            }
+/// Only follow the returned link within the reserved prefix.
+fn wake_reserved_worker(w: *mut Worker, want_nice: c_int) -> *mut Worker {
+    // SAFETY: the reserved worker can repark and overwrite next_idle as soon as
+    // wake is published. Save the link and boost a demoted worker before that store.
+    unsafe {
+        let next = (*w).next_idle;
+        let prev = (*w).last_nice.load(Ordering::Acquire);
+        let tid = (*w).host_tid.load(Ordering::Acquire);
+        if tid > 0 && needs_pre_wake_nice(prev, want_nice) {
+            apply_worker_nice(&(*w).last_nice, want_nice, || set_thread_nice(tid, want_nice));
         }
-        Action::Spawn => {
-            let w = allocate_worker();
-            if w.is_null() {
-                let _h = Hold::new(wq_lock());
-                // SAFETY: under g_wq_lock.
-                let q = unsafe { wq() };
-                q.spawning -= 1;
-                if constrained {
-                    q.constrained -= 1;
+        (*w).wake.store(1, Ordering::Release);
+        futex(&(*w).wake, FUTEX_WAKE_PRIVATE, 1);
+        next
+    }
+}
+
+fn dispatch_worker_request(rq: &Request) {
+    dispatch_worker_requests(rq, 1);
+}
+
+/// All heavy operations (stack mmap/mprotect, IPC port creation, pthread_create,
+/// setpriority, futex_wake) run outside `g_wq_lock`.
+fn dispatch_worker_requests(rq: &Request, mut n: c_int) {
+    let want_nice = nice_for_upcall_flags(current_process_sched_tier(), scheduled_flags(rq.upcall_flags, rq.sched_qos));
+    while n > 0 {
+        let action = {
+            let _h = Hold::new(wq_lock());
+            // SAFETY: under g_wq_lock.
+            reserve_workers(unsafe { wq() }, rq, n)
+        };
+        match action {
+            Dispatch::Draining => return,
+            Dispatch::Pending => n -= 1,
+            Dispatch::Wake(mut w, count) => {
+                for _ in 0..count {
+                    w = wake_reserved_worker(w, want_nice);
                 }
-                logf!("ikernel: workqueue: no worker available");
-                return;
+                n -= count;
             }
-            // SAFETY: w is newly allocated and not running yet.
-            let port = unsafe {
-                (*w).constrained = constrained;
-                (*w).req = *rq;
-                (*w).port
-            };
-            {
-                // Counted as starting before `spawning` goes down: exec sees the worker in one of the two.
-                g_starting.fetch_add(1, Ordering::SeqCst);
-                let _h = Hold::new(wq_lock());
-                // SAFETY: under g_wq_lock.
-                let q = unsafe { wq() };
-                q.spawning -= 1;
-                q.nworkers += 1;
+            Dispatch::Spawn => {
+                spawn_reserved_worker(rq, want_nice);
+                n -= 1;
             }
-            let _counted = StartingGuard;
-            let e = start_thread(Start {
-                regs: GuestRegs::default(),
-                port,
-                kevent_flags: rq.upcall_flags,
-                worker: w,
-                sigmask: 0,
-                initial_nice: want_nice,
-                initial_state: 0,
-                pthread_made: true,
-                ready: None,
-            });
-            if e != 0 {
-                // SAFETY: the failed start never published the worker.
-                let worker = unsafe { Box::from_raw(w) };
-                port.terminate(port.name);
-                vm::deallocate(worker.stack_base, kWqStackSize + vm::kPage + kPthreadTOffset + reg().pthread_size);
-                {
-                    let _h = Hold::new(wq_lock());
-                    // SAFETY: under g_wq_lock.
-                    let q = unsafe { wq() };
-                    q.nworkers -= 1;
-                    if constrained {
-                        q.constrained -= 1;
-                    }
-                }
-                logf!("ikernel: workqueue: thread failed");
-                return;
-            }
-            ilog!(kTrap, "  workq: new worker port %#x flags %#x", port.name, rq.upcall_flags);
         }
     }
 }
 
-fn sync_worker_port(th: *mut ThreadHost, worker: *mut Worker) {
+fn spawn_reserved_worker(rq: &Request, want_nice: c_int) {
+    let constrained = is_constrained(rq);
+    let w = allocate_worker();
+    if w.is_null() {
+        let _h = Hold::new(wq_lock());
+        // SAFETY: under g_wq_lock.
+        let q = unsafe { wq() };
+        q.spawning -= 1;
+        if constrained {
+            q.constrained -= 1;
+        }
+        logf!("ikernel: workqueue: no worker available");
+        return;
+    }
+    // SAFETY: w is newly allocated and not running yet.
+    let port = unsafe {
+        (*w).constrained = constrained;
+        (*w).req = *rq;
+        (*w).port
+    };
+    {
+        // Counted as starting before `spawning` goes down: exec sees the worker in one of the two.
+        g_starting.fetch_add(1, Ordering::SeqCst);
+        let _h = Hold::new(wq_lock());
+        // SAFETY: under g_wq_lock.
+        let q = unsafe { wq() };
+        q.spawning -= 1;
+        q.nworkers += 1;
+    }
+    let _counted = StartingGuard;
+    let e = start_thread(Start {
+        regs: GuestRegs::default(),
+        port,
+        kevent_flags: rq.upcall_flags,
+        worker: w,
+        sigmask: 0,
+        initial_nice: want_nice,
+        initial_state: 0,
+        pthread_made: true,
+        ready: None,
+    });
+    if e != 0 {
+        // SAFETY: the failed start never published the worker.
+        let worker = unsafe { Box::from_raw(w) };
+        port.terminate(port.name);
+        vm::deallocate(worker.stack_base, kWqStackSize + vm::kPage + kPthreadTOffset + reg().pthread_size);
+        {
+            let _h = Hold::new(wq_lock());
+            // SAFETY: under g_wq_lock.
+            let q = unsafe { wq() };
+            q.nworkers -= 1;
+            if constrained {
+                q.constrained -= 1;
+            }
+        }
+        logf!("ikernel: workqueue: thread failed");
+        return;
+    }
+    ilog!(kTrap, "  workq: new worker port %#x flags %#x", port.name, rq.upcall_flags);
+}
+
+fn sync_worker_port(th: *mut ThreadHost, worker: *mut Worker, returning: bool) {
     // SAFETY: both objects belong to the current host thread. No workqueue or
     // kevent lock is held during the IPC lookup.
     let (th, worker) = unsafe { (&*th, &mut *worker) };
+    // A request can change its own nice or receive a policy update from a
+    // peer. Its entry-time priority is then stale. Publish that fact before
+    // the worker can join the idle list and be selected for an urgent wake.
+    if returning && th.sched_state.load(Ordering::SeqCst) & qos::kTouched != 0 {
+        worker.last_nice.store(kNiceUnset, Ordering::Release);
+    }
     let current = th.thread_port();
-    let live = current.restore();
+    let live = if returning { current.restore_after_work() } else { current.restore() };
     if current != live {
         th.set_thread_port(live);
     }
@@ -1049,10 +1094,6 @@ fn restart(c: &mut Ctx, r: &GuestRegs) {
     }
 }
 
-pub(crate) fn clear_worker_voucher(port: ipc::ThreadPort) {
-    ipc::thread_set_voucher_by_key(port.key, 0);
-}
-
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more
 // events at once if there are some, else park until a request arrives and restart
 // _pthread_wqthread with REUSE by rewriting the saved context.
@@ -1061,10 +1102,9 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
     if w.is_null() || c.th.is_null() {
         return false;
     }
-    sync_worker_port(c.th, w);
-    // Clear this work item's identity before any early restart or park.
-    // SAFETY: only the running worker owns its port and this request.
-    clear_worker_voucher(unsafe { (*w).port });
+    // Clear the old identity before any immediate restart. Recheck the right
+    // after every sleep since another thread can drop the name while we park.
+    sync_worker_port(c.th, w, true);
     let mut r = GuestRegs::default();
     // SAFETY: w is this thread's worker (only it reads req outside the lock while running).
     let flags = |w: *mut Worker| unsafe { (*w).req.upcall_flags };
@@ -1078,7 +1118,7 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
         unsafe { (*w).serving_wl = 0 };
         loop {
             park_until_request(w);
-            sync_worker_port(c.th, w);
+            sync_worker_port(c.th, w, false);
             if wq_regs(w, flags(w), true, &mut r, 0, 0) {
                 break;
             }
@@ -1097,7 +1137,7 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
     }
     loop {
         park_until_request(w);
-        sync_worker_port(c.th, w);
+        sync_worker_port(c.th, w, false);
         if wq_regs(w, flags(w), true, &mut r, 0, 0) {
             break;
         }
@@ -1391,9 +1431,7 @@ pub fn workq_kernreturn(c: &mut Ctx, a: &[u64]) -> Sys {
             let n = a[2] as c_int;
             let rq =
                 Request { upcall_flags: upcall_from_priority(a[3]), wl_id: 0, sched_qos: requested_qos(a[3] as u32) };
-            for _ in 0..n {
-                dispatch_worker_request(&rq);
-            }
+            dispatch_worker_requests(&rq, n);
             Sys::ok(0)
         }
         0x004 | 0x100 | 0x040 => {
@@ -1604,6 +1642,114 @@ mod tests {
         assert!(!is_constrained(&Request { upcall_flags: 0x00010000, wl_id: 0, ..Default::default() }));
         assert!(!is_constrained(&Request { upcall_flags: kFlagKevent, wl_id: 0, ..Default::default() }));
         assert!(!is_constrained(&Request { upcall_flags: kFlagWorkloop, wl_id: 0, ..Default::default() }));
+    }
+
+    fn parked_workers(workers: &mut [Worker]) -> Wq {
+        let nworkers = workers.len() as c_int;
+        let mut idle = ptr::null_mut();
+        for worker in workers.iter_mut().rev() {
+            worker.next_idle = idle;
+            idle = worker;
+        }
+        Wq {
+            idle,
+            nworkers,
+            spawning: 0,
+            constrained: 0,
+            pending: [Request::default(); kMaxPending],
+            npending: 0,
+            draining: false,
+        }
+    }
+
+    #[test]
+    fn pre_wake_priority_is_retried_after_stale_state_or_a_failed_write() {
+        let cache = AtomicI32::new(-4);
+        assert!(!needs_pre_wake_nice(-4, -4));
+        assert!(!needs_pre_wake_nice(-4, 4));
+        assert!(needs_pre_wake_nice(4, -4));
+        apply_worker_nice(&cache, -4, || false);
+        assert_eq!(cache.load(Ordering::Acquire), kNiceUnset);
+        assert!(needs_pre_wake_nice(cache.load(Ordering::Acquire), -4));
+        apply_worker_nice(&cache, -4, || true);
+        assert!(!needs_pre_wake_nice(cache.load(Ordering::Acquire), -4));
+    }
+
+    #[test]
+    fn warm_batch_reserves_distinct_workers_even_on_immediate_return() {
+        let mut workers: [Worker; 4] = Default::default();
+        let mut q = parked_workers(&mut workers);
+        let rq = Request { upcall_flags: upcall_from_priority(0x08000800), sched_qos: 6, ..Default::default() };
+        let Dispatch::Wake(mut w, count) = reserve_workers(&mut q, &rq, 3) else { panic!("expected idle workers") };
+        assert_eq!(count, 3);
+        assert_eq!(q.constrained, 3);
+        assert_eq!(q.idle.cast_const(), ptr::from_ref(&workers[3]));
+        assert!(workers.iter().all(|w| w.wake.load(Ordering::Acquire) == 0));
+        for worker in &mut workers[..3] {
+            assert_eq!(w, ptr::from_mut(worker));
+            assert!(worker.constrained);
+            assert_eq!(worker.req.upcall_flags, rq.upcall_flags);
+            assert_eq!(worker.req.sched_qos, rq.sched_qos);
+            w = wake_reserved_worker(worker, 0);
+            assert_eq!(worker.wake.load(Ordering::Acquire), 1);
+            // Finish and repark before the dispatcher wakes the next worker.
+            worker.wake.store(0, Ordering::SeqCst);
+            worker.constrained = false;
+            q.constrained -= 1;
+            worker.next_idle = q.idle;
+            q.idle = worker;
+        }
+        assert_eq!((q.constrained, q.spawning, q.npending), (0, 0, 0));
+        assert!(!workers[3].constrained);
+        assert_eq!(workers[3].wake.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn warm_batch_respects_constrained_and_total_capacity() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let mut workers: [Worker; 3] = Default::default();
+        let mut q = parked_workers(&mut workers);
+        q.constrained = kMaxConstrained - 1;
+        q.nworkers = kMaxThreads - 1;
+        q.spawning = 1;
+        // SAFETY: only this test uses the queue in its isolated child. All slots
+        // are accounted for, so neither request can start a real guest thread.
+        unsafe { *wq() = q };
+        let mut c = Ctx { th: ptr::null_mut(), uc: ptr::null_mut() };
+        assert_eq!(workq_kernreturn(&mut c, &[0x020, 0, 3, 0x800]), Sys::ok(0));
+        assert!(workers[0].constrained);
+        assert_eq!(workers[0].wake.load(Ordering::Acquire), 1);
+        assert_eq!(workers[1].wake.load(Ordering::Acquire), 0);
+        assert_eq!(workq_kernreturn(&mut c, &[0x030, 0, 3, 0x80000800]), Sys::ok(0));
+        assert!(workers[1..].iter().all(|w| !w.constrained && w.wake.load(Ordering::Acquire) == 1));
+        // SAFETY: same isolated child, dispatch has finished.
+        let q = unsafe { wq() };
+        assert!(q.idle.is_null());
+        assert_eq!((q.constrained, q.spawning, q.npending), (kMaxConstrained, 1, 3));
+        assert_eq!(
+            dequeue_best_pending(&mut q.pending, &mut q.npending, true).unwrap().upcall_flags,
+            upcall_from_priority(0x80000800)
+        );
+        assert!(q.pending[..q.npending as usize].iter().all(|r| r.upcall_flags == upcall_from_priority(0x800)));
+    }
+
+    #[test]
+    fn draining_rejects_warm_and_cold_batches_without_reservations() {
+        let mut workers: [Worker; 1] = Default::default();
+        let mut q = parked_workers(&mut workers);
+        q.draining = true;
+        let rq = Request::default();
+        assert!(matches!(reserve_workers(&mut q, &rq, 4), Dispatch::Draining));
+        assert_eq!(q.idle, ptr::from_mut(&mut workers[0]));
+        assert_eq!(workers[0].wake.load(Ordering::Acquire), 0);
+        q.idle = ptr::null_mut();
+        assert!(matches!(reserve_workers(&mut q, &rq, 4), Dispatch::Draining));
+        assert_eq!((q.constrained, q.spawning, q.npending), (0, 0, 0));
+        q.draining = false;
+        assert!(matches!(reserve_workers(&mut q, &rq, 4), Dispatch::Spawn));
+        assert_eq!((q.constrained, q.spawning, q.npending), (1, 1, 0));
     }
 
     /// What a test's guest thread waits in. Each must end once the thread is asked to.

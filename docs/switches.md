@@ -1,349 +1,346 @@
-# Switches: every recent change, one setting each
+# Runtime settings
 
-The owner (2026-11-23): "Merge it all with switches so we can test everything at once." One build has every change.
-Each change that alters what runs can be turned back by **one** setting in the image's
-`overlay/userland/xnuhost.conf` (or a kernel boot-arg there, through `boot-args-add=`). One boot tests everything; a
-fault is pinned by turning one switch off.
+Start with the [installed engine](architecture.md#engine-selection) and [device profile](hardware-platform.md).
+A normal boot preserves both. Tables show generic values for the current source.
+A profile or explicit setting can change them. Check the **installed runtime's** catalog
+before applying advice from another build.
 
-Rules for a switch (and for every helper that lands a behaviour change from now on, `docs/HANDOFF-2026-11-23.md` 5):
+## Change one setting
 
-- One key, read once at the start, cheap where it acts (one relaxed load, or a value fixed at the start).
-- The default is the new behaviour (main's). The other value is the behaviour before the change, as close as the
-  code allows; the table says where it is not exact.
-- A row in this table in the same commit: key, values, default, what it changes, the commit, whether a phone ran it.
-  And its row in the switch catalog, `runtime/switches/src/lib.rs` (`SWITCHES`: where, the rule of its values,
-  default, off value, group, a short title, one or two sentences of help, the phone state, a warning), in the same
-  commit: xnuhost's `switches:` line is made from that list, and `config::tests::the_catalog` fails when it and
-  xnuhost's parser disagree.
-- No switch for pure logging, and none for a crash fix whose "off" would be the abort again.
-
-**The OneOS app's Switches screen reads this catalog** (since 2026-11-25): `bin/oneios-tool switches --json
---runtime DIR` (the staged runtime's `lib/switches.json`) lists every switch with its title, help, group, values and
-phone state, and `bin/oneios-tool conf show|set|unset|check|write|restore` reads and changes the image's
-`overlay/userland/xnuhost.conf` (a boot-arg switch as a word of its one `boot-args-add=` line), checking every value
-as xnuhost does, so a file xnuhost would refuse is not written without the user's `--force`
-([tools/oneios-tool/README.md](../tools/oneios-tool/README.md) "switches and conf"). The app keeps no list of its own:
-a new switch is on the screen with the runtime that has it. The checked config key `engine=xnu|ikernel` selects the
-iOS backend (default `xnu`); it is not a switch exposed on that screen. See "ikernel mode" in the [booter guide](booter.md).
-The native-only `ikernel-hdr=0|1` setting defaults to 0. Setting it to 1 requests
-[negotiated BT.2020 PQ/HLG scanout](hdr.md) on compatible hardware. Host-tested only.
-
-xnuhost logs every switch once, after the `versions:` line:
-
-```text
-switches: session-mode=hosted stop-loop=wait takeover-reclaim=1 takeover-swappiness=keep task-trim=1 timer-coalesce=1 ram-fit-terms=tasks ram-ondemand=0 uclamp-rule=work gpu-down=governor gpu-kgsl-ui-rb=0 gpu-off-level=1 gpu-blob-entries=65532 gpu-anim-hold-ms=0 cpu-ui-hold-ms=0 frame-gap-probe=0 wifi-ring-wait=1 wifi-send-wait=1 wifi-buffers=1 wifi-joined-scan=cache encoder-10bit=main10 encoder-warmup=1 display-post=apart display-present=ahb display-ack=done decoder=auto decoder-codecs=h264,hevc,vp9,av1 astc=1 sensors=auto sensors-hz=50 sensors-light=auto product-id=auto memory-class=off brightness-hold-off=0 clocks-top=hardware haptic-min-intensity=0 oneios-motion=0 oneios-als-spu=0 oneios-wifi-rssi=1 oneios-telemetry-jobs=0 oneios-pool-cut=1 oneios-pressure-big=512 oneios-disable-allowed=1 oneios-nested-exact=1 oneios-upgrade-flush=0 oneios-fill-fast-fault=1 oneios-audio-rt=1 oneios-audio-curve=1 oneios-codec-irq=1 oneios-idle-spares=1 oneios-bo-cache-idle=1 oneios-keep-room=8 oneios-dl-full=1 sheng-vsync-min=60 sheng-vsync-fixed=1 oneios-compile-s=120 oneios-snapshot-astc=0 oneios-camera-notify=1 oneios-m2v-shader-fix=1 oneios-dont-care=0 oneios-queue-priority=1 oneios-complete-on-post=0 oneios-audio-zero-step=0 oneios-gpu-role=0 oneios-display-trim-layers=0 oneios-screenrec=0 oneios-prewarm=0 oneios-prewarm-archive=0 oneios-client-cache=persistent oneios-hid-lock-key-delay=0 oneios-awdl=1 oneios-protect-runs=0 oneios-errno-summary=0 oneios-cpu-diag=0 (docs/switches.md); all at their defaults
-```
-
-When some are changed, the end says which: `not at the default: wifi-send-wait gpu-down`. Kernel switches are read
-from `boot-args` there (the kernel's default when the boot-args do not name them).
-
-## The table
-
-Values `0|1` take `0/1`, `no/yes`, `false/true` (xnuhost's flags). "Phone" says whether a phone session has run the
-change (the default value), and whether one has run the other value.
-
-| Key | Values | Default | What the default does / the other value | Commit | Phone |
-|---|---|---|---|---|---|
-| `session-mode` | `hosted\|takeover` | `hosted` | takeover: the opt-in Android takeover (docs/booter.md 2.9d) | a3077a9, fork 1d9b58f | takeover booted 2026-11-23 21:11 (kernel b5f5378a), not with this build |
-| `takeover-stops` | `default\|none\|NAME,...` | `default` | takeover only: the services the switch stops (`none`: none) | a3077a9, fork 1d9b58f | 21:11 boot: default list |
-| `stop-loop` | `wait\|poll` | `wait` | wait: the fork's stop loop sleeps on init's properties (`xnuhost --prop-wait`); poll: one `getprop` look a second, no `--prop-wait` (the 0.2 s loop of before is not brought back). Read by the fork's switch; xnuhost checks it | a3077a9, fork 1d9b58f + this build | wait: 21:11 boot; poll: no |
-| `takeover-reclaim` | `0\|1` | `1` | takeover only: 1: after the stops, before xnuhost, the fork's switch runs `sync`, `drop_caches` 3 and each zram device's `compact`, so that the page pools and caches MemAvailable did not count are in it for ram=auto (its line measures the MiB); nothing to put back. 0: none of it (before takeover-ram). Read by the fork's switch; xnuhost checks it | takeover-ram (docs/booter.md 2.9d, "More RAM in the takeover"), fork takeover-ram | no |
-| `s25-case-cpu-cap` | `0\|1` | `0` | Runtime Takeover on Galaxy S25 SM-S931B (pa1q / SM8750): opt in to the `lrp` case cap at 45/47 °C (80/60% CPU clock ceiling). Battery safety and other models are unchanged. | PR #154 | no |
-| `takeover-swappiness` | `keep\|0..200` | `keep` | takeover only: N: `vm.swappiness` N for the session (One UI's saved first; every return writes it back); keep: not touched (as before). The lever for a lower headroom. Read by the fork's switch; xnuhost checks it | takeover-ram, fork takeover-ram | no |
-| `task-trim` | `0\|1` | `1` | 1: an idle task's host mappings are dropped and ram=auto counts 150 tasks awake (5376 MiB on the S24 Ultra); pressure mode engages under the headroom (`TRIM_PRESSURE_MARGIN = 0`, 10 s pressed idle, 30 s re-trim cooldown; fixed 2026-11-29 after v0.1.49 tripped pressure trim at 2048 MiB with 2 s idle); 0: no trim, every task at 4 MiB: exactly 3b8742a's sizing (`config::tests::ram_config`: 3528 MiB fit) | 07b10a8 | v0.1.49 (old 512 MiB/2 s tripped pressure storm); fix host-tested, not booted |
-| `ram-ondemand` | `0\|1` | `0` | **option C, off; against the fixed-RAM rule of 2026-11-15, for the owner to choose.** 1: the guest's RAM is not prefaulted; each page is locked as iOS first touches it (`MLOCK_ONFAULT`: never swapped while held) and free pages are given back; with `ram=SIZE` above what fits, the top is backed only while iOS uses it, and when iOS fills it the valve opens or the OOM killer ends xnuhost (docs/booter.md 2.2, "On demand"). 0: the fixed, locked RAM | takeover-ram | no |
-| `timer-coalesce` | `0\|1` | `1` | 1: a vCPU's host timer is armed only when the guest's deadline comes earlier; a later deadline or a cancel leaves it, and a signal before the deadline arms it for the deadline without raising the line (docs/booter.md 2.4); 0: every new deadline and cancel is a `timer_settime`, every signal raises the line (before). `perf: ... timer_set N (M to the host timer, K kept it; R early signals armed it again)` | fix/unmap-fanout | no |
-| `non-pac-emu` | `auto\|0\|1` | `auto` | ARMv8.0 software `SIGILL` emulation (`runtime/xnuhost/src/arm64_emu.rs`, `line: false` so `switches:` is unchanged): emulates ARMv8.3 PAC (software-no-PAC mode), ARMv8.1 LSE atomics (`CAS`/`CASP`/`SWP`/`LDADD`..`LDUMIN`), and ARMv8.3 RCpc `LDAPR`: kernel traps in the vCPU's SIGILL handler (`cpu.rs`, after `sysreg.rs` declines the word; trapped kernel sites are rewritten 1:1 or sent to a 4 MiB LSE stub pool), user traps in the task stub itself (`stub/src/main.rs` `emulate_in_stub`, LL/SC + scalar FP16 + `FJCVTZS`) with `task.rs` + `arm64_emu_a13.rs` (`FCMA`, `FHM`, `DotProd`, `RDM`, `SHA3`, `AdvSIMD FP16`, `RCpc2`, `DIT`/`SB`) as fallback; user code pages get 1:1 rewrites at fixup (plus `A64T` runtime patch table edits when `a64-table` is loaded, and `objc_msgSend` bucket-race guards), except Mach-O header pages, standalone binaries' 16 KiB signed header runs (excluding `MH_DYLIB_IN_CACHE` dylibs), dyld shared-cache headers (`dyld_v1 `), and `libcorecrypto`'s FIPS `__TEXT`. Lasting line every 60 s: `non-pac-emu: 60 s: +N emulated (...), +T pages lowered from table (+W words, +Z zero-slack pages), +H Mach-O header pages kept as signed, +S pages of signed headers given Apple's words back` (and `+F fp16` / `+A a13-ext`). `auto`: active only when the host lacks hardware PAC (`XH_FEATURE_PAC == 0`, e.g. SM6125; inactive and zero overhead on Galaxy S24 Ultra). `1`: force software emulation and allow `arm64e` kernels on non-PAC hosts. `0`: off even on non-PAC hosts | `t3/non-pac-armv80-emu` | yes: Xiaomi Mi A3, 2026-11-30 ([laurel-sprout.md](laurel-sprout.md) 7) |
-| `a64-table` | `PATH` | `""` (auto-discover) | Path to a precomputed `A64T` v1 runtime page-patch sidecar table (`oneios-tool a64 lower --runtime-table FILE`, `line: false`): lowers userland LSE/FP16 sites and populates zero-slack trampoline pages in RAM post-CS-validation without modifying sealed APFS `os.img`/`systemos.img` or weakening AMFI/trust caches. Empty auto-discovers `<stage>/config/a64-patch-table.bin` then `<image>/a64-patch-table.bin` when `non-pac-emu` is active; ignored completely when `non-pac-emu` is inactive (zero effect on Galaxy S24 Ultra) | `main` | yes: Xiaomi Mi A3, 2026-11-30 ([laurel-sprout.md](laurel-sprout.md) 7) |
-| `ram-fit-terms` | `tasks\|old` | `tasks` | tasks: ram=auto's 3b8742a terms (tasks, hold share, 1536 MiB headroom locked); old: the terms before 3b8742a (headroom 768 MiB locked / 1 GiB unlocked, page tables 8 %, no task cost, no hold share; any of those keys given still wins). With `task-trim=0` too this is the v0.1.19 sizing | this build (3b8742a) | tasks: no; old: v0.1.19's sessions |
-| `uclamp-rule` | `work\|all` | `work` | work: xnuhost alone sets a vCPU thread's uclamp (0 at idle, the released thread's floor, the guest's request); drm2kgsl's animation boost only for the frame's threads; background/utility 0. all: before 03d85ac: drm2kgsl's boost on every started vCPU thread and every iOS thread not background, the cpufreq device sets the vCPU thread's clamp, nothing at idle | 03d85ac + this build | no |
-| `cpu-ui-hold-ms` | `0..10000` | `0` | With `uclamp-rule=work`, the interval in ms during which an idle vCPU thread keeps the clamp from its last interactive turn. Interactive turns refresh the hold. At 0, idle entry drops the clamp immediately. Set in the session config and verify the effective value in the startup `switches:` line. | `fix-120fps-latency` plus config merge fix | needs [phone A/B](gpu.md#s24-ultra-frame-pacing-during-the-24b156-upgrade-2026-12-04) |
-| `frame-gap-probe` | `0\|1` | `0` | At 1, report aggregate vCPU activity between consecutive flushes in the `frame-gap:` line. Reports iOS turns, idle, other vCPU time and host runqueue wait. Each sample reads schedstat per vCPU. At 0, the flush path skips sampling. Set in the session config and verify the effective value in the startup `switches:` line. | `fix-120fps-latency` plus config and sampling fixes | needs [phone A/B](gpu.md#s24-ultra-frame-pacing-during-the-24b156-upgrade-2026-12-04) |
-| `gpu-down` | `governor\|bottom` | `governor` | governor: the GPU level leaves the top when a frame fits at the governor's clock in a burst (learned ratio); bottom: when it fits at KGSL's lowest clock (before 3b36ff0: on the S24 Ultra it never came down) | 3b36ff0 + this build | bottom: every session up to 21:11 (the GPU at the top all session); governor: no |
-| `gpu-kgsl-ui-rb` | `0\|1` | `0` (opt-in) | 0: render server and front app run at KGSL priority 8 (out of Android's 4-7 UI ringbuffer, avoiding tile-memory collisions with One UI; drm2kgsl patch 0011, G5 of `docs/ports-2026-11-25-gpu.md`); 1: priority 4 (in the UI ringbuffer, as before) | `feat/takeover-drm-gpu` | no |
-| `gpu-off-level` | `0\|1` | `1` | 1: hold KGSL at `KGSL_CONSTRAINT_PWR_MIN` while iOS's display is off (`brightness::display_on() == false`, drm2kgsl patch 0011, T4 of `docs/ports-2026-11-25-gpu.md`) so standby wakes do not boost the GPU; 0: render server stays at the governor's choice (as before) | `feat/takeover-drm-gpu` | no |
-| `gpu-blob-entries` | `16384..65532` | `65532` | the most entries of a guest 3D blob the device takes; 16384: the limit before 78c4b86 (an 80 MiB blob of single pages refused; drm2kgsl 0010 keeps that from aborting) | 78c4b86 + this build | no |
-| `wifi-ring-wait` | `0\|1` | `1` | 1: a frame for iOS that finds its receive ring full waits for the guest's kick (20 ms data, 50 ms the station's own); 0: dropped at once (before cbf97ea) | cbf97ea + this build | 1: 2026-11-23 19:40 |
-| `wifi-send-wait` | `0\|1` | `1` | 1: a frame of iOS's that finds wlan0's send buffer full waits (256 at most, 20 ms); 0: it fails at once (`send failed, last errno 11`, before b704922) | b704922 + this build | 0: 19:40 (the old code); 1: no |
-| `wifi-buffers` | `0\|1` | `1` | 1: wlan0's AF_PACKET socket gets a 4 MiB receive and a 1 MiB send buffer; 0: the kernel's defaults (before cbf97ea) | cbf97ea, b704922 + this build | 1 (receive only): 19:40 |
-| `wifi-joined-scan` | `cache\|low\|plain` | `cache` | cache: within 120 s of the last scan its networks answer, else a low-priority scan; low: every scan the radio's, low priority (cbf97ea); plain: every scan the radio's, no flags (before cbf97ea) | b704922, cbf97ea + this build | low: 19:40 (the driver took no flags: `flags 0x0`); cache: no |
-| `encoder-10bit` | `main10\|8bit\|nv12` | `main10` | main10: the device takes P010 (iOS's 10-bit tiles) and the helper codes HEVC Main10 where the encoder offers it, else 8-bit of the high bytes; 8bit: P010 taken, Main10 never tried; nv12: the device lists and takes no P010, the guest sends NV12 (its high bytes). Not exact: before b3da193 the guest refused 10-bit tiles itself (stage 101), which the kernel no longer does | b3da193 + this build | no |
-| `encoder-warmup` | `0\|1` | `1` | 1: the encoder helper starts at the guest's first virtio-media session and opens one HEVC encoder at once; 0: it starts at the first encode, no warm-up (its binder threads start either way: that is the fix of the hang, not a choice) | b3da193 + this build | no |
-| `display-resolution` | `auto\|balanced\|native` | `auto` | auto: this phone's default guest resolution (`1179x2556 @3x` on S25 Ultra; native `1440x3120 @3x` on S24 Ultra); balanced: `1179x2556 @3x` (`artwork-subtype=2556`, 33% fewer pixels than QHD+ with native iPhone Pro `@3x` status-bar metrics); native: full host panel resolution at `@3x` (bypasses any device-row downscale while keeping `corner-radius`; hotter). Explicit `width=`/`height=` still win. Shown in OneOS → Switches → Display | 2026-12-08 (issue #121) | no |
-| `display-hz` | `auto\|60\|120` | `auto` | auto: this phone's default refresh rate (60 Hz on S25 Ultra, 120 Hz on S24 Ultra); 60: cap at 60 Hz (cooler); 120: 120 Hz ProMotion (experimental on S25 Ultra, hotter). Explicit `hz=` still wins. Shown in OneOS → Switches → Display | 2026-12-08 (issue #121) | no |
-| `touch-rim-mm` | `0..20` | `0` (the `galaxy-s26-ultra` row: `5`) | Snap only the DOWN sample of a contact starting within N millimetres of the top or bottom panel edge to normalized 0.0 / 1.0 (iDroid's `PanelView.RIM_MM`), so iOS recognizes status-bar, Control Center and Home swipes on Samsung panels that report the first touch inside the glass; MOVE stays raw and UP repeats the last delivered position. iKernel only, calibrated S26 Ultra panel; 0 disables | this build | yes (SM-S948B) |
-| `display-post` | `apart\|serial` | `apart` | apart: the display helper reads and answers each frame as it comes (a reader thread) while its poster waits for the layer's buffer, fills it and posts the newest picture; serial: xnuhost sends the helper `options` (`XHDO`, bit 0) and its reader reads nothing more until the last change is posted, the one loop's timing before 2026-11-24 (exact: the same order of read, answer, lock, fill, post). A helper older than this build ignores the message (it has the one loop anyway) | fix/frame-path | no |
-| `display-present` | `ahb\|window` | `ahb` | ahb: xnuhost's `options` message carries bit 1 (`OPTION_PRESENT_AHB`) and the display helper posts its frames into three write-only AHardwareBuffers (`CPU_WRITE_RARELY \| CPU_READ_NEVER \| GPU_SAMPLED_IMAGE \| COMPOSER_OVERLAY`) on a child of its layer with ASurfaceTransaction, at most two in flight, each refilled after its release fence: no CPU cache maintenance of the whole buffer at each lock and post (ported from YumikoHayamato/OneiOS cdb297bbf, whose S25 went from 60 frames a second at 49.5% of a core to 114 at 17.1%; `runtime/display/src/xhd/present.rs`). Where anything of it is missing (half-float frames, no such buffers, no child surface, an allocation, lock or post refused) the helper says why once and takes the window path by itself. The helper's log: `oneios-display: display-present=ahb: 3 write-only buffers (...) on a child surface of the layer` or `...: WHY: the window path`. window: it locks and posts the layer's window, as before (exact). The helper's `ONEIOS_DISPLAY_PRESENT=ahb\|window` wins over both. A helper older than this build ignores the bit | fix/s24-fps-heat-camera | no |
-| `display-drm-gpu-blit` | `0\|1` | `1` on SM-S928 DRM Takeover; otherwise `0` | Experimental native-resolution DRM Takeover GPU copy. Requires atomic KMS with hardware-confirmed buffer retirement, PRIME export, and Qualcomm Vulkan DMA-BUF transfer-buffer import. Waits for the GPU before presenting or acknowledging the flush. The existing CPU copy remains the fallback. `0` preserves the existing copy and ACK behavior. | DRM GPU copy | not booted |
-| `display-ack` | `done\|send` | `done` | when the guest's direct-path scanout flush is answered, i.e. when the compositor may draw into its surface again. done: when the display helper (`shm`) or `xh-drm-copy` (`drm`) finishes copying the frame (the copy costs the answer 1.3-5.7 ms in every logged frame — a quarter to half of the 8.33 ms 120 Hz beat, inside the guest's frame loop). send: while at most 3 frames are out unconfirmed on `shm` (`DIRECT_SLOTS - 1`) or the `drm` copy mailbox is empty (`drm_post`), the flush is answered as soon as the frame is queued; later copy completion never answers again (and falling behind takes the `done` behaviour back). DRM GPU blit waits for the transfer rather than using the early acknowledgment. Generic default: done. Without a higher-priority setting, the S24 Ultra host row selects send (Boot 15k/15l); explicit image or CLI settings still win. With `sheng-vsync` above 60 Hz `send` also puts `sheng-vsync-grid=1` on the boot args: the guest's vsync tick (NativeLegacyDisplay's vsyncTick) stays on its absolute 1/hz grid after a late fire (the next beat rejoins the grid; `vsync` late jumps no longer reset the cadence from the late time) and the next beat is scheduled before the client notifications go out | perf-s24u-120fps | generic done: no; S24 send: Boot 15k/15l |
-| `decoder` | `auto\|off` | `auto` | auto (2026-11-24): the video device decodes too (card `oneios-encoder+decoder`): iOS's paravirtualized VideoToolbox decoder gets the phone's MediaCodec for H.264, HEVC, VP9 and AV1 (8-bit 4:2:0; a 10-bit stream, a size outside 96..4096 or above 4096x2304 is refused and decoded in software). Needs `encoder=auto` or `sim` (the device and media pool are the encoder's). off: an encoder only, `decs` lists nothing and iOS decodes in software (videocodecd, WebKit), as before. Exact: the guest's decoder half is the same code either way, it finds no device | fix/hw-decode | no |
-| `decoder-codecs` | `h264,hevc,vp9,av1` (any of them, comma separated) | all four | the codecs the device offers (ENUM_FMT of OUTPUT, so `decs` and `dcap`); one left out is decoded in software. Pins a codec whose MediaCodec decoder misbehaves | fix/hw-decode | no |
-| `decoder-av1-seq` | `0\|1` | `1` on `galaxy-s25-ultra`, `0` elsewhere | This config key keeps only the last leading AV1 sequence header. Use `phone conf` to override it. It has no app toggle. | [#666](https://github.com/akshaynexus/OneiOS/issues/666) | host-tested only |
-| `sensors` | `off\|auto\|ssc` | `auto` | **On by default since the merge into main (2026-11-25, the owner: every new fix on; it was off on the branch).** auto: xnuhost reads the phone's sensor hub (SSC) over QRTR, no Android framework (`runtime/bridges/sensors`): the accelerometer, gyroscope and magnetometer become the guest's motion device (`/arm-io/input-N`, `oneios-motion=7`, 15 with a magnetometer; only with a collection without `com.apple.driver.AppleSPU`, see `oneios-motion`) and the front light sensor the brightness bridge's light (`oneios-als-spu=1`), streams paused while iOS's display is off; when the hub does not answer (no QRTR, no service 400) the old path: no motion device, the rear light sensor. ssc: the same, but no rear light sensor when the hub has no light. off: neither, as before (exact: no socket is opened). The way back with auto: the bridges' close calls `Hub::close`, which stops every stream on the hub, wakes its one thread (eventfd) and joins it, and the sockets close; a phone with no QRTR (the Galaxy A56's Exynos: `socket(AF_QIPCRTR)` fails at once) or no service 400 gets the old path, a boot at most 1.5 s longer per unanswered ask. Proof: `sensors: on: ssc ...` or `sensors: off: source old ...`, the `sensors: 60 s:` line; settle the route first with `oneios-tool phone qrtr` | fix/sensors-als | no (not booted) |
-| `sensors-hz` | `5..200` | `50` (the Xiaomi Mi A3's host table row: `25`, docs/hardware.md 7i) | the accelerometer's and gyroscope's rate on the hub (the magnetometer at most 25 Hz); one motion frame to the guest per accelerometer sample unless cadence limiting is enabled | fix/sensors-als | no |
-| `motion-coalesce` | `0\|1` | `0` | opt in to bounded motion delivery at `sensors-hz` only on exact SM-S911B and SM-S948B models; set `0` to roll back. Existing S24 Ultra behavior is unchanged | backport/s23-s26-motion-cadence | no |
-| `sensors-light` | `auto\|0..7` | `auto` | which of the hub's `ambient_light` sensors: auto the first whose name and vendor do not say "rear" (each is logged: `sensors: light N: ...: used`); N that one | fix/sensors-als | no |
-| `product-id` | `auto\|off` | `auto` | auto (2026-12-06): an iOS 27 image set without an identity tree gets the iPhone18,2's `/product product-id` (`IOS27_PRODUCT_ID`, V54's 20 bytes): MobileGestalt's `MGIsDeviceOfType` knows the product, so CoreMotion finds its platform and its accelerometer, gyroscope and orientation (rotation, CMMotionManager); Boot 15e without it: `No accelerometer; not detecting orientation!` (docs/hardware.md 7i). The tree changes, so MobileGestalt's cache is made again once (hosted 0084). off: no `product-id`, the tree before. iOS 16.5 keeps the iPhone X's either way; an identity tree its own | fix/storefront-service-startup | no |
-| `memory-class` | `off\|auto\|0\|1\|2\|3\|4\|6\|8\|9\|12\|15\|16` | `off` | opt-in `/product device-perf-memory-class` for CoreUI cache sizing (`xnuloader` `Machine::memory_class`, ported from `YumikoHayamato/OneiOS` take23 `d851adef`; docs/booter.md 2.1): `auto` picks the largest tier in CoreUI's `_gThemeMemoryPerformanceClasses` that fits the guest RAM (capped at Apple's class), or pick a specific class ID (`0` 512 MB, `1` 1 GB, `15` 1.5 GB, `2` 2 GB, `4` 3 GB, `3` 4 GB, `6` 6 GB, `8` 8 GB, `9` 9 GB, `12` 12 GB, `16` 16 GB); `off` leaves `/product` and the identity hash unchanged. Explicit `ONEIOS_MEMORY_CLASS` in the environment still wins. Proof: `memory: /product device-perf-memory-class=N` and updated `identity:` hash once | PR #94 + switches catalog | no (not booted) |
-| `brightness-hold-off` | `0\|1` | `0` | opt-in brightness hold while iOS's display is off (`runtime/bridges/brightness/session.rs`, ported from `Clysmic590/OneIOS-s25plus` `ddb13693`; docs/hardware.md): 1 holds non-zero brightness writes sent while iOS's display is off and applies the held level on display-on instead of lighting a locked panel (drops trailing 0s); 0 writes immediately as before. Explicit `ONEIOS_BRIGHTNESS_HOLD_OFF` in the environment still wins. Proof: `brightness: ONEIOS_BRIGHTNESS_HOLD_OFF=1: a level iOS sets while its display is off is held for the display on, not written` | PR #94 + switches catalog | no (not booted) |
-| `clocks-top` | `hardware\|oneui` | `hardware` (the `galaxy-s25-ultra` and `galaxy-s26-ultra` rows: `oneui`) | the OneOS switch's CPU ceiling for the session, read through `xnuhost --host-info` (`runtime/scripts/oneios_switch.sh` `clocks_top_pick`, `clocks_save`): `hardware` lifts One UI's CPU caps to the hardware's top (every phone before); `oneui` keeps each policy's `scaling_max_freq` and Samsung's `cpufreq_max_limit` at One UI's values at the switch, never under 60 % of the top (issue #121: the S25 Ultra's prime pair at 4.47 GHz where One UI held 3.28, the case to 55.7 C). Proof: `CPU clock ceiling: clocks-top=oneui` and `clocks: ...policy6/scaling_max_freq 3283200 -> 3283200` in `switch.log` | docs/s25.md | yes (SM-S948B) |
-| `haptic-min-intensity` | `0..1000` | `0` | opt-in haptics intensity floor (`runtime/bridges/haptics/haptic.rs`, ported from `YumikoHayamato/OneiOS` `6b1b1976`; docs/hardware.md 5): drops vibrate requests weaker than N of 1000 before queuing (stop requests always pass); 0 plays every request as before. Explicit `ONEIOS_HAPTIC_MIN_INTENSITY` in the environment still wins. Proof: `haptics: requests weaker than N of 1000 are not played (ONEIOS_HAPTIC_MIN_INTENSITY)` and `haptics: K request(s) under the floor not played ...` | PR #93 + switches catalog | no (not booted) |
-| `touch-rotate` | `0\|90\|180\|270` | `0` | clockwise degrees applied to iKernel iOS touchscreen coordinates (`runtime/xnuhost/src/ikernel_host/touch.rs`, `line: false`; issue #520): rotates normalized `(x, y)` before top/bottom rim-snap when a digitizer's axes are rotated relative to the guest display. The OneiOS app in iOS (Overview, Touch Rotation) sets it during a session and saves it here. `0`: no-op (default; S24 Ultra unchanged) | `fix/auto-profile-drm-touch-gpu-preflight` | no (host-tested only, not booted) |
-| `vm-backend` | `xnuhost\|auto\|kvm\|gunyah` | `xnuhost` | opt-in VM execution backend ([gunyah.md](gunyah.md); `line: false`, omitted from `xnuhost`'s `switches:` line): `xnuhost` (default; hosted XNU process, required on locked Galaxy S24 Ultra where OEM QTVM refuses unsigned images with `VM_AUTH_IMAGE` error 6), `kvm` (primary native-EL1 virtio XNU + Project Treble path on most unlocked Android devices via `/dev/kvm`, no Gunyah needed), `gunyah` (Qualcomm/Samsung unlocked workaround via `/dev/gunyah`), or `auto` (probe `/dev/kvm` then `/dev/gunyah` and fall back to `xnuhost`). Also configurable at image build time with `oneios-tool build image PROFILE --vm-backend kvm\|auto\|gunyah --kernel-kc ...` (writes `vm-backend=` + `hw-backend=auto` to `overlay/userland/xnuhost.conf`) | `t3/gunyah-switches-build-docs`, `t3/native-xnu-image-build-and-docs` | no (host-tested only — not yet booted on a phone) |
-| `gunyah-mem-mib` | `0..=65536` | `0` | opt-in Gunyah guest memory in MiB ([gunyah.md](gunyah.md); `line: false`): `0` auto-sizes from available 2 MiB hugepages minus `ram-session-reserve` | `t3/gunyah-switches-build-docs` | no (host-tested only, not booted) |
-| `gunyah-vcpus` | `0..=8` | `0` | opt-in Gunyah guest vCPU count ([gunyah.md](gunyah.md); `line: false`): `0` auto-selects from the host CPU topology | `t3/gunyah-switches-build-docs` | no (host-tested only, not booted) |
-| `gunyah-crosvm` | path (< 512 bytes) | `""` | optional path to the `crosvm` binary used by the Gunyah runner ([gunyah.md](gunyah.md); `line: false`); empty auto-discovers | `t3/gunyah-switches-build-docs` | no (host-tested only, not booted) |
-| `gunyah-force` | `0\|1` | `0` | opt-in override for experimental unlocked-kernel Gunyah testing ([gunyah.md](gunyah.md); `line: false`): `1` tries again after a Gunyah start that was refused or restarted the phone, and bypasses the host probe of `oneios-gunyah run` (may reset the phone; locked Samsung SM8650 firmware stays blocked); `0` respects the probe verdict | `t3/gunyah-switches-build-docs` | no (host-tested only, not booted) |
-| `ikernel-features` | comma list of `[-]NAME` (`port-limit`, `fault-handlers`, `export-remap`, `queued-present`, `qos-policy`, `compass-motion`, `soft-pacga`, `home-cores`, `tsd-reads`, `frame-hint`, `guest-oom-first`) or empty | `""` (all on) | iKernel iDroid feature rollback switches ([booter.md](booter.md#idroid-features); `line: false`): `-name` turns a feature off and `name` turns it back on (last word wins). Shown in OneOS -> Switches -> iKernel | PR #422 + switches catalog | no (host-tested only, not booted) |
-| `ikernel-realtime` | `0\|1` | `1` | bounded realtime band (SCHED_FIFO 1..40, `RLIMIT_RTTIME` 200 ms, return guard above at FIFO 50) for threads iOS itself marks realtime in `--mode ikernel` (`line: false`). `0`: run every iKernel thread under normal CFS | `ikernel_host/realtime.rs` + switches catalog | no (host-tested only) |
-| `ikernel-hdr` | `0\|1` | `0` | opt-in negotiated BT.2020 PQ/HLG scanout on compatible DRM connectors in `--mode ikernel` ([hdr.md](hdr.md); `line: false`). `0`: SDR scanout | `ikernel_host` + switches catalog | no (host-tested only) |
-| `ikernel-gpu-engine` | `reims\|nativemetal` | `reims` | Metal GPU engine for `--mode ikernel` ([booter.md](booter.md#210-ikernel-mode-engineikernel---mode-ikernel), [gpu.md](gpu.md); `line: false`). `reims` (default): Metal2Vulkan + Reims (`reims-graphics.bundle` + `ikernel-gpuhost`). `nativemetal`: opt-in [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) (`NativeAdrenoMetalV2` direct KGSL `0x4147` backend, no `ikernel-gpuhost`) on supported Adreno 740/750 GPUs (SM8550/SM8650); `UniXNU/NativeMetal` is built and packaged mandatorily alongside Reims in every `--with-ikernel` build so users can switch freely in the OneOS Switches UI (unsupported GPUs fall back to `reims`) | `feat/ikernel-nativemetal-switch` | no (host-tested only, not booted) |
-| `identity-production-fuses` | `auto\|0\|1` (legacy `yes\|true\|on\|no\|false\|off` also accepted) | `auto` | guarded production-fused device-tree identity (`runtime/loader/src/machine.rs`, `runtime/xnuhost/src/session/board.rs`, `line: false`; [userland.md](userland.md) 4c, ported from `brunostjohn/ios-on-switch-lmao` `9f681c3358`): `auto` (default) advertises production fuses (`/chosen` `certificate-production-status`, `effective-production-status-ap`, `certificate-security-mode`, `effective-security-mode-ap`, `effective-security-mode-sep` = `1` plus 32-byte root `region-info` `LL/A` and `regulatory-model-number`) **only** when all four safety gates pass: (1) `sheng-gpu-addon=0` is not set, (2) `oneios-appleid-compat=0` is not set, (3) the kernel collection carries hosted 0124's `oneios-appleid-compat` injection support, and (4) the loaded NGPUADD2 boot addon carries a non-empty `addons/liboneios-activation.dylib`; otherwise `auto` stays dev-fused (`0`) so `mobileactivationd` hactivates natively without trapping `Setup.app` in `"Unable to Activate"` (issue #109). `0` always stays dev-fused. `1` forces production fuses even without an active shim (logging `identity: WARNING: identity-production-fuses=1 forced without active liboneios-activation.dylib (...)`). Proof (`xnuhost.log`): `identity: production-fuses=<auto\|0\|1> -> <0\|1> (<reason>)` | `port/switch-appleid-activation`, `feat/compat-addon-activation-guard` | `=1` without `liboneios-activation.dylib` caused `Setup.app` "Unable to Activate" on S25U (`v0.1.63`, issue #109); `auto` 4-point guard host-tested (not yet phone-booted) |
-| `boot-args-add=oneios-motion=0` | `0..15` (bits) | the kernel's `0`; xnuhost adds 7 (15 with a magnetometer) with `sensors=auto` or `ssc` when the hub has an accelerometer **and the kernel collection has no `com.apple.driver.AppleSPU`** (fix/motion-spu-clash; v0.1.30 added nothing) | bit 0 accelerometer, 1 gyroscope, 2 device orientation, 3 compass: UniXNU-droidvm's `AppleSPUHIDDevice`s (locationd, CoreMotion, backboardd's rotation) published when xnuhost gives a motion device; 0: nothing published, as before (the kernel's default; a command line's value is kept). Kernel, the HID archive (`kernel/patches/oneios-hosted/hid`). v0.1.29 panicked at kernel start with it (S24 Ultra, 2026-11-25 05:05, 24B156): "OSMetaClass: Kext com.apple.driver.AppleSPU class AppleSPUHIDDevice is a duplicate". IOKit loads the kext of every personality that matches, whatever its score, and AppleSPU's `AppleSPUGestureDriver` matched the motion devices. Fixed at the cause: `prelink roots` leaves AppleSPU and the four kexts that link it out of both collections (`kernel/prelink/README.md`, "Which kexts"); a collection prelinked before still has it, and then xnuhost gives no motion device (`sensors: motion: not given to the guest: ... has com.apple.driver.AppleSPU`) and the kernel registers no motion class (`oneios-hid: motion: com.apple.driver.AppleSPU is in this kernel collection ...`) | fix/motion-spu-clash | no (not booted; v0.1.29's panic is fixed in the code) |
-| `boot-args-add=oneios-als-spu=0` | `0\|1` | the kernel's `0`; xnuhost adds 1 when the light comes from the hub (`sensors=auto`, the default) | 1: the light sensor is published as an iPhone's SPU light sensor (`{0xff00, 4}`, Transport SPU, `ALSCurveInfo`), its event driver's lux events turned into ambient light events, the last reading re-posted within 15 ms of a wake (CoreBrightness's 250 ms first-sample timeout); 0: the HID Sensor page device for `AppleUSBALSService`, as before (exact). On with `sensors=auto` since the merge into main; host-tested are the descriptor and the lux fields only (`drivers/tests/host.sh`), not the event path. Kernel, `drivers/brightness` and the HID archive | fix/sensors-als | no |
-| `boot-args-add=oneios-wifi-rssi=0` | `0\|1` | `1` | 1: the Wi-Fi driver posts RSSI_CHANGED records (the bars follow the signal); 0: none, wifid reads the signal at the join only (before cbf97ea). Kernel (net/OneiOSWifi.cpp) | cbf97ea + this build (db2eb42) | no |
-| `boot-args-add=oneios-telemetry-jobs=1` | `0\|1` | `0` | 0: 0093 and 0094 disable the telemetry group (osanalyticshelper and its agent job, 16 uploaders); 1: the disable list is 0053's loops only and the enable pass enables the telemetry labels again (a store 0093 changed gets them back). Kernel, hosted 0096 | bad88c3, 30bdea6 + 0096 | 0093 alone: 20:23 (osanalyticshelper still ran: 0094) |
-| `boot-args-add=oneios-pool-cut=0` | `0\|1` | `1` | 1: metal2vulkan releases a spare command pool that holds more than its last 10 s need plus 8 command buffers (the render server's small command-stream BOs go back); 0: the pools are kept as before (the plug-in sets `METAL2VULKAN_POOL_USE_WINDOW_S=0`). Metal plug-in only (the boot add-on), 624bab3 add-on only: the rt runtime reads no `METAL2VULKAN_POOL_USE_WINDOW_S` (its own reaper trims pools), docs/gpu.md "Who keeps a blob" | 50873fe | no |
-| `boot-args-add=oneios-pressure-big=0` | `0\|MB` | `512` | 512: at a memory pressure rise a process of at least 512 MiB footprint not yet notified at that level is notified first, the largest first (the render server and the apps that draw hear of it in the first 250 ms steps, not after 150-300 smaller processes); 0: XNU's order (least important band first, 250 ms apart: the GPU clients last). Kernel, hosted 0097; its `oneios-wired` and `oneios-pressure` lines are logging (no switch) | 0097 (fix/wired-names) | no |
-| `boot-args-add=oneios-disable-allowed=0` | `0\|1\|NAME` | `1` | 1: before launchd the kernel renames the 19 `DisableAllowed` keys of the sealed `/System/Library/LaunchDaemons/com.apple.jetsamproperties.V54.plist` (same length, nothing else changes) in a copy that 0031's union shows over LaunchDaemons, so launchd honours disabled.plist for every job (osanalyticshelper and its agent, diagnosticextensionsd, symptomsd-diag, OTATaskingAgent, softwareupdated ran although disabled); NAME: the plist of that product type; 0: no copy (an earlier boot's removed), launchd runs the marked jobs whatever disabled.plist says (before 0098). With `oneios-telemetry-jobs=1` the telemetry labels are enabled in disabled.plist, so they run either way. Kernel, hosted 0098; `oneios-kill` (0100) is logging (no switch) | 0098, 0100 (fix/disable-allowed) | no |
-| `boot-args-add=oneios-nested-exact=0` | `0\|1` | `1` | 1: each task keeps a page bitmap (1 KiB per 32 MiB block it filled in) of the shared region; a shared-region flush is sent only to the tasks that have a page of its range, and forgets those pages; 0: 0045's block bits only (a flush goes to every task that filled any page of the block). Kernel, hosted 0101 | fix/unmap-fanout | no |
-| `boot-args-add=oneios-upgrade-flush=1` | `0\|1` | `0` | 0: an entry changed to the same page with no less access (arm_clear_fast_fault: the reference or modified fault taken; pmap_enter of the same page again) keeps the tasks' host mappings; 1: such a change unmaps the page in every task that may have it, as before. Kernel, hosted 0101 | fix/unmap-fanout | no |
-| `boot-args-add=oneios-fill-fast-fault=0` | `0\|1` | `1` | 1: a user fault whose entry waits for its reference or modified fault is resolved on the fill path (arm_fast_fault, then the fill); 0: it goes the exception path (sleh, arm_fast_fault, the return and the refill) as before. Kernel, hosted 0101 | fix/unmap-fanout | no |
-| `boot-args-add=oneios-audio-rt=0` | `0\|1` | `1` | 1: each audio engine thread of the guest (speaker, mic, Actuator) is a time-constraint thread of the guest's scheduler (period and constraint 5 ms, computation 2.5 ms) and waits for its period with no timer slop (`TIMEOUT_URGENCY_SYS_CRITICAL`); no host thread is realtime. 0: kernel priority 81 and `clock_delay_until`, as before (the speaker's periods 1.4-1.6 ms late on average, up to 98 ms behind the VM's pageout threads, phone 2026-11-24 01:17). Kernel (the audio archive's staged `DroidVMAudio.cpp`); its `late periods:` line and the split late count are logging (no switch). docs/hardware.md 6, "Late periods" | fix/audio-late | no |
-| `boot-args-add=oneios-audio-curve=0` | `0\|1` | `1` | 1: the speaker's volume control reports -36..0 dB over its 128 steps (0.28125 dB a step) and the speaker engine applies UniXNU-sheng's curve to the step iOS sets: -36 x (1 - step/128)^2 dB (a third of iOS's volume about -16 dB, half -9 dB; step 0 silent). iOS spreads its volume evenly over the steps (the phone, 2026-11-24: each key press 7-8 steps), so the curve is applied in the guest, not through the range map. 0: -64..0 dB in 0.5 dB steps, applied as reported (half the volume about -32 dB: the quietness of 2026-11-24, `speaker volume 70 of 128 (-29.0 dB ...)`). Kernel (the audio archive's staged `DroidVMAudio.cpp`, block "fix-audio-curve"); its change lines name the curve, and `OneiOSAudio.c`'s report has `speaker volume N of 128 (-X.Y dB applied ...)` after a change (logging, no switch). docs/hardware.md 6, "Volume" | fix/audio-volume-rt | no |
-| `boot-args-add=oneios-idle-spares=0` | `0\|1` | `1` | 1: the Metal plug-in's idle trim (every 2 s) also frees the images and buffers metal2vulkan's recyclers parked past their second and the spare dedicated image blocks past their 10 s (they went only as another object was parked, taken or returned, so a still process kept up to 128 + 64 MiB parked and every spare); 0: they age only as before (the plug-in sets `METAL2VULKAN_IDLE_SPARES=0`). Metal plug-in only (the boot add-on), 624bab3 add-on only: the rt runtime reads no `METAL2VULKAN_IDLE_SPARES` (it has no such spares), `userland/metal/m2v-idle-memory.patch`, docs/gpu.md "The idle memory" | this build | no |
-| `boot-args-add=oneios-bo-cache-idle=0` | `0\|1` | `1` | 1: every 60 s the plug-in gives back the BOs in Turnip's cache of freed BOs that no allocation took for 30 s (`tu_darwin_bo_cache_trim_idle`); 0: the cache goes back only past its budgets or at a pressure rise, as before (the render server kept 78 MiB at a still screen). Metal plug-in only (the boot add-on), both add-ons (the same Turnip and the same row code, `CommandPoolRow.inc`), `userland/metal/turnip-idle-bo-cache.patch` | this build | no |
-| `astc` | `0\|1` | `1` (`0` on the Galaxy A56 and A55, their host table entries) | 1: the device tree's `/product graphics-featureset-fallbacks` keeps APPLE2 and MTL2,2, so MobileGestalt answers DeviceSupportsASTC and CoreUI and Core Animation hand ASTC images to the GPU (NativeMetal's frontend lays them out, `DVMLinearTextureLayout`; the Adreno samples them) instead of decoding them on the CPU; UniXNU-zizhan measured moving fps 46.9 -> 88.6 with it. xnuhost says `gpu: astc=1: /product graphics-featureset-fallbacks keeps APPLE2 and MTL2,2 (DeviceSupportsASTC)`. 0: both dropped, as before (runtime/loader `machine.rs` `set_featuresets`) | fix/s24-fps-heat-camera | no |
-| `boot-args-add=oneios-airfair-deadline=1` | `0\|1` | `0` | Hosted 0122 bounds untimed AirFair Mach traffic inside the migration wrapper to 30 seconds per IPC phase. See the [24B156 migration note](migration-24b156-2026-12-04.md). | this change | S24 Ultra upgrade, 2026-12-04 |
-| `oneios-app-stage` | `0..2` | `0` | Hosted 0123. `1` prepares writable staging for the stock system apps during upgrades. `2` rebuilds LaunchServices caches from the mounted stock apps. Use `phone system-apps` or the desktop GUI. | this change | phone verification pending |
-| `boot-args-add=oneios-snapshot-astc=1` | `0\|1` | `0` | 0: SpringBoard's app snapshots are JPEG (opaque) or PNG, never ATX (`+[XBApplicationSnapshotManifestImpl _outputFormatForSnapshot:]`, ported from ios-garnet; `userland/metal/SnapshotFormat.inc`): with `astc=1` iOS would compress each snapshot to ASTC on the CPU, seconds a picture, and the scene-update watchdog (10 s) kills the app. iOS's log: `OneiOS snapshots: JPEG or PNG, not ATX (hooked)`. 1: iOS's own choice | fix/s24-fps-heat-camera | no |
-| `boot-args-add=oneios-dl-full=0` | `0\|1` | `1` | 1: links whose target class hierarchy contains `AnimationManager` run at the panel's rate; a SpringBoard-only fallback covers valid interactive ranges on links without a recorded target class (`min >= 20`, `30 <= preferred < 120`, `min < max`, `preferred <= max`), including ranges capped below 120 Hz, and legacy numeric requests from 40 through 119 fps. Idle `10..120/10` and `15..120/15`, fixed low-rate ranges, and known non-manager targets keep their requested rates. iOS logs `... in-process animation link at the panel's rate`, `... interactive fallback at the panel's rate`, or `... interactive fallback at the panel's rate (fps asked N)`; the first four other low-rate links log `... kept: CLASS asks ...`. 0: every rate as asked | fix/s24-fps-heat-camera | no |
-| `boot-args-add=sheng-vsync-min=24` | `24..HZ` | `60` | 60: when `sheng-vsync-fixed=0` is explicitly set above 60 Hz, the guest's display reports a 60..120 Hz range to the render server (the longest refresh interval 1/60 s), so Core Animation no longer picks 24, 30 or 40 Hz for light animations (`staged/display.rs` LEGACY in NativeLegacyDisplay.cpp's `getRefreshAttributes`; the kernel says `oneios-display: refresh range 60..120 Hz` once). 24 (or 0): the family's 1/24 s, a 24..120 range (before). Overridden by `sheng-vsync-fixed=1` unless `sheng-vsync-fixed=0` is set. Kernel | fix/s24-fps-heat-camera, `t3/fix-display-vrr-tearing-latency` | `sheng-vsync-fixed=0` + `60`: v0.1.46 (100.7 ms p50 regression) |
-| `boot-args-add=sheng-vsync-fixed=0` | `0\|1` | `1` (above 60 Hz, xnuhost passes `sheng-vsync-fixed=1`; `OneiOSDisplay.cpp` defaults to `1`) | **Default restored to `1` on 2026-11-28** (in both xnuhost `display_boot_args` for `hz > 60` and `OneiOSDisplay.cpp` `defaults[]`): 1 reports a fixed `1/hz` range (`120..120 Hz` on S24 Ultra). S24 Ultra A/B (`v0.1.44` fixed `120..120 Hz` vs `v0.1.46` `60..120 Hz` on the same kernel) proved `60..120 Hz` regressed `retired -> the guest's flush` 330x (0.3 ms -> 100.7 ms p50, 1.5-4.1 s max) and `touch -> next flush` (7.3-10.5 ms -> 100.7 ms p50, 545 ms max) because `NativeLegacyDisplay` runs a fixed timer and `collectCompletionReports` returns `kIOReturnUnsupported`, causing CoreAnimation's VRR deadline scheduler to hold frames 100+ ms. On Samsung command-mode LTPO panels (`display=drm`, `1440x3120x120xcmdHS`), DDIC hardware LFD (`1.0-120.0 Hz`) still drops idle panel refresh automatically when iOS stops submitting frames; `ONEIOS_DISPLAY_VRR=off` (or boot-arg `display-vrr=off`) disables any `client=disp` LFD uncap write. 0 opts into `sheng-vsync-min..HZ`. Kernel + xnuhost | `83c9f5e7`, `e599dc67` | `1`: v0.1.44 (0.3 ms idle / 7.3-10.5 ms touch), v0.1.48 (3.1 ms p50), v0.1.49; `0`: v0.1.46 (100.7 ms p50 regression) |
-| `boot-args-add=oneios-complete-on-post=1` | `0\|1` | `0` | 0 (2026-11-28): `OneiOSDisplay.cpp` sets `droidvm_virtio_complete_on_post = 0` so the guest display worker waits for the host's scanout copy (`xh-drm-copy` / display helper `done`) before retiring a swap to `backboardd` while keeping `droidvm_virtio_present_pipeline = 1` (Surface 1 still renders in parallel at 120 Hz; `staged/display.rs` guards `IOLockSleep` with `&& !inFlight`). Live S24 Ultra `v0.1.46` logs showed `backboardd` rotates 2 surfaces (not 3), so retiring on post let the GPU overwrite Surface 0 mid-copy (mid-screen horizontal glitch band). 1: retire immediately on post (previous behaviour). Kernel (`OneiOSDisplay.cpp`, `staged/display.rs`) | `83c9f5e7`, `98977e93` | `0`: v0.1.48 SM-S928B (`retired -> flush` 3.1 ms p50, 0 `swap_wait_gated` timeouts), v0.1.49; `1`: v0.1.46 |
-| `boot-args-add=oneios-keep-room=0` | `0\|MiB` | `8` | 8: metal2vulkan keeps at most an 8 MiB free range in each of its pools for the coming placements (`METAL2VULKAN_KEEP_ROOM_MIB`, Droid-VM patch 0027, set by `userland/metal/KeepRoom.inc`); the half block it kept (32 MiB once a pool has 64 MiB) made a new 64 MiB block whenever no block had 32 MiB in one piece: backboardd held 440 MiB of pooled blocks with 264 MiB placed. 0: the runtime's half block (before). `/private/var/ngpu/debug/keep-room-mib` still wins. 624bab3 add-on only (rt has no keep room). Proof: the GM row's `p` nearer `u` | fix/s24-fps-heat-camera | no |
-| `boot-args-add=oneios-compile-s=0` | `0\|1..600` | `120` | Default (unset): non-`backboardd` Metal clients give a pipeline compile 120 s before `Compile(Budget(Time))` while `backboardd` keeps 20 s (`METAL2VULKAN_COMPILE_DEADLINE_S`, `userland/metal/rt/patches/0076-compile-deadline-from-env.patch` for `metal2vulkan-rt`, `userland/metal/m2v-compile-deadline.patch` for legacy `624bab3`, and `CompileDeadline.inc`). Explicit `1..600`: applies to all Metal clients including `backboardd` (for slower GPUs such as Adreno 730 on Galaxy S22+ SM-S906U1, issue #485, without changing S24 Ultra's default; the `galaxy-s22-plus` host row adds `oneios-compile-s=120` by default since #551, and a user's own value wins). `0`: 20 s everywhere. Both `rt` and `624bab3` add-ons (host-tested only, not phone-booted) | fix/s24-fps-heat-camera, #485 | no |
-| `boot-args-add=oneios-camera-notify=0` | `0\|1` | `1` | 1: the capture plug-in's stream posts StreamStarting and StreamStarted around a Start, StreamStopping and StreamStopped around a Stop, as H10ISP's does (ported from Jesvi-iOS; BWFigVideoCaptureDevice waits for StreamStopped); iOS's log `ONEIOS CAMERA: ios: cameracaptured[N]: stream: posted StreamStarted`. 0: none posted (before) | fix/s24-fps-heat-camera | no |
-| `boot-args-add=oneios-m2v-shader-fix=0` | `0\|1` | `1` | **On by default since the merge into main (2026-11-25, the owner: every new fix on; it was off until then).** 1: the Metal translator's Adreno shader fixes, `userland/metal/patches/metal2vulkan` 0101 (a constant table indexed at run time and larger than 4 KiB is read from the shared constant blob instead of a private copy per thread, which an Adreno backs per fiber) and 0102 (pointer constants that are casts or constant GEPs of a blob global are lowered instead of refused); 0: both refused or `Private` as before, the same translations as a plug-in without them. The plug-in sets `METAL2VULKAN_SHADER_FIX=1` unless the boot argument says 0 (`userland/metal/ShaderFix.inc`), read once per process (`0110-shader-fix-switch.patch`) and hashed into the device profile's fingerprint only when on, so the shader cache keeps the two kinds of translations apart and the entries made with 0 are those of a plug-in without the patches. Every Metal client, backboardd included. Metal plug-in only (the boot add-on), 624bab3 add-on only (the rt bridge has no such patches: the switch does nothing there). In xnuhost's `switches:` line since the merge into fix/s24-fps-heat-camera. Proof: iOS's log (`oneios-tool phone pull-log DIR`), each Metal process: `OneiOS shader fix: on (oneios-m2v-shader-fix=1, the default): METAL2VULKAN_SHADER_FIX=1`, or `OneiOS shader fix: off (oneios-m2v-shader-fix=0)`. The first boot with it on translates each shader again (the profile's fingerprint changed). Ported from orumanayurpanjayat-ux/OneiOS `d157b43` (leusernamealadeen), which applied them in every build | port/oruma-2026-11-24 | no (not built into a plug-in yet, not booted) |
-| `boot-args-add=oneios-dont-care=1` | `0\|1` | `0` | rt add-on only. **Off by default since 2026-11-28** (it was 1 in v0.1.36-v0.1.40). 0: Metal's DontCare and MultisampleResolve stores store, as rt's own design needs: rt fixes a store as a rendering begins, and an encoder that ends its rendering early (`RenderCommandEncoder::interrupt`: a memory barrier after a draw that wrote memory, an attachment read's feedback move or shadow copy, a copy of a texture over a buffer, a visibility result's copies) begins it again with `LOAD`, so a `DONT_CARE` store before such a split leaves Turnip's tiles unwritten and the draws before it are lost (garbage where they were; a resolving pass resolves stale samples over them). Read in the code as the cause of v0.1.40's garbage in the middle of the screen during page transitions (userland/metal/rt/README.md, "DontCare stores and split passes"). 1: they are Vulkan `DONT_CARE` on Turnip (rt 0005, Droid-VM 0021's measurement: 37 ms against 9 ms a pass of 64 blended 4x draws), for an A/B of the speed only (`METAL2VULKAN_DONT_CARE_STORES=1`, `userland/metal/rt/RtSwitches.inc`). The 624bab3 add-on has Droid-VM 0021 always | port/m2v-rt | no (the default 0 not booted yet) |
-| `boot-args-add=oneios-queue-priority=0` | `0\|1` | `1` | rt add-on only: 1: the render server's queues at the high global priority (rt 0006, Droid-VM 0012); 0: the driver's default (`METAL2VULKAN_QUEUE_PRIORITY=default`) | port/m2v-rt | no |
-| `boot-args-add=oneios-codec-irq=0` | `0\|1` | `1` | 1 (2026-11-25): (in xnuhost's `switches:` line since the merge into main) the video codec's transport (the staged `DroidVMVirtioMedia.c`, edit 7 of the codec archive) takes its event queue on the media device's SPI (`droidvm,intid`, ArmCpu's `armcpu_spi_attach`) and its event worker sleeps until it, with a guard of 25 ms while a session streams and 1 s otherwise; the command queue keeps `VIRTQ_AVAIL_F_NO_INTERRUPT` (xnuhost answers a command inside its notify, and since this change honours the flag on the media device, `Device::quiet_queues`). 0: the pin's poll, every 1 ms while a session streams and every 50 ms otherwise, both queues `NO_INTERRUPT` (so xnuhost raises nothing). Not exact: on both values events now reach `DroidVMVTHost.cpp` from the event worker only and without the transport's lock (Droid-VM 96e8c1f's order), and a command no longer reaps events while it waits (no command waits on xnuhost). A window without an SPI, or one ArmCpu does not attach (16 slots), is polled as with 0. Not yet in xnuhost's `switches:` line (kept out of `runtime/xnuhost/src/config.rs` while fix/s24-fps-heat-camera edits that list). Proof: `ONEIOS CODEC: transport: interrupt (SPI N), 30 s: ...` with each counters line (`kernel/patches/oneios-hosted/codec/README.md`, "The transport on the interrupt"). Ported from Droid-VM/UniXNU-droidvm 96e8c1f and 2cd4c8e | fix/codec-irq | no (built, not booted) |
-| `boot-args-add=oneios-audio-zero-step=12` | `0..127` | `0` | opt-in speaker volume mute floor (`tools/oneios-tool/crates/oneios-kernel/src/staged/audio.rs`, ported from `YumikoHayamato/OneiOS`): steps `0..=N` of the 128-step speaker volume slider are silenced to gain 0 under either `oneios-audio-curve=0` or `1` (e.g. `12` silences slider 0 on routes that stop at step 12 / -58 dB). 0: only step 0 is silent (S24 Ultra default unchanged). Kernel. Proof: `speaker volume N of 128 (... gain 0)` in `OneiOSAudio.c` | PR #93 | no (not booted) |
-| `boot-args-add=oneios-gpu-role=1` | `0\|1` | `0` | opt-in `OneiOSGPURoleUserClient` for `runningboardd` (`kernel/patches/oneios-hosted/0111-iogpu-role-client.patch`, `iokit/Kernel/IOUserClient.cpp`): 1 answers `runningboardd`'s `AGXAccelerator` open with IOGPU type 1 (`com.apple.private.set-gpu-role`) so `IOGPUDeviceCreate` reads (sel 0/2/4) and `IOGPUDeviceSetAppGPURole` (sel 33) succeed instead of logging `setGPURole:pid: failed due to nil IOGPU device ref`; GPU scheduling is unchanged. 0: off, returns immediately before any dereference. Kernel. Proof: `oneios-gpu-role: runningboardd[PID] opens AGXAccelerator ...` and `oneios-gpu-role: pid P role R (...), call C` | PR #93 | no (not booted) |
-| `boot-args-add=oneios-display-trim-layers=1` | `0\|1` | `0` | opt-in empty-layer swap trim (`kernel/patches/oneios-hosted/0112-display-trim-layers.patch`, `iokit/Kernel/IOUserClient.cpp`): 1 clears empty disabled layers at or past `MaxNumLayers` (never given a surface) from `IOMobileFramebufferUserClient` `swap_submit` masks before `callExternalMethod`, eliminating per-swap `SID: 0x0 ... not found` errors. 0: off, returns immediately before any dereference. Kernel. Proof: `oneios-display: backboardd[PID] swap N disables layers 0x... with no surface ...: taken out of the swap` | PR #93 | no (not booted) |
-| `boot-args-add=oneios-screenrec=1` | `0\|1` | `0` | opt-in CPU scaler stand-in for Control Center Screen Recording (`userland/metal/ScreenRecord.inc`, `24A446` & `24B156`, ported from `YumikoHayamato/OneiOS` `5da0d970`/`64cf85c3`/`d80d0198`): 1 hooks `IOSurfaceAccelerator` inside `backboardd` and opens `CA::ScalerUtil::get_io_service()` using target addresses from `userland/metal/hooks/<target>.json` so `replayd` receives frames (`BGRA`/`RGhA` -> `BGRA`/`420v`/`420f`/`x420`/`xf20`); 0: off, nothing is patched. Metal plug-in (`rt` & `624bab3`). Proof (iOS log, `backboardd`): `OneiOS screenrec: CPU scaler installed (...)` and `OneiOS screenrec: first copy ...` | PR #95 | no (not booted) |
-| `boot-args-add=oneios-prewarm=1` | `0\|1` | `0` | opt-in `NativeMetal` render pipeline prewarm (`userland/metal/PrewarmSwitches.inc` -> `ONEIOS_PREWARM=1`, cap tunable with `oneios-prewarm-max=N`, `1..16383`, default `1024`): 1 keeps render pipeline states in `backboardd`, records descriptors in `<cache>/prewarm2.log` (`SOURCE@SPECIALIZED` keys), and replays them on `QOS_CLASS_UTILITY` 20 s after the first pipeline; 0: off. Metal plug-in. Proof (iOS log, `backboardd`): `OneiOS prewarm switches: ... oneios-prewarm=1` and `prewarm2.log` replay lines | PR #95 | no (not booted) |
-| `boot-args-add=oneios-prewarm-archive=1` | `0\|1` | `0` | opt-in async binary-archive compilation (`userland/metal/PrewarmSwitches.inc` -> `ONEIOS_PREWARM_ARCHIVE=1`): 1 answers `MTLPipelineOptionFailOnBinaryArchiveMiss` in `backboardd` from kept states or compiles a copy asynchronously on `QOS_CLASS_UTILITY` so the first real draw hits a kept state; 0: off. Metal plug-in. Proof (iOS log, `backboardd`): `OneiOS prewarm switches: ... oneios-prewarm-archive=1` | PR #95 | no (not booted) |
-| `boot-args-add=oneios-client-cache=temp` | `persistent\|temp` | `persistent` | sandboxed app shader cache location (`userland/metal/PrewarmSwitches.inc`, `tools/oneios-tool/crates/oneios-ios/src/metal.rs`): `persistent` falls back to `$HOME/Library/Caches/<app>/m2v` so sandboxed apps keep compiled shaders across launches; `temp` (`ONEIOS_CLIENT_CACHE=temp`) disables the persistent fallback and uses only `confstr` cache/temp directories. Metal plug-in. Proof (iOS log): `OneiOS prewarm switches: ... oneios-client-cache=temp` and the once-per-boot shader-cache telemetry line | PR #95 | no (not booted) |
-| `boot-args-add=oneios-hid-lock-key-delay=150` | `0..1000` (ms) | `0` | `LockKeyDelay` published in `HIDEventServiceProperties` on the buttons HID service (`kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp`, ported from `YumikoHayamato/OneiOS` `b4619f8b`): 0 removes `IOHIDKeyboardFilter`'s 150 ms power-key hold on keyboard-conforming `(1, 6)` button devices so power presses reach SpringBoard immediately; `150` restores iOS's own 150 ms hold. Kernel. Proof: `oneios-hid: buttons: LockKeyDelay N ms published in the event service's HIDEventServiceProperties` | `b4619f8b` port | no (not booted) |
-| `boot-args-add=oneios-awdl=0` | `0\|1` | `1` | guest `awdl0` AirDrop/AWDL interface (`kernel/patches/oneios-hosted/net/OneiOSAwdl.cpp`): 1 brings up `awdl0` when the host Wonder 1.5 bridge reports capability (`capable > 0`); 0 disables `awdl0` at boot. Kernel. Proof: `ONEIOS AWDL: off (oneios-awdl=0)` when off | AWDL port | no (not booted) |
-| `boot-args-add=oneios-protect-runs=1` | `0\|1` | `0` | opt-in sparse changed-run flushing in user `pmap_protect` (hosted `0080`): 1 tracks up to 8 changed page runs on user pmaps and flushes only those runs instead of the whole range; 0: off (full-range flush as before). Kernel. Proof: `oneios-protect-runs` diagnostic / reduced unmap count in `perf:` | PR B (`0080`) | no (not booted) |
-| `boot-args-add=oneios-errno-summary=1` | `0\|1` | `0` | opt-in bounded BSD syscall errno summary table (hosted `0034`): 1 aggregates non-zero BSD syscall errnos in a bounded per-boot table in the kernel log; 0: off. Kernel. Proof: `oneios-errno-summary` kernel log table | PR B (`0034`) | no (not booted) |
-| `boot-args-add=oneios-cpu-diag=1` | `0\|1` | `0` | opt-in madvise and Mach timeout diagnostic aggregation (hosted `0114`): 1 aggregates `madvise` and Mach timeout counts in the kernel log; 0: off. Kernel. Proof: `oneios-cpu-diag` kernel log summary lines | PR B (`0114`) | no (not booted) |
-| `boot-args-add=oneios-appleid-compat=0` | `0\|1` | `1` | exec-time injection of the `BSD-2-Clause-Patent` Apple ID, Scoped Activation, and Location compatibility shims (`tools/sapd/compat/`, hosted `0124`, `line: false`; [sapd.md](sapd.md), default `1` per owner 2026-12-07): `1` injects `liboneios-appleid.dylib` into `akd`/`adid`/`accountsd`/`appstored`/`itunesstored`/`amsaccountsd`/`AppStore` (colon-joined with `libhakios-mescal.dylib` when `sapd` is also active), `liboneios-activation.dylib` into `mobileactivationd`, and `liboneios-location.dylib` into `locationd`, gated on each dylib being present under `/System/Library/Extensions/`. `adid` runs ADI/Anisette provisioning with the same passcode-bound keychain write as `akd`, so it gets the keychain downgrade (2026-12-10). On native iKernel the same shims are staged by the native-sapd kit under `/private/var/oneios/native-sapd/lib/` and injected per program by `runtime/ikernel/src/proc.rs` (classified by path, existence resolved once at init so there is no per-spawn stat), reaching the iKernel child as `ONEIOS_IKERNEL_APPLEID_COMPAT`. `0` turns compat shim injection off. Kernel + addon + native. Proof: `OneiOS sapd-inject: <leaf> gets DYLD_INSERT_LIBRARIES=/System/Library/Extensions/liboneios-...` (hosted) or `ikernel: sapd-compat: injecting N shim(s) into <prog>` (native) | `port/switch-appleid-activation`, `feat/appleauthstore-integration` | no (host-tested only, not booted) |
-| `boot-args-add=oneios-auth-compat=0` | `0\|1` | `1` | AppleAuthStore integration (`line: false`): `1` (default) lets hosted XNU inject OneiOS's Apple ID shims and allow AMFI library insertion at exec for the account daemons (`akd`, `adid`, `accountsd`, `cdpd`, `cloudd`, `apsd`); `0` off. Consumed by the hosted XNU exec-injection patch (Stream D). Kernel. | `feat/appleauthstore-integration` | host-tested only (not phone-booted) |
-| `boot-args-add=oneios-store-compat=0` | `0\|1` | `1` | AppleAuthStore integration (`line: false`): `1` (default) lets hosted XNU inject OneiOS's store shims and allow AMFI library insertion at exec for the store daemons (`appstored`, `itunesstored`, `amsaccountsd`, `AppStore`); `0` off. Consumed by the hosted XNU exec-injection patch (Stream D). Kernel. | `feat/appleauthstore-integration` | host-tested only (not phone-booted) |
-| `boot-args-add=oneios-anisette=0` | `0\|1` | `1` | AppleAuthStore integration (`line: false`): `1` (default) runs the on-device `oneios-anisetted` GrandSlam Anisette/ADI provider on `127.0.0.1:6969` (Type 1 and Type 2/AMD headers) so Apple ID and store sign-in need no external server; `0` off. Daemon added by `oneios-fwprep` (hosted) and the native-sapd kit (`oneios-tool`, native path: `com.oneios.anisetted`). | `feat/appleauthstore-integration` | host-tested only (not phone-booted) |
-| `boot-args-add=oneios-fairplay=0` | `0\|1` | `1` | AppleAuthStore integration (`line: false`): `1` (default) publishes the software `FairPlayIOKit` device-identity service so `adid`/`fairplayd` get the device-identity and Anisette provisioning selectors keyed to the persistent OneiOS identity (native iKernel `runtime/ikernel/src/iokit/fairplay.rs`, ported hosted `0118`); content-key / hardware DRM frames are never faked (`kIOReturnUnsupported`). Publishes both Apple driver spellings, `com_apple_driver_FairPlayIOKit` and `AvpFairPlayDriver` (iOS 27.3 `fairplayd.H2` looks the service up as the AVP class and exits before opening a user client when it finds nothing). `0` off. Reaches the iKernel child as `ONEIOS_IKERNEL_FAIRPLAY`. Kernel + native. Proof: `ikernel: oneios-fairplay: FairPlayIOKit started in software (...)` and `ikernel: oneios-fairplay: AvpFairPlayDriver published (...)`. | `feat/appleauthstore-integration` | host-tested only (not phone-booted) |
-| `boot-args-add=oneios-fp-pager=0` | `0\|1` | `1` | AppleAuthStore integration (`line: false`): `1` (default) loads the hosted XNU FairPlay pager driver (`/dev/oneios_fp`, `kern.oneios_fp_stats`) for FairPlay-backed mappings; `0` off. Consumed by the hosted XNU FairPlay pager patch (Stream D). Kernel. | `feat/appleauthstore-integration` | host-tested only (not phone-booted) |
-| `boot-args-add=oneios-fpdec=0` | `0\|1` | `1` | AppleAuthStore integration (`line: false`): `1` (default; compiled in and available) exposes the `fpdec` offline FairPlay decryptor through `oneios-anisetted`'s `/v1/fairplay/*` endpoints; `0` disables the endpoint. Consumed by `oneios-anisetted` (Stream A). | `feat/appleauthstore-integration` | host-tested only (not phone-booted) |
-| `boot-args-add=oneios-store-download=0` | `0\|1` | `1` | AppleAuthStore integration (`line: false`): `1` (default) enables `ONEIOS_STORE_DOWNLOAD=1` in `accountsd`, `appstored`, `itunesstored`, `amsaccountsd` and `AppStore` so free claims (STDQ) and owned re-downloads (STDRDL) use `volumeStoreDownloadProduct` when `sapd` and the Apple ID shims are staged; `0` off. Reaches the iKernel child as `ONEIOS_IKERNEL_STORE_DOWNLOAD` (`runtime/ikernel/src/proc.rs`). Native + hosted. | `feat/appleauthstore-integration` | host-tested only (not phone-booted) |
-| `camera-model=NAME` | 3 to 15 letters and digits ending in `AP` | `ONEIOSV54AP` | `/product unique-model` with the cameras (`runtime/loader/src/machine.rs` `CAMERA_MODEL`, `runtime/xnuhost/src/config.rs` `camera_model_ok`): MobileGestalt's `HWModelDescriptionForCamera` and its four siblings (`...ForAnalytics`, `...ForAudio`, `...ForPowerPerf`, `...ForAutomatedTesting`), and CMCapture's per-model folder (the name less `AP`, linked to V54 by hosted `0088`). Two readers want opposite things: AVGestalt's and CMCaptureGestalt's tables of 41 iPhone models look the upper-cased name less `AP` up, and a name in neither makes VirtualAudio start, while `CommCenter`'s `TelephonyUtilParseHardwareModel` (24B156) reads the string **from the end** and needs `<one letter><digits><suffix>` (everything before that letter is dropped; `AP` gives release type 2). `OneiOSAP` (the default until 2026-12-10) has no digit, so on 24B156 `CommCenter` aborted (`stripLongPrefix: received string parameter with no suffix (non-numeric) characters` -> `unrecognized machine/model` -> `NoBBRadioModule`) and the native radio never came up; `V54AP` parses but is in both tables and stops all audio. `ONEIOSV54AP` parses to exactly what the working `V54AP` boot gave (`V`, 54, `AP`, 2) and its table name `ONEIOSV54` is in neither table. **Not yet A/B booted:** a tagged release must not carry this default before a phone boot compares `frame:`, `touch:` and `thermal:` lines and the camera and audio behaviour. Proof: `camera: unique-model NAME (camera-model=): CMCapture's tables ..., AVGestalt ...` | `9ae1f0c`; `OneiOSAP` 2026-11-23 to 2026-12-10 | `OneiOSAP` booted with audio; `V54AP` broke audio on 2026-11-23; `ONEIOSV54AP` not booted |
-| `s26-cellular=0\|1` | `0\|1` | `0` | Opt-in native baseband experiment for matching SM-S948B / m3q / SM8850 on Android 17 exclusive Takeover (`line: false`, shown in OneOS -> Switches -> Cellular; re-run `sync-v54` after changing in iKernel so `CommCenter` and cellular daemons are restored). `native-cellular=0` always wins; other devices ignore this key. [Requirements and rollback](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). | BlueOutside backport + `fix/cellular-switches-and-s26-sync` | Opt-in (SM-S948B); catalog exposure and `sync-v54` support host-tested only (not phone-booted) |
-| `native-cellular=0\|1` | `0\|1` (unset: automatic in hosted XNU, off in iKernel) | `0` in Switches / unset in `xnuhost.conf` | the native modem bridge in Takeover (`line: false`, shown in OneOS -> Switches -> Cellular; `runtime/xnuhost/src/session/board.rs` and `bridges.rs`, `runtime/xnuhost/src/ikernel_host/run.rs`, `kernel/patches/oneios-hosted/baseband/`, [cellular.md](cellular.md)): in hosted XNU, unset selects the native radio automatically on a physically matched S24 Ultra / S25 Ultra with Android 17, an exclusive Takeover session and a rebuilt baseband kernel (`0` keeps the legacy path, `1` is a strict request); in iKernel, native baseband is opt-in (`1` enables it in Takeover and restores `CommCenter` on `sync-v54`, `0` overrides `s26-cellular=1` and `ONEIOS_IKERNEL_BASEBAND=1`, and startup logs `ikernel: baseband: disabled (<reason>)` when off). S24 Ultra defaults are unchanged. The guest baseband ABI (the matching dictionary, the selectors, `ABPInterfaceUnit`, `bootstage`) supports **24A446** and **24B156**. `host state: link 0, stage 0` in the kernel log means the guest never sent an accepted open for `qmux1`/`qmux2`, or the host's pipe failed; the lines that say which step failed are `oneios-baseband-abi-v1: N operating interfaces published` and `<proc> opens interface qmux1 (user client type N)`. Proof: `cellular: native modem bridge enabled` (hosted XNU) or `ikernel: baseband: listening on ...` / `ikernel: baseband: disabled (...)` (iKernel) | `0f34f14c` (#194) + `fix/cellular-switches-and-s26-sync` | hosted XNU: yes (S24 Ultra, S26 base and S26 Ultra; 24A446 and 24B156); Switches catalog exposure and iKernel diagnostics: host-tested only (not phone-booted) |
-
-### The Metal add-on: 624bab3 or rt
-
-Not a key of `xnuhost.conf`: which boot add-on (`image/kernel.kc.gpuaddon`) the Mac stages, with
-`oneios-tool phone addon FILE` (and `phone addon --remove` for the image's own plug-in). Both carry the same Turnip and
-the same camera plug-in; they differ in the bridge's runtime (`userland/metal/rt/README.md`).
-
-| Add-on | Built by | Default | What |
-|---|---|---|---|
-| rt | `oneios-tool release` (default) / `oneios-tool build guest metal` | **yes for releases** (since v0.1.38) | metal2vulkan `development` d8735b75 (`metal2vulkan-runtime` 0.2) with `userland/metal/rt/patches` 0001-0038 and the rewritten bridge |
-| 624bab3 | `oneios-tool release --metal-legacy` / `oneios-tool build guest metal --no-metal-rt` | fallback only (publishing requires `ONEIOS_ALLOW_LEGACY_METAL=1`) | the old runtime and its 56 patches; kept as the fallback |
-
-Each build writes `NativeAdrenoMetal.runtime` (`624bab3` or `rt`) beside its bundle; the CDHashes of a pair the Mac
-was given are in that hand-off, and `oneios-tool phone sums` shows the staged one.
-
-Not switched, on purpose:
-
-- drm2kgsl 0010 (78c4b86: no abort at a context's end with a refused blob) and the kill-of-pid-0 guard (df485a0): crash
-  fixes; off is the abort.
-- The fatal-signal lines and end records (df485a0, fork bd4bbf2), the Wi-Fi traffic line (cbf97ea), the memory
-  pressure line (3b8742a), `perf: qos:`, `thermal: 30 s clocks:`, `cpu: policyN: governor`, the E/P hand-off count
-  (03d85ac), the `host_wait%` column (3b36ff0), 0095's `thread calls:` line: logging only.
-- The encoder helper's binder threads and its open watchdog (b3da193): the fix of the hang and its log line.
-- Older keys that already were switches: `map-defer`, `gpu-level`, `gpu-priority`, `cpu-pin`, `ram-*`, `pen`,
-  `encoder`, `wifi` (docs/booter.md section 1).
+1. For a local draft, use `oneios-tool switches --json --runtime DIR` and
+   `oneios-tool conf lint FILE --runtime DIR`. Without `--runtime` these commands
+   use the host tool's catalog. See [configuration commands](../tools/oneios-tool/commands/configuration.md).
+2. For an authorized phone change, confirm the target and stop iOS.
+   Save `oneios-tool phone conf show` privately, including whether the key was absent.
+   Review [precedence](booter-options.md#check-settings) and [boot arguments](booter-options.md#guest-boot-arguments).
+3. Run `oneios-tool phone conf set KEY=VALUE` and read it back with `oneios-tool phone conf show`.
+   The mutable `/data/local/tmp/oneios/config/xnuhost.conf` overrides image settings.
+   It needs no rebuild, staging or manifest edit.
+4. On the next requested boot, compare `host:`, `versions:`, `switches:`, `boot-args:`
+   and the consumer's log. `not at the default` highlights overrides. The catalog's
+   `line: false` entries are absent from `switches:`. Verify the behavior separately.
+5. If a check fails, stop further changes. Restore the saved value with `conf set`
+   or use `oneios-tool phone conf unset KEY` if it was absent. Check for other edits
+   first. A persisted launchd change can need [additional recovery](#camera-daemon-and-flashlight).
 
 ## A sample `xnuhost.conf` fragment
 
-Every switch at its default (the build's behaviour). Change one line to turn one change back:
+A local draft for hosted XNU might contain only these changes. Do not copy a full
+catalog into a session. It would override device defaults.
 
 ```text
-# docs/switches.md: every switch at its default
-session-mode=hosted
-takeover-stops=default
-stop-loop=wait
-takeover-reclaim=1
-takeover-swappiness=keep
-task-trim=1
-timer-coalesce=1
-ram-fit-terms=tasks
-ram-ondemand=0
-uclamp-rule=work
-gpu-down=governor
-gpu-kgsl-ui-rb=0
-gpu-off-level=1
-gpu-blob-entries=65532
-wifi-ring-wait=1
-wifi-send-wait=1
-wifi-buffers=1
-wifi-joined-scan=cache
-encoder-10bit=main10
-encoder-warmup=1
-display-post=apart
-display-present=ahb
-display-ack=done
-decoder=auto
-decoder-codecs=h264,hevc,vp9,av1
-astc=1
-sensors=auto
-sensors-hz=50
-sensors-light=auto
-product-id=auto
-memory-class=off
-brightness-hold-off=0
-haptic-min-intensity=0
-# Opt-in Gunyah / crosvm VM switches (all line: false — omitted from xnuhost's switches: line; docs/gunyah.md):
-# vm-backend=xnuhost
-# gunyah-mem-mib=0
-# gunyah-vcpus=0
-# gunyah-crosvm=
-# gunyah-force=0
-# (oneios-motion and oneios-als-spu are not written here: xnuhost adds them when the hub gives the parts; a value
-# written here is kept as it is, so oneios-motion=0 would turn the motion devices off)
-# kernel and plug-in switches (boot-args-add appends to boot-args; set only the words you change — xnuhost takes at most
-# 511 bytes on one boot-args-add= line; all thirty-six defaults listed here for reference):
-# boot-args-add=oneios-wifi-rssi=1 oneios-telemetry-jobs=0 oneios-pool-cut=1 oneios-pressure-big=512 oneios-disable-allowed=1 oneios-nested-exact=1 oneios-upgrade-flush=0 oneios-fill-fast-fault=1 oneios-audio-rt=1 oneios-audio-curve=1 oneios-codec-irq=1 oneios-idle-spares=1 oneios-bo-cache-idle=1 oneios-keep-room=8 oneios-dl-full=1 sheng-vsync-min=60 sheng-vsync-fixed=1 oneios-compile-s=120 oneios-snapshot-astc=0 oneios-camera-notify=1 oneios-m2v-shader-fix=1 oneios-dont-care=0 oneios-queue-priority=1 oneios-complete-on-post=0 oneios-audio-zero-step=0 oneios-gpu-role=0 oneios-display-trim-layers=0 oneios-screenrec=0 oneios-prewarm=0 oneios-prewarm-archive=0 oneios-client-cache=persistent oneios-hid-lock-key-delay=0 oneios-awdl=1 oneios-protect-runs=0 oneios-errno-summary=0 oneios-cpu-diag=0
+display-post=serial
+boot-args-add=oneios-hid-lock-key-delay=150
 ```
 
-## Tests
+`display-post` changes the SHM helper. The second line restores the guest's 150 ms
+power-key delay. Merge with existing words. Replacing `boot-args` replaces the
+entire command line. The current limit is 4,095 bytes plus NUL (1,023 plus NUL
+for older kernels). An existing word takes precedence over an addition.
 
-- xnuhost: `config::tests::the_switches` (each key's values and refusals, the image's conf and the command line over
-  it, the switches line), `config::tests::ram_config` (`task-trim=0` 3528 MiB fit; `ram-fit-terms=old` 5688 MiB fit
-  with the lock, a given key wins, 1 GiB headroom unlocked), `gpu3d_kgsl::policy::tests::down_with_a_wide_clock_range`
-  (`gpu-down=bottom` stays at the top in the phone's case), `cpu::tests::release_floor` (`uclamp-rule=all`'s floor).
-- Display (fix/frame-path): `config::tests::the_switches` (`display-post`), `display::tests::the_serial_post_option` (the
-  options message after the hello with `serial`, none at the default), the helper's `test_run_serial` (a frame waits for
-  the post before it) and `test_run_answers_before_the_post` (the default: answers within 50 ms of 100 ms locks).
-- Display (`display-ack=send`, perf-s24u-120fps 2026-12-03): `display::tests::the_send_answer` (both its cases: a frame
-  answered at the send exactly once, the helper's own answer recorded and never answered again; a helper 3 frames behind
-  takes the done answer back, its last frame answered by the 100 ms timeout), `config::tests::the_switches` (its values,
-  a refusal, the default `done`, the word in the line) and `config::tests::the_catalog` (the catalog row agrees with the
-  parser). `display_boot_args` (config::tests: `sheng-vsync-grid=1` goes on the boot args with `send`, and not where a
-  word is given already). Full `cargo test -p xnuhost` 262 passed, `cargo fmt --check` clean. Not booted.
-- Bridges: `switches::tests::words_and_defaults`, `wifi::uplink::tests::no_wait_when_switched_off`; the encoder's
-  `switches::tests::words` (with `decoder-codecs=`'s words); the decoder's `tests/decoder.rs` (`decoder=off`: the card
-  and the formats of an encoder only; `decoder-codecs=vp9`: VP9 alone).
-- Metal: metal2vulkan's `tests::spares` (12, fix/gpu-blobs); the plug-in of this build is made with the patch.
-- Kernel: 0096 applies after 0095; the kernel of this build has both boot-args (`strings`).
-- Kernel: 0097 applies after 0096 (`git apply --check` on the patched tree). Built on the laptop with `HOSTED_OUT=wired ONEIOS_CRYPTO=original` and the series less 0095 (its `recount.c:753` panic is fixed apart): `xnu.macho` `9a604844`, 412 s, releasable; prelinked to `out/kernel/24A446-wired/kernel.kc` `2890c098` (`.hashes` `cfd918a8`), audit 0 failures, stubs-check 666 good 0 bad; `kernel/tests/host.sh` 8 of 8. `config::tests::the_switches` has `oneios-pressure-big=0`. Merged after the fixed 0095 (2026-11-24) and built again with the whole series: `xnu.macho` `32f88a27` (182 patches, releasable), `kernel.kc` `e79886d9` (`.hashes` `e06b673d`), audit 0 failures, stubs-check 666 good 0 bad; `kernel/tests/host.sh` 10 of 10, `cargo test -p xnuhost config::` 16 passed. Under qemu-aarch64 (8 vCPUs, 4 GiB, the integration runtime) 20 minutes, no panic, SpringBoard at +247 s, `oneios-wired` and `oneios-pressure` every 60 s; no pressure rise there, so the default 512 itself is not exercised (kernel/patches/oneios-hosted/README.md, "0097").
-- Kernel: 0098 (`oneios-disable-allowed`) and 0100 (`oneios-kill`, logging) apply after 0097; `kernel/tests/host.sh` builds 0098's rename from the patch with a made-up plist (all 11 of host.sh pass), and the same rename of the real 24A446 plist leaves a plist plistutil reads, only the 19 keys changed. Built with `HOSTED_OUT=disallow ONEIOS_CRYPTO=original` (184 patches): `xnu.macho` `7ecd6622`, releasable; `kernel.kc` `a07f5426` (`.hashes` `80688378`), audit 0 failures, stubs-check 666 good 0 bad. `config::tests::the_switches` has `oneios-disable-allowed=0` (16 passed). Not booted.
-- Kernel: `oneios-audio-rt` (fix/audio-late): the audio archive built against `HOSTED_OUT=wired`'s tree (`oneios-tool kernel gen audio`, no warning); `cargo test -p oneios-kernel` (the edit list on the synthetic source, the staged hash); `config::tests::the_switches` has `oneios-audio-rt=0`. Then the kernel, built on the laptop with the whole series (`HOSTED_OUT=audiolate ONEIOS_CRYPTO=original`, 686 s, 182 patches, releasable): `xnu.macho` `6d40f8e0`; prelinked to `out/kernel/24A446-audiolate/kernel.kc` `853068df` (`.hashes` `fa7166ba`), audit 0 failures, stubs-check 666 good 0 bad; `kernel/tests/host.sh` 10 of 10. Not booted.
-- Kernel, merged (0098, 0100 and `oneios-audio-rt`): built from the merged tree, `xnu.macho` `0f51c0e3` (184 patches, releasable), `out/kernel/24A446-merged/kernel.kc` `af1321f7` (`.hashes` `ef107ec1`), audit 0 failures, stubs-check 666 good 0 bad; `kernel/tests/host.sh` 11 of 11, `cargo test -p xnuhost config::` 16 passed (`the_switches` with both). Not booted.
-- Fork: `OneiosScriptTest.theStopLoopLooksOnceASecondWithARuntimeFromBeforeThePropertyWait` (`stop-loop=poll`: no
-  `--prop-wait` call, its line).
-- Kernel: 0101 (fix/unmap-fanout) applies after 0100 (`git apply --check` on the patched tree). Built on the laptop with
-  `HOSTED_OUT=unmap ONEIOS_CRYPTO=original` and the merged series (185 patches): `xnu.macho` `346e8b67`, 415 s,
-  releasable; prelinked to `out/kernel/24A446-unmap/kernel.kc` `a041bc20` (`.hashes` `c81e4ea7`), audit 0 failures,
-  stubs-check 666 good 0 bad; `kernel/tests/host.sh` 10 of 10. xnuhost `timer-coalesce`: `config::tests::the_switches`
-  (its values, a refusal, the line with the three kernel switches); `runtime/host-tests.sh` (no qemu part): lint,
-  lint-android, port, links and package pass; workspace 100 of 101 in onebridges, the one failure
-  `audio::test_audio_helper::audio_helper` (`underruns` 1, a test that needs the host to run its threads on time; it
-  passed run alone, and this change touches no bridge). Before the owner's no-qemu rule, two partial qemu boots of
-  the same code (all four off against the defaults): kernel/patches/oneios-hosted/README.md "0101". Not booted on the
-  phone.
-- The integration build of 2026-11-24 (main d3b802f: takeover-ram, m2v-update, frame-path, m2v-rt, hw-decode, with
-  main's 0098, 0100 and 0101; fork e00fb92), on the build laptop: `runtime/host-tests.sh` passes (361 cargo results, 0
-  failed; qemu boot skipped), `kernel/tests/host.sh` 11 of 11, `config::` 16 passed, the fork's `./gradlew test
-  --rerun-tasks` 734, 0 failures. Kernel `HOSTED_OUT=i2 ONEIOS_CRYPTO=original` (185 patches, the decoder's codec
-  edit): `xnu.macho` `4fb1cf6a`, releasable; `kernel.kc` `4db993fc` (`.hashes` `e1b3ee7e`), audit 0 failures,
-  stubs-check 666 good 0 bad. Add-ons with the camera plug-in (`fda818f2`): 624bab3 (NativeAdrenoMetal `080821ef`,
-  Turnip `5652c89d`; 12,330,152 bytes) and rt (`7a398d78`, `bbe6c736`; 9,538,920 bytes). Runtime 0.1.21-dev
-  `0fc186a8` (xnuhost `7f33cd68`, oneios-encoder `79bc4a70`). APK 0.5.87 (216) `b5d72170`, the shared debug key.
-  Handed to the Mac as `out/handoff/integration2-d3b802f/`. Not booted.
-- Kernel: `oneios-audio-curve` with `oneios-audio-rt` (fix/audio-volume-rt: fix/audio-late merged on main e882296, and
-  the volume curve), on the build laptop: `cargo test -p oneios-kernel` (17 + 15: `the_volume_curve_is_shengs`, the
-  edit list on the synthetic source), `cargo test -p xnuhost config::` 20 passed (`the_switches` with both words),
-  `kernel/tests/host.sh` 13 of 13. Kernel `HOSTED_OUT=audiovol ONEIOS_CRYPTO=original` (193 patches, releasable; the
-  audio archive compiled without a warning): `xnu.macho` `68774879`; prelinked to `out/kernel/24A446-audiovol/kernel.kc`
-  `ff1c70e5` (`.hashes` `b32aeb51`), audit 0 failures, stubs-check 666 good 0 bad; the staged `DroidVMAudio.cpp`
-  `6769f38c` (45,220 bytes) in `golden/staged.sha256`. `runtime/host-tests.sh` (no qemu part): workspace, lint,
-  lint-android, port, links and package pass; `audio::test_audio_helper::audio_helper` run alone passed (112 s, load
-  average 11.9 at its start, 5.0 at its end). Runtime 0.1.27-dev at 1c3e86a (xnuhost `b3581f79`) and the kernel handed
-  to the Mac as `out/handoff/audiovol-1c3e86a/`. Not booted.
-- fix/s24-fps-heat-camera (2026-11-25, build laptop; `docs/s24-fps-heat-camera.md` "The fixes on this branch"):
-  `config::tests::the_switches` (the seven new words in the line, `astc`'s values and a refusal),
-  `config::tests::host_device` (the A56's `astc=0`; a command line's `astc=1` wins), `hw::test_hw_backend::host_device`
-  (`astc` a device key), `loader.rs` `machine_identity_tree` (both feature-set lists with and without `astc`),
-  `oneios-kernel` `golden.rs` (LEGACY fits the pinned NativeLegacyDisplay.cpp), `oneios-sym` `synthetic.rs`
-  `strings_pointers_and_page_pairs`; `kernel/tests/host.sh` 13 of 13; `userland/camera/tests/host.sh` (26 and 101
-  checks); `runtime/host-tests.sh` (no qemu part): lint, lint-android, port, links and package pass; the workspace (`cargo test --workspace --no-fail-fast`) 397 of 398, the one failure `audio::test_audio_helper::audio_helper` (1 underrun: a test that needs the host to run its threads on time; it failed under a load average of 21 from other agents' builds, passed in this branch's first run, and this branch changes no audio code). Kernel `HOSTED_OUT=s24fps ONEIOS_CRYPTO=original` (193 patches):
-  `xnu.macho` `8971ecc9`, releasable, has `sheng-vsync-min` and `oneios-display: refresh range`; `kernel.kc`
-  `a821fd1e` (`.hashes` `196e4c94`), audit 0 failures, stubs 666 good 0 bad. Add-on (624bab3 with
-  `m2v-compile-deadline.patch` and the four new `.inc` files, + the camera plug-in): NativeAdrenoMetal `25bfacc8`,
-  Turnip `ffee9a7c`, H9ISP `59c042c5`; 12,333,520 bytes. Not booted.
-- fix/s24-fps-heat-camera round 2 (2026-11-25, build laptop, after the merge of main a1200e5): `runtime/host-tests.sh`
-  (no qemu part): workspace (404 passed, 0 failed, `audio::test_audio_helper::audio_helper` among them), lint,
-  lint-android, port, links (the cdylib with the AHardwareBuffer and ASurfaceTransaction imports links with `-z defs`),
-  package pass. `display-present`: `config::tests::the_switches` (its values, a refusal, the default `ahb`, the word in
-  the line, with `oneios-m2v-shader-fix`), `display::tests::the_serial_post_option` (the options after the hello: bit 1
-  alone at the defaults, both bits with `serial`, no message with `window`), the helper's `test_present_choice`,
-  `test_present_fallbacks`, `test_present_ring`, `test_present_in_flight_and_release`, `test_present_gives_up`,
-  `test_present_run`. The Metal ports: `cargo test -p oneios-ios` (`the_camera_edits_apply_once_each` with the 3c46b5e
-  edit), `git apply --check` of `turnip-submit-split.patch` on the staged Mesa; `userland/camera/tests/host.sh` (26 and
-  101 checks); `audio_helper` again alone: passed. Built: the add-on (NativeAdrenoMetal `4054ab4c`, Turnip `90adff87`,
-  H9ISP `59c042c5`; 12,334,688 bytes; its strings have the Turnip warning, `METAL2VULKAN_COMPILE_DEADLINE_S` and the
-  shader fix's line), runtime 0.1.28-dev at 8ded46c (xnuhost `44bbc51c`, liboneios-display.so `4994ef8d`), the kernel of
-  e84a46e unchanged; handed to the Mac as `out/handoff/s24fps-8ded46c/`. Not booted.
-- Not tested on a phone: any non-default value, and most defaults (column "Phone").
+## Read the tables
 
-## Found while building the Metal plug-in (2026-11-23; shader fixes enabled 2026-11-24)
+- Use `0` and `1` for booleans. The xnuhost flag parser also accepts `no`/`yes`
+  and `false`/`true`. Kernel and plug-in arguments have their own parsers.
+- [CLI and configuration keys](booter-options.md) include controls outside the
+  [Switches catalog](../runtime/switches/src/lib.rs). Known keys with invalid values
+  fail setup even where malformed lines and unknown keys only warn.
+- [S24 Ultra defaults](../runtime/bridges/hw/host_device.rs) include takeover,
+  `display-ack=send`, `gpu-level=hold`, `gpu-anim-hold-ms=1200`,
+  `cpu-ui-hold-ms=250`, `sensors-hz=20` and `ram-session-reserve=2048M`.
+  DRM takeover also selects `gpu-kgsl-ui-rb=1`. Keep the 640 thermal clamp
+  and 30,000 ms relaxation dwell. A matching chipset alone does not select this profile.
+- A setting's presence establishes parser support only. See the
+  [original switch-by-switch measurements and provenance](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/switches.md#L27-L140)
+  for the tested builds. They predate some profile changes.
 
-- `userland/metal/patches/metal2vulkan/0101-0103` are copied into the staged tree as `90101-...`; the base's
-  `build-adreno-metal-bridge.py` applies a fixed list of names, not every `*.patch`. Until 2026-11-25 no plug-in built
-  here had them. Since then (port/oruma-2026-11-24) `ios metal-stage-edit` appends 90101, 90102 and the switch 90110
-  to the bridge's list, behind `oneios-m2v-shader-fix` (the table), on by default since the merge into main (2026-11-25). 0103 stays in no list: it does
-  not apply on the bridge's stack (`crates/metal2vulkan-runtime/src/memory.rs`, checked 2026-11-25 on the pin plus the
-  51 patches of the base's list and OneiOS's three).
-- `build-turnip-darwin.py` re-uses an existing `build/mesa-tu-ios27` with `meson configure` (options only), so a
-  changed cross file never reached it (the helper of fix/gpu-blobs removed the directory by hand). `build.sh turnip`
-  now keeps the cross file's inputs (the SDK, the four tools `xcrun --find` gives, the script's `cksum`) in
-  `build/mesa-tu-ios27.cross-inputs` and removes the directory when they changed; a directory with no record is kept
-  and recorded.
-- (2026-11-25, fix/s24-fps-heat-camera) After the merge of main's 90101, 90102 and 90110 the bridge script stopped:
-  `Translator source differs from the pinned revision plus its recorded patches`. The staged translator
-  (`out/metal/root/.cache/gpu-reference/metal2vulkan`) had this branch's `m2v-compile-deadline.patch` applied right
-  after `m2v-idle-memory.patch`, and the script takes only the pin plus a prefix of its list, which now has the three
-  shader patches first. `build.sh stage` now keeps a checksum of the staged bridge script and every translator patch
-  in `build/m2v-patches.stamp`; when it changed (or no stage recorded one and the tree has changes) the source goes back
-  to the pin, said in a `metal: the translator's patch list or a patch changed since the last stage: ...` line, and
-  the script applies the whole list.
-- (2026-11-29) `build.sh stage` now keeps an analogous checksum of `adreno-compiler-inputs.json`, its recorded Mesa
-  patches, and OneiOS's five Mesa patches in `build/mesa-patches.stamp`; when it differs (or is missing), `mesa-work`
-  resets to the pin (`checkout -- . && clean -fd`) and re-applies the whole list instead of relying on per-patch
-  `--reverse --check`.
+## Configuration keys
 
-### Camera daemon and flashlight
+### Android takeover
 
-OneiOS no longer disables `com.apple.cameracaptured` as a device default. The old workaround
-only applied to SM-S928B on iOS 27.2.1 (24B156) in 3D DRM Takeover; it reduced CPU retries
-on missing Metal compute pipelines but could also stop the flashlight from working.
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `session-mode` | hosted, takeover | `hosted` | The [switch](../runtime/scripts/oneios_switch.sh) manages Android resources. iKernel requires takeover. Hosted XNU can use either mode. |
+| `takeover-stops` | default, none, LIST | `default` | Stop cameraserver, mediaextractor, media.tuner, perfmond and wificond. Keep mediametrics for codecs. `none` clears this list. DRM can still stop SurfaceFlinger and the composer. See [allowed lists](booter-takeover.md#services-and-touch). |
+| `stop-loop` | wait, poll | `wait` | Wait on init properties. The legacy fallback reads `getprop` once per second. |
+| `takeover-reclaim` | 0, 1 | `1` | After stops, sync, drop caches and compact zram before sizing RAM. Cleared caches cannot be restored. |
+| `s25-case-cpu-cap` | 0, 1 | `0` | SM-S931B, pa1q, SM8750 only. `lrp` at 45/47 °C caps CPU clocks at 80/60%. |
+| `takeover-swappiness` | keep, 0–200 | `keep` | Save and restore `vm.swappiness`. Hosted XNU leaves it alone by default. iKernel uses 0 unless overridden. |
+| `clocks-top` | hardware, oneui | `hardware` | `oneui` preserves Android CPU ceilings with a 60% floor before thermal limits. S25 and S26 Ultra use it. [Issue #121](https://github.com/akshaynexus/OneiOS/issues/121) recorded 4.47 versus 3.28 GHz and 55.7 °C case. |
 
-A rebuilt hosted kernel restores a saved disabled entry before launchd starts. Explicit job
-disables still take precedence. When using an older kernel with a Data store affected by
-the old workaround, merge `com.apple.cameracaptured` into your existing
-`oneios-enable-jobs=` list and remove it from any explicit disable list. Reboot the guest
-once. This policy change doesn't fix the Metal pipeline or prove camera preview support.
+Keep [return safeguards](hardware-power.md#takeover-clock-and-return-policy) active on every phone.
+Battery at or above 55 °C requests return and latches a 60% CPU ceiling or a stricter
+active limit. A cooler case cannot clear it.
+
+### Hosted CPU and memory
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `task-trim` | 0, 1 | `1` | Drop idle host mappings. [Sizing](booter-machine.md#size-the-window) budgets 150 awake tasks. Under pressure use at most 10 s idle and a 30 s re-trim cooldown. The previous 512 MiB margin and 2 s threshold caused repeated trimming in v0.1.49. |
+| `ram-ondemand` | 0, 1 | `0` | Experimental lock-on-fault with free reporting conflicts with the fixed RAM requirement. Keep prefault, `mlock` and `ram-giveback=0`. |
+| `timer-coalesce` | 0, 1 | `1` | Rearm a vCPU timer only for an earlier deadline. Ignore early signals after defer or cancellation. |
+| `non-pac-emu` | auto, 0, 1 | `auto` | ARMv8 compatibility for older CPUs. See the [Mi A3 results](laurel-sprout.md). |
+| `a64-table` | PATH | `auto-discover` | Optional A64T v1 page table for [compatible guests](a64-lowering.md). The host can discover the sidecar. |
+| `ram-fit-terms` | tasks, old | `tasks` | `old` selects 768 MiB locked or 1 GiB unlocked headroom, 8% page tables and no task or hold cost. Explicit terms still win. With trim off this matches v0.1.19. |
+| `uclamp-rule` | work, all | `work` | Boost frame work only, zero for idle, background and utility. `all` broadens the boost to every started vCPU and non-background iOS thread. |
+| `cpu-ui-hold-ms` | 0–10000 | `0` | With `work`, hold the last interactive clamp across idle intervals for this many milliseconds. |
+| `frame-gap-probe` | 0, 1 | `0` | Sample per-vCPU `schedstat`, guest turns, idle and runqueue wait between flushes. Account for [measurement overhead](phone-benchmark.md#interpret-the-report). |
+
+### Graphics and display
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `gpu-down` | governor, bottom | `governor` | Leave peak when a frame fits the estimated governor clock. `bottom` tests against the slowest level and can keep the GPU at peak. |
+| `gpu-kgsl-ui-rb` | 0, 1 | `0` | Use KGSL priority 8 outside Android’s UI ring. Value 1 uses priority 4 for render server and foreground app. See the [DRM exception](../runtime/xnuhost/src/config.rs). |
+| `gpu-off-level` | 0, 1 | `1` | Hold `KGSL_CONSTRAINT_PWR_MIN` while the display is off. Zero leaves standby wakes to the governor. |
+| `gpu-blob-entries` | 16384–65532 | `65532` | Maximum 3D blob entries. 16,384 refused an 80 MiB blob of separate pages. A refused blob must never abort teardown. |
+| `display-resolution` | auto, balanced, native | `auto` | [iKernel](native-supervision.md) uses the profile. `balanced` requests 1179×2556 @3x (S25 Ultra). `native` requests full panel @3x. Explicit dimensions win. |
+| `display-hz` | auto, 60, 120 | `auto` | S24 Ultra targets 120 Hz, S25 Ultra 60 Hz. Explicit `hz` wins. Check heat and achieved refresh independently. |
+| `display-post` | apart, serial | `apart` | Read while posting. `serial` waits for the previous post. See [SHM helper](../runtime/display/README.md). |
+| `display-present` | ahb, window | `ahb` | Prefer AHardwareBuffer with window fallback. `ONEIOS_DISPLAY_PRESENT` wins. Based on YumikoHayamato/OneiOS `cdb297bbf`. |
+| `display-drm-gpu-blit` | 0, 1 | `0` | Experimental atomic DRM/Vulkan copy, off on all profiles. Requires confirmed retirement. Even fallback to CPU suppresses early acknowledgement when requested. |
+| `display-ack` | done, send | `done` | `done` waits for copy (1.3–5.7 ms observed). `send` answers on queue while SHM has fewer than three earlier unconfirmed frames or the DRM mailbox is empty. Backpressure restores `done`. Above 60 Hz this can add `sheng-vsync-grid=1`. |
+| `astc` | 0, 1 | `1` | Expose `APPLE2` and `MTL2,2` fallbacks. A55 and A56 disable them. Device-tree changes can invalidate identity caches. |
+
+Compare [pacing](gpu-pacing.md) and [phone results](gpu-measurements.md) on the same
+backend. A flush acknowledgement and a confirmed presentation measure different events.
+
+### Wi-Fi and video
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `wifi-ring-wait` | 0, 1 | `1` | Wait for a receive-ring kick, up to 20 ms for data or 50 ms for station traffic. Zero drops immediately. |
+| `wifi-send-wait` | 0, 1 | `1` | On `EAGAIN` wait for send capacity, bounded at 256 frames and 20 ms. Zero fails immediately. |
+| `wifi-buffers` | 0, 1 | `1` | Request 4 MiB receive and 1 MiB send buffers on the `wlan0` packet socket. Zero uses kernel defaults. |
+| `wifi-joined-scan` | cache, low, plain | `cache` | Reuse joined-scan results up to 120 s, then request low priority. `low` always requests it. `plain` omits flags. |
+| `encoder-10bit` | main10, 8bit, nv12 | `main10` | Accept P010 and try HEVC Main10. `8bit` keeps P010 but uses its high bytes. `nv12` withdraws P010. |
+| `encoder-warmup` | 0, 1 | `1` | Open HEVC on first virtio-media session. Zero waits for encode. Binder workers and the open watchdog remain. |
+| `decoder` | auto, off | `auto` | Offer hardware decode when available. Hosted XNU also needs the encoder device. |
+| `decoder-codecs` | LIST | `h264,hevc,vp9,av1` | Comma-separated subset. Omitted formats fall back to software where supported. iKernel reads decode controls independently. |
+| `decoder-av1-seq` | 0, 1 | `0` | Keep only the last leading AV1 sequence header. S25 Ultra sets 1. [Issue #666](https://github.com/akshaynexus/OneiOS/issues/666) has host coverage only. No app toggle. |
+
+Check [network counters](hardware-wifi.md) and [codec capabilities](hardware-video.md).
+Hosted media reserves 48 MiB when enabled. Encoder helper test flags are not automatically
+xnuhost settings.
+
+### Input and sensors
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `touch-rim-mm` | 0–20 | `0` | iKernel snaps only the initial DOWN near the top or bottom edge. MOVE remains raw and UP repeats the last point. S26 Ultra uses 5 mm. |
+| `sensors` | off, auto, ssc | `auto` | Probe SSC service 400 over QRTR for motion and front light. `auto` can fall back to rear light. `ssc` disallows that fallback. `off` skips the hub. |
+| `sensors-hz` | 5–200 | `50` | Requested accelerometer and gyro Hz. Limit magnetometer to 25. Mi A3 requests 25 and several Galaxy profiles use 20. |
+| `motion-coalesce` | 0, 1 | `0` | Bound motion delivery to the requested rate on SM-S911B and SM-S948B. Separately, `s24-motion-coalesce=1` defaults on for SM-S928B and SM-S928U. |
+| `sensors-light` | auto, 0–7 | `auto` | `auto` picks the first ambient light sensor whose name and vendor omit “rear”. A number selects the hub index. |
+| `brightness-hold-off` | 0, 1 | `0` | Defer nonzero writes until wake. `ONEIOS_BRIGHTNESS_HOLD_OFF` wins. From Clysmic590/OneIOS-s25plus `ddb13693`. |
+| `haptic-min-intensity` | 0–1000 | `0` | Skip requests below the threshold. `ONEIOS_HAPTIC_MIN_INTENSITY` wins. From YumikoHayamato/OneiOS `6b1b1976`. |
+| `touch-rotate` | 0, 90, 180, 270 | `0` | Rotate iKernel touchscreen coordinates clockwise to match the display. |
+| `touch-wake-gesture` | 0, 1 | `1` | Forward existing firmware wake events on supported native OLED takeover phones. Leaves touch power and firmware settings intact. |
+
+See [motion cadence](hardware-input.md#motion-cadence) and
+[native wake behavior](native-supervision.md#always-on-display-on-existing-v54-and-v68-registries).
+Never grab the return keys.
+
+### Device identity and radio
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `product-id` | auto, off | `auto` | Supply V54’s 20-byte product ID on iOS 27 without an identity tree. Rebuild the MobileGestalt cache once. Without it Boot 15e lacked CoreMotion orientation. Preserve supplied identities and iOS 16.5’s iPhone X ID. |
+| `memory-class` | off, auto, 0, 1, 2, 3, 4, 6, 8, 9, 12, 15, 16 | `off` | Set CoreUI’s `device-perf-memory-class`. `auto` selects the largest tier fitting RAM up to Apple’s class. `ONEIOS_MEMORY_CLASS` wins. See [class IDs](booter-machine.md#device-tree-and-identity) and YumikoHayamato/OneiOS `d851adef`. |
+| `identity-production-fuses` | auto, 0, 1 | `auto` | Gate production identity on the active compatibility kit. `0` keeps development identity. Forcing `1` without the matching kit can strand Setup. |
+| `camera-model` | NAME | `ONEIOSV54AP` | Use 3–15 alphanumerics ending in `AP` for `/product` unique-model. `V54AP` disrupted audio. `OneiOSAP` supported audio but lacked the digits 24B156 CommCenter needs. |
+| `s26-cellular` | 0, 1 | `0` | BlueOutside’s SM-S948B/m3q/SM8850 experiment requires Android 17 exclusive takeover. [Check the build and sync requirements](cellular.md#opt-in-native-radio-on-the-galaxy-s26-ultra). |
+| `native-cellular` | 0, 1 | `0` | Catalog default 0 differs from absence. [Eligibility](cellular.md#native-radio-eligibility) depends on the live model, engine and profile. Explicit 0 wins even over `s26-cellular=1`. |
+
+For [production identity](../runtime/xnuhost/src/session/board.rs), auto requires a permitted
+GPU add-on and Apple ID integration, hosted 0124 support and a loaded NGPUADD2 add-on
+with nonempty `addons/liboneios-activation.dylib`. Otherwise it keeps development
+identity. Check `identity: production-fuses=`. An S25 Ultra on v0.1.63 showed
+“Unable to Activate” when forced without the library ([#109](https://github.com/akshaynexus/OneiOS/issues/109),
+adapted from brunostjohn/ios-on-switch-lmao `9f681c3358`).
+
+Radio changes may need a separate native guest sync. Do not combine sync or changes
+to carrier state with a boot. See [cellular prerequisites and privacy](cellular.md).
+
+### Native iKernel and experimental VMs
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `vm-backend` | xnuhost, auto, kvm, gunyah | `xnuhost` | Shared catalog setting. The [standalone runner](gunyah.md#6-switches) defaults to `auto` and tries KVM then Gunyah. It refuses if neither works. |
+| `gunyah-mem-mib` | 0–65536 | `0` | Catalog range in MiB. Standalone accepts 512–32,768 or automatic sizing with reserve. Gunyah uses available 2 MiB hugepages. |
+| `gunyah-vcpus` | 0–8 | `0` | Zero derives the guest count from host topology. |
+| `gunyah-crosvm` | PATH | `empty` | Select a validated binary path or leave empty for discovery. |
+| `gunyah-force` | 0, 1 | `0` | Honor refusals. A forced retry can reset the phone. Locked SM8650 firmware remains blocked. |
+| `ikernel-features` | LIST | `all on` | Comma-separated `NAME` and `-NAME`, last occurrence wins. Check the [feature list](booter-native.md#idroid-features) for guest and supervisor behavior. |
+| `ikernel-realtime` | 0, 1 | `1` | Allow eligible guest FIFO 1–40 only with kernel throttling. [Return guard](native-supervision.md#full-resources-and-bounded-realtime) uses 50. Zero disables the band. GPU host stays on the fair scheduler. |
+| `ikernel-hdr` | 0, 1 | `0` | Request negotiated BT.2020 PQ or HLG on [compatible DRM connectors](hdr.md). Experimental, host-tested. |
+| `ikernel-gpu-engine` | reims, nativemetal | `reims` | Use Reims by default. [NativeMetal](gpu-native.md) is an explicit native choice on supported Adreno devices. Hosted release selection is separate. |
+
+Gunyah requires explicit engine selection. Stage preflight can load a module and reserve RAM.
+A successful VM session normally returns by reboot. See [Gunyah checks](gunyah.md).
+
+## Guest boot arguments
+
+Use these as words in `boot-args-add`. Match the kernel and plug-in to the selected engine.
+
+### Bridges and device services
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `oneios-motion` | 0–15 | `0` | Motion mask bits 0–3 select accelerometer, gyroscope, orientation and compass. With hub acceleration and no AppleSPU, xnuhost adds 7 or 15 with a magnetometer. Explicit values win. |
+| `oneios-als-spu` | 0, 1 | `0` | With hub light, publish SPU light (`0xff00`, 4), ALSCurveInfo and ambient events. Repost within 15 ms of wake for CoreBrightness’s 250 ms deadline. Zero uses generic HID. |
+| `oneios-wifi-rssi` | 0, 1 | `1` | Report `RSSI_CHANGED` to refresh Wi-Fi bars. Zero leaves the join-time reading. |
+| `oneios-audio-rt` | 0, 1 | `1` | Request guest time constraints for speaker, mic and Actuator threads (5 ms period and deadline, 2.5 ms budget). This grants no Linux realtime priority. At priority 81 the speaker previously averaged 1.4–1.6 ms late, peaking at 98 ms during pageout. |
+| `oneios-audio-curve` | 0, 1 | `1` | Report −36…0 dB in 128 steps. Apply UniXNU-sheng’s `−36 × (1 − step/128)²` dB with step 0 silent. Zero restores the linear −64 dB curve. |
+| `oneios-camera-notify` | 0, 1 | `1` | Post StreamStarting, StreamStarted, StreamStopping and StreamStopped. BWFigVideoCaptureDevice waits for StreamStopped. Adapted from Jesvi-iOS. |
+| `oneios-codec-irq` | 0, 1 | `1` | Use media event-queue interrupts. Commands finish inline with interrupts suppressed. Keep the polling fallback at 25 ms while streaming and 1 s otherwise. See Droid-VM and UniXNU-droidvm `96e8c1f` and `2cd4c8e`. |
+| `oneios-audio-zero-step` | 0–127 | `0` | Mute through step N on either curve, including routes whose slider stops at step 12 (−58 dB). |
+| `oneios-hid-lock-key-delay` | 0–1000 | `0` | Set LockKeyDelay in ms for keyboard-conforming HID buttons. Zero delivers power presses immediately. Use 150 for the original delay. |
+| `oneios-awdl` | 0, 1 | `1` | Expose `awdl0` when the host Wonder 1.5 bridge reports capability. See [AirDrop limits](airdrop.md). |
+
+A v0.1.29 guest panicked when AppleSPUGestureDriver matched synthetic motion.
+[Prelink](../kernel/prelink/README.md) excludes AppleSPU and four dependents. On
+older collections containing AppleSPU the host withholds motion and the kernel
+skips class registration. Check `sensors: motion:` and `oneios-hid: motion:`.
+
+The mute floor and HID delay use YumikoHayamato/OneiOS work (HID `b4619f8b`).
+
+### Memory, launchd and migration
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `oneios-telemetry-jobs` | 0, 1 | `0` | Keep telemetry disabled (0093–0094). One restores the 0053 list and re-enables telemetry jobs, including prior store edits (0096). |
+| `oneios-pressure-big` | 0, 1–65536 | `512` | At rising pressure, notify the largest eligible task at or above this MiB threshold first. Zero restores XNU band order in 250 ms steps (0097). |
+| `oneios-disable-allowed` | 0, 1, NAME | `1` | Use the LaunchDaemons overlay to honor disabled.plist (19 DisableAllowed keys on V54). Zero removes the copy. A raw kernel word can specify a product name. The catalog accepts booleans. |
+| `oneios-nested-exact` | 0, 1 | `1` | Track shared pages per task (1 KiB per populated 32 MiB). Flush only affected tasks and clear those bits. Zero uses coarse block bits. |
+| `oneios-upgrade-flush` | 0, 1 | `0` | Keep host mappings when the same page retains or gains access. One invalidates even those mappings. |
+| `oneios-fill-fast-fault` | 0, 1 | `1` | Resolve reference and modified faults on fill via `arm_fast_fault`. Zero takes the exception and refill path. |
+| `oneios-airfair-deadline` | 0, 1 | `0` | Bound untimed AirFair traffic inside [24B156 migration](migration-24b156-2026-12-04.md) to 30 s per IPC phase (0122). |
+| `oneios-app-stage` | 0–2 | `0` | 0123 prepares writable staging for stock apps on upgrade (1) or rebuilds LaunchServices caches from mounted stock apps (2). Use the dedicated system-apps workflow. |
+| `oneios-protect-runs` | 0, 1 | `0` | Track up to eight changed runs for user `pmap_protect`. Zero flushes the full range. Compare `perf:` unmaps. |
+| `oneios-errno-summary` | 0, 1 | `0` | Bounded per-boot table of nonzero BSD syscall errors. See `oneios-errno-summary`. |
+| `oneios-cpu-diag` | 0, 1 | `0` | Summarize madvise and Mach timeouts in `oneios-cpu-diag`. |
+
+The S24 Ultra profile adds `oneios-airfair-deadline=1`, `oneios-fault-around=8`,
+`oneios-icons-generation=8`, `oneios-cpufreq-classes=0x3c8`, deferred malloc reclamation
+for backboardd and SpringBoard, and [additional job disables](../runtime/bridges/hw/host_device.rs).
+Keep device-specific values out of generic configuration.
+
+### Display and animation
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `oneios-snapshot-astc` | 0, 1 | `0` | Use ios-garnet’s JPEG (opaque) or PNG snapshots. CPU ASTC can take seconds per picture and trip the 10 s scene-update watchdog. One leaves format selection to iOS. |
+| `oneios-dl-full` | 0, 1 | `1` | Run AnimationManager display links at panel rate. Apply the SpringBoard fallback below only to unknown targets. Zero honors every request. |
+| `sheng-vsync-min` | 0, 24–120 | `60` | Variable range minimum in Hz. Use 24 or 0 for 24–120 Hz. Fixed rate takes precedence. |
+| `sheng-vsync-fixed` | 0, 1 | `1` | Above 60 Hz advertise a single fixed rate. Zero enables a range. Compare refresh logs and achieved cadence. |
+| `oneios-complete-on-post` | 0, 1 | `0` | Wait for host copy before retiring a swap while still pipelining presentation. One can reuse either of two surfaces before scanout has finished reading it. |
+| `oneios-gpu-role` | 0, 1 | `0` | Hosted 0111 provides runningboardd a role-only IOGPU type 1 client (reads 0, 2, 4 and set-role 33). GPU scheduling stays unchanged. |
+| `oneios-display-trim-layers` | 0, 1 | `0` | Remove empty disabled layers at or above MaxNumLayers from swap-submit masks to suppress spurious `SID: 0x0 ... not found` failures (0112). |
+| `oneios-screenrec` | 0, 1 | `0` | Control Center screen recording uses the backboardd CPU scaler on supported 24A446 and 24B156 plug-ins. Check `OneiOS screenrec: first copy`. This is independent of host screenshots. |
+| `oneios-blur-render-pass` | 0, 1 | `0` | Experimental RT alternative for QuartzCore blur in backboardd. Requires a compatible rebuilt add-on. No phone result. |
+
+SpringBoard promotes interactive requests with minimum ≥20, minimum below maximum
+and preferred 30–119 Hz no higher than maximum, or legacy 40–119 fps. Fixed and
+idle requests such as 10–120/10 and 15–120/15 keep their rates.
+
+On SM-S928B, [frame pacing](gpu-pacing.md) recorded 100.7 ms median
+retire-to-flush on variable v0.1.46 and 3.1 ms on fixed v0.1.48 with no swap timeout.
+Both rate and retirement changed. Idle LFD can still produce 100 ms gaps. Disabling
+LFD uncap writes (`ONEIOS_DISPLAY_VRR=off`) and host `display-ack=send` are separate.
+
+The S24 Ultra profile enables role handling and recording. ScreenRecord.inc uses
+per-target hook addresses, with BGRA/RGhA input and BGRA, 420v, 420f, x420 or xf20
+output (YumikoHayamato/OneiOS `5da0d970`, `64cf85c3`, `d80d0198`).
+
+### Metal caches and translation
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `oneios-pool-cut` | 0, 1 | `1` | Legacy 624bab3 releases spare pools above the last 10 s need plus eight command buffers. RT has its own reaper. |
+| `oneios-idle-spares` | 0, 1 | `1` | Legacy checks parked images and buffers every 2 s (1 s age, 10 s for spare dedicated image blocks). Zero ages them only on cache activity. |
+| `oneios-bo-cache-idle` | 0, 1 | `1` | When supported, return idle Turnip BOs after 30 s, or 10 s when the process name contains `Poster`. Check at that interval. CP and GM reports stay at 60 s. |
+| `oneios-keep-room` | 0–1024 | `8` | Legacy caps contiguous reserve per pool in MiB. Zero restores the half-block policy (440 MiB pooled for 264 MiB placed). `/private/var/ngpu/debug/keep-room-mib` wins. |
+| `oneios-compile-s` | 0, 1–600 | `120` | Unset gives backboardd 20 s and other clients 120 s. Explicit seconds apply to every client. Zero gives all 20 s. S22+ sets 120 ([#485](https://github.com/akshaynexus/OneiOS/issues/485), [#551](https://github.com/akshaynexus/OneiOS/issues/551)). |
+| `oneios-m2v-shader-fix` | 0, 1 | `1` | Share dynamically indexed constant tables over 4 KiB instead of allocating per fiber. Lower blob pointer casts and constant GEPs. The translator fingerprints this per-process choice. |
+| `oneios-dont-care` | 0, 1 | `0` | RT preserves attachments across interrupted render passes. Enabling DONT_CARE can make a later LOAD see discarded contents. Check both correctness and cost (Droid-VM 0021 measured 37 vs 9 ms for 64 blended 4× draws). |
+| `oneios-queue-priority` | 0, 1 | `1` | RT requests high global priority for render-server queues. Zero uses the driver default. |
+| `oneios-prewarm` | 0, 1 | `0` | Journal `SOURCE@SPECIALIZED` descriptors in `prewarm2.log`. Replay after 20 s on a utility queue. `oneios-prewarm-max` limits kept and queued states to 1–16,383 (default 1,024). |
+| `oneios-prewarm-archive` | 0, 1 | `0` | Answer binary archive misses from kept states or compile a copy asynchronously. Check `native-metal: archive asks`. |
+| `oneios-client-cache` | persistent, temp | `persistent` | Allow a sandboxed app to keep shaders in `$HOME/Library/Caches/<app>/m2v`. `temp` restricts cache selection to confstr paths. |
+
+The S24 Ultra profile enables both prewarm options. See [Metal integration](gpu-metal.md)
+and [cache lifetimes](gpu-kernel.md#turnip-and-metal2vulkan-retention) for backend
+coverage. A request in the boot arguments cannot add support to an older plug-in.
+
+### Service compatibility
+
+| Key | Values | Base | Behavior and exceptions |
+| --- | --- | --- | --- |
+| `oneios-appleid-compat` | 0, 1 | `1` | BSD-2-Clause-Patent Apple ID, activation and location compatibility libraries. Hosted 0124 checks library presence. Native sessions use the matching kit. |
+| `oneios-auth-compat` | 0, 1 | `1` | Hosted account processes (akd, adid, accountsd, cdpd, cloudd and apsd). Check hosted 0136 and installed libraries. |
+| `oneios-store-compat` | 0, 1 | `1` | Hosted Store processes (appstored, itunesstored, amsaccountsd and AppStore). Check hosted 0136. |
+| `oneios-anisette` | 0, 1 | `1` | Catalog entry for the local provisioning service. Check the staged binary and launchd job. An entry alone does not ensure the service starts or stops. |
+| `oneios-fairplay` | 0, 1 | `1` | Software identity service on both engines. iOS 27.3 also looks for AvpFairPlayDriver. Unsupported hardware DRM operations remain unsupported. |
+| `oneios-fp-pager` | 0, 1 | `1` | Hosted pager driver and counters. Separate from software device identity. |
+| `oneios-fpdec` | 0, 1 | `1` | Catalog entry for the optional local helper. Verify the actual installed kit and service policy independently. |
+| `oneios-store-download` | 0, 1 | `1` | Native account and Store integration for free or previously owned items. The hosted shim also has its own environment policy. |
+
+These catalog entries omit `switches:` output. [Hosted provisioning](sapd.md),
+[native kit contents](../tools/sapd/README.md) and [guest policy](userland.md)
+are independent checks. Never publish identity material, private logs or Apple files.
+
+## Select a hosted Metal add-on
+
+Backend selection belongs to the [guest build](../userland/metal/README.md).
+Both `oneios-tool build guest metal` and [release packaging](../tools/oneios-tool/crates/oneios-tool/src/release/runtime.rs)
+default to NativeMetal. Use `--metal-rt` for metal2vulkan RT. Downgrading to legacy
+`624bab3` requires owner approval. Publishing it also requires `ONEIOS_ALLOW_LEGACY_METAL=1`.
+Inspect `NativeAdrenoMetal.runtime`, target and signed hashes. A build never authorizes
+[replacing the whole sidecar](phone-staging-flow.md#replace-a-hosted-add-on).
+
+### Diagnose a stale translator build
+
+If the translator differs from its pin plus the recorded patches, check the
+[staged build](../tools/oneios-tool/crates/oneios-tool/src/build_metal.rs).
+Keep local edits outside its disposable caches. Never combine the patch series.
+
+| Staged file under `build/` | What invalidates it |
+| --- | --- |
+| `m2v-patches.stamp` | A changed bridge script or patch set, or missing stamp with a dirty translator, resets the staged tree to the pin. Only an ordered prefix is reusable. The [patch list](../tools/oneios-tool/crates/oneios-ios/src/metal.rs) applies 90101, 90102 and 90110 before the compile deadline. Copying files alone never selected them. 0103 did not apply to this stack. |
+| `mesa-patches.stamp` | Changed or absent Mesa patch inputs trigger replay from the pin. Check the compiler-inputs manifest and local patches. |
+| `mesa-tu-ios27.cross-inputs` | Changed recorded SDK, tool paths or builder inputs require a fresh Turnip configure. Meson option updates alone can miss cross-file changes. |
+
+## Adding a switch
+
+1. Parse once at startup. Keep hot paths cheap. Keep crash fixes (including the
+   refused-blob teardown and PID 0 guard), watchdogs and routine telemetry unconditional.
+2. Update the [catalog](../runtime/switches/src/lib.rs) and this reference together.
+   Include group, title, help, allowed values, validation, default, off value, warnings,
+   rollback, source commit and device evidence. The manager reads `lib/switches.json`.
+3. Cover acceptance, rejection, config precedence and log output in
+   [`the_catalog` and `the_switches`](../runtime/xnuhost/src/config/tests.rs).
+   For display settings, check [serial posting and send acknowledgments](../runtime/xnuhost/src/display/tests.rs).
+   Keep host results separate from [hardware validation](../CLAUDE.md#verification).
+   The [earlier test record](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/switches.md#L219-L324)
+   includes configuration, bridge, kernel and translator checks on older builds.
+
+<a id="galaxy-s24-ultra-camera-cpu-spin-workaround-sm-s928b--ios-2721"></a>
+
+## Camera daemon and flashlight
+
+Current hosted kernels restore the saved `com.apple.cameracaptured` entry before
+launchd unless an explicit disable wins. No device profile disables it by default.
+
+The [v0.1.69 workaround](https://github.com/akshaynexus/OneiOS/blob/v0.1.69/docs/switches.md#L316-L335)
+applied to SM-S928B, 24B156, hosted 3D DRM takeover. Disabling capture stopped
+retries for missing Metal pipelines but could also disable the flashlight. The
+[fork’s single-daemon test](https://github.com/mirvora/OneiOS/commit/9db0982ae9f3752e0cfe92ffa90b96e47d0db32a)
+cut GPU errors from 42 to 2. Later thermal and latency results covered a broader batch.
+
+On an older kernel with affected Data, removing the runtime alone leaves the job
+disabled. For an approved repair, merge `com.apple.cameracaptured` into the existing
+`oneios-enable-jobs` list in `boot-args-add`. Remove it from `oneios-disable-jobs`
+and `oneios-disable-jobs-add`, preserving other labels. Boot the guest once when
+authorized. Check the daemon and flashlight. This does not repair the pipeline or
+establish preview support.

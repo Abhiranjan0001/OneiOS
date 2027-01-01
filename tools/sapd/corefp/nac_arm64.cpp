@@ -28,6 +28,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <exception>
 #include <fcntl.h>
 #include <functional>
@@ -40,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -898,7 +900,10 @@ ByteSpan checked_range(ByteSpan bytes, size_t offset, size_t length) {
     return bytes.subspan(offset, length);
 }
 
-ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint32_t payload_size) {
+ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint32_t payload_size,
+                                     uint64_t preferred_base = 0) {
+    constexpr uint16_t kArm64e = 1;
+    constexpr uint16_t kArm64eUserland = 7;
     constexpr uint16_t kArm64eUserland24 = 12;
     constexpr uint32_t kImportFormat = 1;
     constexpr uint32_t kImportAddendFormat = 2;
@@ -954,7 +959,8 @@ ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint3
         }
     }
 
-    auto walk_chain = [&](uint64_t seg_offset, size_t page_index, size_t page_size, size_t start) {
+    auto walk_chain = [&](uint64_t seg_offset, size_t page_index, size_t page_size, size_t start,
+                          uint16_t ptr_format) {
         if (start >= page_size) bail("chained pointer starts outside its page");
         uint64_t page_off = 0;
         uint64_t page_base = 0;
@@ -962,6 +968,7 @@ ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint3
             __builtin_add_overflow(seg_offset, page_off, &page_base)) {
             bail("chained page overflow");
         }
+        const uint64_t ord_mask = (ptr_format == kArm64eUserland24) ? 0x00ffffffULL : 0x0000ffffULL;
         size_t offset = start;
         for (size_t step = 0; step <= page_size / 8; ++step) {
             size_t end = 0;
@@ -978,7 +985,7 @@ ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint3
             ChainedFixup fx;
             fx.file_offset = file_off;
             if (bound) {
-                size_t ord = static_cast<size_t>(raw & 0x00ffffffu);
+                size_t ord = static_cast<size_t>(raw & ord_mask);
                 if (ord >= result.imports.size()) bail("chained import ordinal is invalid");
                 int64_t ptr_addend = 0;
                 if (!auth) {
@@ -993,7 +1000,15 @@ ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint3
                 fx.import_idx = static_cast<uint32_t>(ord);
                 fx.addend = addend;
             } else {
-                fx.target = auth ? (raw & 0xffffffffULL) : (raw & ((uint64_t(1) << 43) - 1));
+                if (auth) {
+                    fx.target = raw & 0xffffffffULL;
+                } else {
+                    uint64_t t = raw & ((uint64_t(1) << 43) - 1);
+                    if (ptr_format == kArm64e && preferred_base != 0 && t >= preferred_base) {
+                        t -= preferred_base;
+                    }
+                    fx.target = t;
+                }
             }
             result.fixups.push_back(fx);
             size_t next = static_cast<size_t>((raw >> 51) & 0x7ffu);
@@ -1020,7 +1035,10 @@ ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint3
         uint16_t ptr_format = u16_at(seg, 6);
         uint64_t seg_offset = u64_at(seg, 8);
         size_t page_count = u16_at(seg, 20);
-        if (ptr_format != kArm64eUserland24 || page_size == 0) bail("unsupported chained pointer format");
+        if ((ptr_format != kArm64eUserland24 && ptr_format != kArm64eUserland && ptr_format != kArm64e) ||
+            page_size == 0) {
+            bail("unsupported chained pointer format " + std::to_string(ptr_format));
+        }
         ByteSpan starts = checked_range(seg, 22, page_count * 2);
         for (size_t pi = 0; pi < page_count; ++pi) {
             uint16_t page_start = le16(starts.data() + pi * 2);
@@ -1031,13 +1049,13 @@ ChainedFixups parse_chained_fixups(ByteSpan data, uint32_t payload_offset, uint3
                     size_t entry_off = 0;
                     if (__builtin_mul_overflow(extra_idx, size_t(2), &entry_off)) bail("chain start overflow");
                     uint16_t entry = u16_at(seg, 22 + entry_off);
-                    walk_chain(seg_offset, pi, page_size, static_cast<size_t>(entry & ~kStartMulti));
+                    walk_chain(seg_offset, pi, page_size, static_cast<size_t>(entry & ~kStartMulti), ptr_format);
                     ++extra_idx;
                     if ((entry & kStartMulti) != 0) break;
                     if (extra_idx > seg_size / 2) bail("unterminated chained page starts");
                 }
             } else {
-                walk_chain(seg_offset, pi, page_size, page_start);
+                walk_chain(seg_offset, pi, page_size, page_start, ptr_format);
             }
         }
     }
@@ -1156,7 +1174,7 @@ class MachImage {
         validate_segments(data.size(), img.segments_);
         img.source_ = data;
         if (has_chained) {
-            img.fixups_ = parse_chained_fixups(data, chained_off, chained_sz);
+            img.fixups_ = parse_chained_fixups(data, chained_off, chained_sz, img.base_);
         }
         return img;
     }
@@ -3314,6 +3332,8 @@ class FairPlayShims {
     };
 
     using ShimFn = std::function<void(const HookContext &, FairPlayShims &)>;
+    using XpcSyncHandler =
+        std::function<bool(const std::string &service, std::vector<XpcEntry> req, std::vector<XpcEntry> &rep)>;
     struct Entry {
         std::string name;
         ShimFn fn;
@@ -3377,8 +3397,140 @@ class FairPlayShims {
     }
 
     void set_host_uuid(const std::array<uint8_t, 16> &uuid) { host_uuid_ = uuid; }
+    void set_mac_override(const uint8_t mac[6]) {
+        std::memcpy(mac_override_.data(), mac, 6);
+        has_mac_override_ = true;
+    }
+    static std::string canonical_vfs_path(std::string p) {
+        while (p.size() > 1 && p.back() == '/') p.pop_back();
+        if (p == "/private/var") return "/var";
+        if (p.rfind("/private/var/", 0) == 0) return p.substr(8);
+        if (p == "/private/tmp") return "/tmp";
+        if (p.rfind("/private/tmp/", 0) == 0) return p.substr(8);
+        return p;
+    }
+    bool vfs_host_path(const std::string &guest_path, std::string &out_host) const {
+        if (vfs_dir_.empty()) return false;
+        std::string c = canonical_vfs_path(guest_path);
+        if (c.empty() || c[0] != '/' || c.find('\0') != std::string::npos) return false;
+        size_t pos = 1;
+        while (pos <= c.size()) {
+            size_t slash = c.find('/', pos);
+            std::string seg = (slash == std::string::npos) ? c.substr(pos) : c.substr(pos, slash - pos);
+            if (seg == "..") return false;
+            if (slash == std::string::npos) break;
+            pos = slash + 1;
+        }
+        out_host = vfs_dir_ + c;
+        return true;
+    }
+    static bool ensure_host_dir_recursive(const std::string &dir) {
+        if (dir.empty()) return false;
+        struct stat st {};
+        if (::stat(dir.c_str(), &st) == 0) return S_ISDIR(st.st_mode);
+        size_t slash = dir.find_last_of('/');
+        if (slash != std::string::npos && slash > 0) {
+            if (!ensure_host_dir_recursive(dir.substr(0, slash))) return false;
+        }
+        if (::mkdir(dir.c_str(), 0700) == 0) return true;
+        return errno == EEXIST && ::stat(dir.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+    }
+    void persist_vfs_file(const std::string &guest_path, const Bytes &data) const {
+        std::string host;
+        if (!vfs_host_path(guest_path, host)) return;
+        size_t slash = host.find_last_of('/');
+        if (slash != std::string::npos && slash > 0) {
+            if (!ensure_host_dir_recursive(host.substr(0, slash))) return;
+        }
+        std::string tmp = host + ".tmp." + std::to_string(static_cast<unsigned long>(::getpid()));
+        int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        if (fd < 0) return;
+        size_t off = 0;
+        bool ok = true;
+        while (off < data.size()) {
+            ssize_t w = ::write(fd, data.data() + off, data.size() - off);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) {
+                ok = false;
+                break;
+            }
+            off += static_cast<size_t>(w);
+        }
+        if (ok) (void)::fchmod(fd, 0600);
+        ::close(fd);
+        if (!ok || ::rename(tmp.c_str(), host.c_str()) != 0) {
+            (void)::unlink(tmp.c_str());
+        }
+    }
+    void remove_persisted_vfs_file(const std::string &guest_path) const {
+        std::string host;
+        if (!vfs_host_path(guest_path, host)) return;
+        (void)::unlink(host.c_str());
+    }
+    void load_vfs_dir_recursive(const std::string &host_dir, const std::string &guest_prefix) {
+        DIR *d = ::opendir(host_dir.c_str());
+        if (!d) return;
+        struct dirent *de = nullptr;
+        while ((de = ::readdir(d)) != nullptr) {
+            const char *name = de->d_name;
+            if (!name || name[0] == '\0' || std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0) continue;
+            std::string hpath = host_dir + "/" + name;
+            std::string gpath = canonical_vfs_path(guest_prefix + "/" + name);
+            struct stat st {};
+            if (::lstat(hpath.c_str(), &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) {
+                vfs_dirs_.insert(gpath);
+                load_vfs_dir_recursive(hpath, gpath);
+            } else if (S_ISREG(st.st_mode) && st.st_size >= 0 && st.st_size <= (4LL << 20)) {
+                // Skip orphaned temporary files from interrupted writes.
+                std::string nstr(name);
+                if (nstr.find(".tmp.") != std::string::npos) continue;
+                int fd = ::open(hpath.c_str(), O_RDONLY | O_CLOEXEC);
+                if (fd < 0) continue;
+                Bytes buf(static_cast<size_t>(st.st_size));
+                size_t got = 0;
+                bool ok = true;
+                while (got < buf.size()) {
+                    ssize_t r = ::read(fd, buf.data() + got, buf.size() - got);
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) {
+                        ok = false;
+                        break;
+                    }
+                    got += static_cast<size_t>(r);
+                }
+                ::close(fd);
+                if (ok) adi_files_[gpath] = std::move(buf);
+            }
+        }
+        ::closedir(d);
+    }
+    void set_vfs_dir(const std::string &dir_path) {
+        std::string clean = dir_path;
+        while (clean.size() > 1 && clean.back() == '/') clean.pop_back();
+        if (clean.empty()) return;
+        if (!ensure_host_dir_recursive(clean)) {
+            bail("cannot create FairPlay VFS directory: " + clean);
+        }
+        vfs_dir_ = std::move(clean);
+        load_vfs_dir_recursive(vfs_dir_, "");
+    }
+    void seed_vfs_file(const std::string &guest_path, ByteSpan data) {
+        std::string c = canonical_vfs_path(guest_path);
+        if (c.empty() || c[0] != '/') bail("invalid FairPlay VFS guest path");
+        if (data.size() > (4u << 20)) bail("FairPlay VFS seed file exceeds 4 MiB limit");
+        size_t slash = c.find_last_of('/');
+        if (slash != std::string::npos && slash > 0) {
+            vfs_dirs_.insert(c.substr(0, slash));
+        }
+        Bytes copy(data.begin(), data.end());
+        persist_vfs_file(c, copy);
+        adi_files_[std::move(c)] = std::move(copy);
+    }
+    size_t vfs_file_count() const { return adi_files_.size(); }
     void set_fairplay_handler(FairPlayIoHandler h) { fairplay_handler_ = std::move(h); }
     void set_mach_rpc_handler(FairPlayMachRpcHandler h) { mach_rpc_handler_ = std::move(h); }
+    void set_xpc_sync_handler(XpcSyncHandler h) { xpc_sync_handler_ = std::move(h); }
 
     bool paused_run_loop() const { return paused_run_loop_; }
     void reset_call_state() {
@@ -3891,7 +4043,7 @@ class FairPlayShims {
             }
             ctx.reg_write(kRegX0, dst);
         });
-        add_fn("___bzero", [](const HookContext &ctx, FairPlayShims &) {
+        add_aliases({"___bzero", "_bzero"}, [](const HookContext &ctx, FairPlayShims &) {
             uint64_t dst = arg(ctx, 0), len = arg(ctx, 1);
             size_t n = checked_sz(len);
             if (n != 0) write_zeros(ctx, dst, n);
@@ -3976,10 +4128,20 @@ class FairPlayShims {
                      "_pthread_rwlock_destroy", "_pthread_rwlock_rdlock", "_pthread_rwlock_rdlock$UNIX2003",
                      "_pthread_rwlock_unlock", "_pthread_rwlock_unlock$UNIX2003", "_pthread_rwlock_wrlock",
                      "_pthread_rwlock_wrlock$UNIX2003", "_pthread_set_qos_class_self_np", "_pthread_detach",
-                     "_CFRunLoopStop", "_getpid", "_getuid", "_notify_post", "_ptrace", "_sched_yield", "_signal",
+                     "_CFRunLoopStop", "_getpid", "_getuid", "_geteuid", "_getgid", "_getegid",
+                     "_setuid", "_setgid", "_initgroups",
+                     "_sandbox_init", "_sandbox_init_with_parameters", "_opendir", "_opendir$INODE64",
+                     "_readdir", "_readdir$INODE64", "_closedir", "_notify_post", "_ptrace", "_sched_yield", "_signal",
                      "_umask", "_os_release", "_xpc_connection_activate", "_xpc_connection_cancel",
                      "_xpc_connection_resume", "_xpc_connection_set_target_queue",
                      "_xpc_transaction_begin", "_xpc_transaction_end", "_IOLog",
+                     "_dispatch_semaphore_wait", "_dispatch_semaphore_signal", "_dispatch_group_enter",
+                     "_dispatch_group_leave", "_dispatch_group_wait", "_dispatch_source_set_timer",
+                     "_dispatch_source_set_event_handler", "_dispatch_resume", "_dispatch_release",
+                     "_dispatch_time", "_dispatch_after", "_dispatch_set_target_queue",
+                     "_MAEIssueDCRTMacOSWithCompletion", "_xpc_activity_register",
+                     "_xpc_set_event_stream_handler", "_xpc_activity_set_state",
+                     "__Block_object_dispose", "__Block_object_assign", "__Block_release", "_Block_release",
                      "_IOLogv", "_notify_cancel", "_atexit", "_audit_token_to_euid", "_mach_msg_destroy",
                      "_mach_msg_destroy_from_kernel_proper", "_mach_port_deallocate", "_mach_port_insert_right",
                      "_mig_dealloc_reply_port", "_mig_deallocate", "_mig_put_reply_port", "_os_log_impl",
@@ -4003,12 +4165,13 @@ class FairPlayShims {
                      "_CFURLCreateFromFileSystemRepresentation", "_DADiskCopyDescription", "_DADiskCreateFromBSDName",
                      "_DASessionCreate", "_dispatch_get_global_queue",
                      "_dispatch_queue_create", "_dispatch_queue_create_with_target", "_os_transaction_create",
+                     "_dispatch_semaphore_create", "_dispatch_group_create", "_dispatch_source_create",
                      "_xpc_connection_create", "_SecTaskCreateWithAuditToken",
                      "_IOServiceMatching", "_IOBSDNameMatching"},
                     ret_const(kFpFakeHandle));
         add_aliases({"_IORegistryEntryFromPath"}, ret_const(1));
         add_aliases({"_CFNumberGetTypeID", "_IOServiceGetMatchingService", "_mig_get_reply_port",
-                     "_os_log_type_enabled", "_objc_autoreleasePoolPush"},
+                     "_os_log_type_enabled", "_objc_autoreleasePoolPush", "__set_user_dir_suffix"},
                     ret_const(1));
         add_aliases({"_CFStringGetTypeID"}, ret_const(2));
         add_aliases({"_CFDictionaryGetTypeID"}, ret_const(3));
@@ -4019,7 +4182,7 @@ class FairPlayShims {
         add_aliases({"_CFStringGetSystemEncoding"}, ret_const(0x08000100u));
         add_aliases({"_statfs", "_statfs$INODE64", "_sysctl"}, ret_const(UINT64_MAX));
         add_aliases({"___chkstk_darwin", "____chkstk_darwin", "__ZN9IOService15serviceMatchingEPKcP12OSDictionary",
-                     "_objc_retain", "_objc_autorelease", "_objc_opt_class"},
+                     "_objc_retain", "_objc_autorelease", "_objc_opt_class", "__Block_copy", "_Block_copy"},
                     ret_unchanged);
         add_fn("_CFBooleanGetValue", [](const HookContext &ctx, FairPlayShims &) {
             ctx.reg_write(kRegX0, arg(ctx, 0) == kFpBoolFalseHandle ? 0ULL : 1ULL);
@@ -4339,7 +4502,7 @@ class FairPlayShims {
         add_fn("_xpc_dictionary_create",
                [](const HookContext &ctx, FairPlayShims &s) { ctx.reg_write(kRegX0, s.new_xpc_object(nullptr)); });
 
-        add_fn("_CFRunLoopRun", [](const HookContext &ctx, FairPlayShims &s) {
+        add_aliases({"_CFRunLoopRun", "_dispatch_main"}, [](const HookContext &ctx, FairPlayShims &s) {
             if (!s.pause_run_loop_) {
                 ctx.reg_write(kRegX0, 0);
                 return;
@@ -4494,9 +4657,14 @@ class FairPlayShims {
                                      u[13], u[14], u[15]);
                        ctx.reg_write(kRegX0, make_fp_cf_string(ctx, s, uuid_str));
                    } else if (k == "IOMACAddress") {
-                       const auto &u = s.host_uuid_;
-                       const uint8_t mac[6] = {0x02, u[0], u[1], u[2], u[3], u[4]};
-                       ctx.reg_write(kRegX0, make_fp_cf_data(ctx, s, Bytes(mac, mac + 6)));
+                       if (s.has_mac_override_) {
+                           ctx.reg_write(
+                               kRegX0, make_fp_cf_data(ctx, s, Bytes(s.mac_override_.begin(), s.mac_override_.end())));
+                       } else {
+                           const auto &u = s.host_uuid_;
+                           const uint8_t mac[6] = {0x02, u[0], u[1], u[2], u[3], u[4]};
+                           ctx.reg_write(kRegX0, make_fp_cf_data(ctx, s, Bytes(mac, mac + 6)));
+                       }
                    } else if (k == "IOBuiltin") {
                        ctx.reg_write(kRegX0, kFpBoolTrueHandle);
                    } else if (k == "board-id") {
@@ -4809,6 +4977,20 @@ class FairPlayShims {
             s.mach_message_reply_ = ctx.mem_read(msg, static_cast<size_t>(send_sz));
             ctx.reg_write(kRegX0, 0);
         });
+        add_aliases({"_dispatch_sync", "_dispatch_async"}, [](const HookContext &ctx, FairPlayShims &s) {
+            uint64_t block = arg(ctx, 1);
+            if (block == 0) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            uint64_t fn = rd64(ctx, block + 16) & 0x0000ffffffffffffULL;
+            if (fn == 0) {
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            ctx.reg_write(kRegX0, block);
+            s.invoke_callback(ctx, fn);
+        });
         add_fn("_dispatch_once", [](const HookContext &ctx, FairPlayShims &s) {
             uint64_t pred = arg(ctx, 0), block = arg(ctx, 1);
             if (rd64(ctx, pred) == UINT64_MAX) {
@@ -4835,6 +5017,55 @@ class FairPlayShims {
             uint64_t ret = s.callback_returns_.back();
             s.callback_returns_.pop_back();
             ctx.reg_write(kRegX30, ret);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_aliases({"_getpwuid", "_getpwnam"}, [](const HookContext &ctx, FairPlayShims &s) {
+            if (s.passwd_guest_ == 0) {
+                uint64_t name_p = s.allocate(8);
+                uint64_t dir_p = s.allocate(16);
+                uint64_t sh_p = s.allocate(16);
+                ctx.mem_write(name_p, ByteSpan(reinterpret_cast<const uint8_t *>("root\0"), 5));
+                ctx.mem_write(dir_p, ByteSpan(reinterpret_cast<const uint8_t *>("/var/root\0"), 10));
+                ctx.mem_write(sh_p, ByteSpan(reinterpret_cast<const uint8_t *>("/bin/sh\0"), 8));
+                uint64_t pw = s.allocate(72);
+                write_zeros(ctx, pw, 72);
+                wr64(ctx, pw + 0, name_p);   // pw_name
+                wr64(ctx, pw + 8, name_p);   // pw_passwd
+                wr32(ctx, pw + 16, 0u);      // pw_uid
+                wr32(ctx, pw + 20, 0u);      // pw_gid
+                wr64(ctx, pw + 48, dir_p);   // pw_dir
+                wr64(ctx, pw + 56, sh_p);    // pw_shell
+                s.passwd_guest_ = pw;
+            }
+            ctx.reg_write(kRegX0, s.passwd_guest_);
+        });
+        add_fn("_confstr", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t buf = arg(ctx, 1), len = arg(ctx, 2);
+            static constexpr const char kTmp[] = "/var/tmp";
+            if (buf != 0 && len >= sizeof(kTmp)) {
+                ctx.mem_write(buf, ByteSpan(reinterpret_cast<const uint8_t *>(kTmp), sizeof(kTmp)));
+            }
+            ctx.reg_write(kRegX0, sizeof(kTmp));
+        });
+        add_aliases({"_realpath", "_realpath$DARWIN_EXTSN"}, [](const HookContext &ctx, FairPlayShims &s) {
+            std::string p = FairPlayShims::canonical_vfs_path(read_cstr(ctx, arg(ctx, 0)));
+            uint64_t out = arg(ctx, 1);
+            if (out == 0) out = s.allocate(p.size() + 1);
+            ctx.mem_write(out, ByteSpan(reinterpret_cast<const uint8_t *>(p.c_str()), p.size() + 1));
+            ctx.reg_write(kRegX0, out);
+        });
+        add_fn("_clock_gettime", [](const HookContext &ctx, FairPlayShims &) {
+            uint64_t ts = arg(ctx, 1);
+            auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::system_clock::now().time_since_epoch())
+                          .count();
+            if (ns < 0) ns = 0;
+            if (ts != 0) {
+                uint8_t b[16] = {};
+                store_le64(b, static_cast<uint64_t>(ns / 1000000000LL));
+                store_le64(b + 8, static_cast<uint64_t>(ns % 1000000000LL));
+                ctx.mem_write(ts, ByteSpan(b, 16));
+            }
             ctx.reg_write(kRegX0, 0);
         });
         add_fn("_gettimeofday", [](const HookContext &ctx, FairPlayShims &) {
@@ -4904,8 +5135,7 @@ class FairPlayShims {
             if (s.errno_ != 0) wr32(ctx, s.errno_, err);
         };
         auto norm_vfs_path = [](std::string p) -> std::string {
-            while (p.size() > 1 && p.back() == '/') p.pop_back();
-            return p;
+            return FairPlayShims::canonical_vfs_path(std::move(p));
         };
         auto is_vfs_dir = [](const FairPlayShims &s, const std::string &path) -> bool {
             static constexpr const char *kDirs[] = {
@@ -4968,6 +5198,16 @@ class FairPlayShims {
                         set_errno(ctx, s, 0);
                         ctx.reg_write(kRegX0, 0);
                     });
+        add_fn("_access", [norm_vfs_path, is_vfs_dir, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
+            if (is_vfs_dir(s, path) || s.adi_files_.count(path) > 0) {
+                set_errno(ctx, s, 0);
+                ctx.reg_write(kRegX0, 0);
+                return;
+            }
+            set_errno(ctx, s, 2);  // ENOENT
+            ctx.reg_write(kRegX0, UINT64_MAX);
+        });
         add_aliases({"_open", "_open$UNIX2003"},
                     [norm_vfs_path, is_vfs_dir, is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
                         std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
@@ -4987,9 +5227,11 @@ class FairPlayShims {
                                     return;
                                 }
                                 s.adi_files_[path] = Bytes{};
+                                s.persist_vfs_file(path, s.adi_files_[path]);
                                 s.append_rpc_trace("creat(" + path + ")");
                             } else if ((flags & 0x400u) != 0) {  // O_TRUNC
                                 it->second.clear();
+                                s.persist_vfs_file(path, it->second);
                             }
                             uint64_t fd = s.next_fd_++;
                             s.open_fds_[fd] = OpenFd{path, 0};
@@ -5010,6 +5252,47 @@ class FairPlayShims {
             s.open_fds_.erase(arg(ctx, 0));
             ctx.reg_write(kRegX0, 0);
         });
+        add_aliases({"_fsync", "_fdatasync"}, [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it != s.open_fds_.end()) {
+                auto fit = s.adi_files_.find(it->second.path);
+                if (fit != s.adi_files_.end()) s.persist_vfs_file(fit->first, fit->second);
+            }
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_lseek", [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);  // EBADF
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            int64_t off = static_cast<int64_t>(arg(ctx, 1));
+            int whence = static_cast<int>(arg(ctx, 2));
+            const Bytes &data = s.adi_files_[it->second.path];
+            int64_t base = 0;
+            if (whence == 0) {
+                base = 0;
+            } else if (whence == 1) {
+                base = static_cast<int64_t>(it->second.offset);
+            } else if (whence == 2) {
+                base = static_cast<int64_t>(data.size());
+            } else {
+                set_errno(ctx, s, 22);  // EINVAL
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            int64_t next = base + off;
+            if (next < 0) {
+                set_errno(ctx, s, 22);  // EINVAL
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            it->second.offset = static_cast<size_t>(next);
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, static_cast<uint64_t>(next));
+        });
         add_fn("_fstat", [write_darwin_stat, set_errno](const HookContext &ctx, FairPlayShims &s) {
             auto it = s.open_fds_.find(arg(ctx, 0));
             if (it == s.open_fds_.end()) {
@@ -5029,7 +5312,7 @@ class FairPlayShims {
                 return;
             }
             uint64_t len = arg(ctx, 1);
-            if (len > (1ULL << 20)) {
+            if (len > (4ULL << 20)) {
                 set_errno(ctx, s, 22);
                 ctx.reg_write(kRegX0, UINT64_MAX);
                 return;
@@ -5037,6 +5320,7 @@ class FairPlayShims {
             Bytes &data = s.adi_files_[it->second.path];
             data.resize(static_cast<size_t>(len), 0);
             if (it->second.offset > data.size()) it->second.offset = data.size();
+            s.persist_vfs_file(it->second.path, data);
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, 0);
         });
@@ -5059,6 +5343,29 @@ class FairPlayShims {
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, n);
         });
+        add_aliases({"_pread", "_pread$UNIX2003"}, [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t buf = arg(ctx, 1);
+            size_t req = checked_sz(arg(ctx, 2));
+            int64_t off = static_cast<int64_t>(arg(ctx, 3));
+            if (off < 0) {
+                set_errno(ctx, s, 22);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            const Bytes &data = s.adi_files_[it->second.path];
+            size_t uoff = static_cast<size_t>(off);
+            size_t rem = (uoff < data.size()) ? (data.size() - uoff) : 0;
+            size_t n = std::min(req, rem);
+            if (n != 0) ctx.mem_write(buf, ByteSpan(data.data() + uoff, n));
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, n);
+        });
         add_fn("_write", [set_errno](const HookContext &ctx, FairPlayShims &s) {
             auto it = s.open_fds_.find(arg(ctx, 0));
             if (it == s.open_fds_.end()) {
@@ -5073,12 +5380,56 @@ class FairPlayShims {
             if (it->second.offset + n > data.size()) data.resize(it->second.offset + n, 0);
             if (n != 0) std::memcpy(data.data() + it->second.offset, chunk.data(), n);
             it->second.offset += n;
+            s.persist_vfs_file(it->second.path, data);
             set_errno(ctx, s, 0);
             ctx.reg_write(kRegX0, n);
         });
-        add_fn("_unlink", [is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
-            std::string path = read_cstr(ctx, arg(ctx, 0));
+        add_aliases({"_pwrite", "_pwrite$UNIX2003"}, [set_errno](const HookContext &ctx, FairPlayShims &s) {
+            auto it = s.open_fds_.find(arg(ctx, 0));
+            if (it == s.open_fds_.end()) {
+                set_errno(ctx, s, 9);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            uint64_t buf = arg(ctx, 1);
+            size_t n = checked_sz(arg(ctx, 2));
+            int64_t off = static_cast<int64_t>(arg(ctx, 3));
+            if (off < 0) {
+                set_errno(ctx, s, 22);
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            size_t uoff = static_cast<size_t>(off);
+            Bytes chunk = n ? ctx.mem_read(buf, n) : Bytes{};
+            Bytes &data = s.adi_files_[it->second.path];
+            if (uoff + n > data.size()) data.resize(uoff + n, 0);
+            if (n != 0) std::memcpy(data.data() + uoff, chunk.data(), n);
+            s.persist_vfs_file(it->second.path, data);
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, n);
+        });
+        add_fn("_rename", [norm_vfs_path, is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string src = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
+            std::string dst = norm_vfs_path(read_cstr(ctx, arg(ctx, 1)));
+            auto it = s.adi_files_.find(src);
+            if (!is_vfs_allowed(dst) || it == s.adi_files_.end()) {
+                set_errno(ctx, s, 2);  // ENOENT
+                ctx.reg_write(kRegX0, UINT64_MAX);
+                return;
+            }
+            Bytes data = std::move(it->second);
+            s.adi_files_.erase(it);
+            s.remove_persisted_vfs_file(src);
+            s.persist_vfs_file(dst, data);
+            s.adi_files_[dst] = std::move(data);
+            s.append_rpc_trace("rename(" + src + "->" + dst + ")");
+            set_errno(ctx, s, 0);
+            ctx.reg_write(kRegX0, 0);
+        });
+        add_fn("_unlink", [norm_vfs_path, is_vfs_allowed, set_errno](const HookContext &ctx, FairPlayShims &s) {
+            std::string path = norm_vfs_path(read_cstr(ctx, arg(ctx, 0)));
             if (is_vfs_allowed(path) && s.adi_files_.erase(path) > 0) {
+                s.remove_persisted_vfs_file(path);
                 set_errno(ctx, s, 0);
                 ctx.reg_write(kRegX0, 0);
                 return;
@@ -5223,8 +5574,27 @@ class FairPlayShims {
             }
             std::vector<XpcEntry> rep_entries;
             std::string rep_note = "empty";
+            bool handled_inproc = false;
+            (void)handled_inproc;
+            if (!svc.empty() && s.xpc_sync_handler_) {
+                try {
+                    if (s.xpc_sync_handler_(svc, req_entries, rep_entries)) {
+                        handled_inproc = true;
+                        rep_note = "inproc(";
+                        for (size_t i = 0; i < rep_entries.size(); ++i) {
+                            if (i > 0) rep_note += ',';
+                            rep_note += rep_entries[i].key;
+                        }
+                        rep_note += ')';
+                    }
+                } catch (const std::exception &e) {
+                    rep_note = std::string("inproc_err:") + e.what();
+                } catch (...) {
+                    rep_note = "inproc_err";
+                }
+            }
 #ifdef __APPLE__
-            if (!svc.empty() && svc != "com.apple.fairplayd.xpc") {
+            if (!handled_inproc && !svc.empty() && svc != "com.apple.fairplayd.xpc") {
                 using xpc_obj_t = void *;
                 using xpc_type_t = const void *;
                 using create_conn_fn = xpc_obj_t (*)(const char *, void *, uint64_t);
@@ -5782,12 +6152,17 @@ class FairPlayShims {
     Bytes mach_message_reply_;
     FairPlayIoHandler fairplay_handler_;
     FairPlayMachRpcHandler mach_rpc_handler_;
+    XpcSyncHandler xpc_sync_handler_;
     std::array<uint8_t, 16> host_uuid_ = {0x4f, 0x6e, 0x65, 0x69, 0x4f, 0x53, 0x46, 0x50,
                                           0x26, 0x41, 0x34, 0x33, 0x34, 0x00, 0x00, 0x01};
+    std::array<uint8_t, 6> mac_override_ = {};
+    bool has_mac_override_ = false;
+    std::string vfs_dir_;
     std::unordered_map<std::string, Bytes> adi_files_;
     uint64_t aes_vtable_ = 0;
     uint64_t aes_service_ = 0;
     uint64_t buffer_vtable_ = 0;
+    uint64_t passwd_guest_ = 0;
     struct OpenFd {
         std::string path;
         size_t offset = 0;
@@ -5863,18 +6238,37 @@ class FairPlayMachine {
     FairPlayShims shims_;
 };
 
+uint64_t find_macho_main_entry_off(ByteSpan bytes) {
+    if (bytes.size() < 32 || le32(bytes.data()) != 0xfeedfacfu) bail("daemon image is not 64-bit Mach-O");
+    uint32_t ncmds = le32(bytes.data() + 16);
+    uint32_t sizeofcmds = le32(bytes.data() + 20);
+    if (32u + sizeofcmds > bytes.size()) bail("daemon Mach-O load commands exceed image");
+    size_t pos = 32;
+    for (uint32_t i = 0; i < ncmds; ++i) {
+        if (pos + 8 > 32u + sizeofcmds) break;
+        uint32_t cmd = le32(bytes.data() + pos);
+        uint32_t cmdsize = le32(bytes.data() + pos + 4);
+        if (cmdsize < 8 || pos + cmdsize > 32u + sizeofcmds) bail("invalid Mach-O load command size");
+        if (cmd == 0x80000028u && cmdsize >= 24) {  // LC_MAIN
+            return le64(bytes.data() + pos + 8);
+        }
+        pos += cmdsize;
+    }
+    bail("daemon Mach-O has no LC_MAIN entry point");
+}
+
 class FairPlayRuntime {
  public:
     FairPlayRuntime(ByteSpan fairplayd_bytes, ByteSpan kext_bytes, const uint8_t *host_uuid_16) {
-        std::array<uint8_t, 16> uuid = {0x4f, 0x6e, 0x65, 0x69, 0x4f, 0x53, 0x46, 0x50,
-                                        0x26, 0x41, 0x34, 0x33, 0x34, 0x00, 0x00, 0x01};
-        if (host_uuid_16) std::memcpy(uuid.data(), host_uuid_16, 16);
+        uuid_ = {0x4f, 0x6e, 0x65, 0x69, 0x4f, 0x53, 0x46, 0x50,
+                 0x26, 0x41, 0x34, 0x33, 0x34, 0x00, 0x00, 0x01};
+        if (host_uuid_16) std::memcpy(uuid_.data(), host_uuid_16, 16);
 
         fairplay_ =
-            std::make_unique<FairPlayMachine>("fairplayd", fairplayd_bytes, kFpDaemonBase, 0, true, uuid);
+            std::make_unique<FairPlayMachine>("fairplayd", fairplayd_bytes, kFpDaemonBase, 0, true, uuid_);
         if (!kext_bytes.empty()) {
             kernel_ = std::make_unique<FairPlayMachine>("FairPlayIOKit", kext_bytes, kFpKextBase, kFpKernelBase, false,
-                                                        uuid);
+                                                        uuid_);
             kernel_->shims().set_mach_rpc_handler([this](const Bytes &req, size_t recv_size) {
                 return handle_mach_rpc_locked(req, recv_size);
             });
@@ -5884,6 +6278,9 @@ class FairPlayRuntime {
             [this](uint32_t selector, const Bytes &in, const Bytes &indirect, size_t out_cap) {
                 return handle_iokit_locked(selector, in, indirect, out_cap);
             });
+        fairplay_->shims().set_xpc_sync_handler(
+            [this](const std::string &svc, std::vector<FairPlayShims::XpcEntry> req,
+                   std::vector<FairPlayShims::XpcEntry> &rep) { return handle_inproc_xpc_sync_locked(svc, std::move(req), rep); });
         (void)fairplay_->invoke(kFpDaemonEntry, {0, 0, 0});
         if (fairplay_->shims().mach_port_callback() == 0) {
             bail("macOS fairplayd did not register a CFMachPort callback during initialization");
@@ -5915,6 +6312,17 @@ class FairPlayRuntime {
     //   followed by ool_count * [u32 desc_index][u32 blob_len][blob_bytes[blob_len]]
     Bytes mach_rpc_envelope(ByteSpan env, size_t receive_cap) {
         std::lock_guard<std::mutex> lk(mu_);
+        return mach_rpc_envelope_on_locked(*fairplay_, "fairplayd", env, receive_cap, true);
+    }
+
+    Bytes lskd_mach_rpc_envelope(ByteSpan env, size_t receive_cap) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!lskdd_) bail("macOS lskdd Unicorn daemon is not loaded");
+        return mach_rpc_envelope_on_locked(*lskdd_, "lskdd", env, receive_cap, false);
+    }
+
+    Bytes mach_rpc_envelope_on_locked(FairPlayMachine &daemon, const char *daemon_name, ByteSpan env,
+                                      size_t receive_cap, bool allow_remap_1203) {
         constexpr uint32_t kComplexBit = 0x80000000u;
         constexpr uint8_t kOolDescType = 1u;
         constexpr size_t kMaxBlob = 16u << 20;
@@ -5939,9 +6347,9 @@ class FairPlayRuntime {
             pos += blob_len;
         }
 
-        uint64_t cb = fairplay_->shims().mach_port_callback();
-        if (cb == 0) bail("fairplayd installed no message callback");
-        auto &g = fairplay_->guest();
+        uint64_t cb = daemon.shims().mach_port_callback();
+        if (cb == 0) bail(std::string(daemon_name) + " installed no message callback");
+        auto &g = daemon.guest();
         g.begin_call();
         std::vector<uint64_t> in_ool_addrs;
         struct Clear {
@@ -5956,14 +6364,14 @@ class FairPlayRuntime {
                 }
                 g.clear_scratch();
             }
-        } guard{g, fairplay_->shims(), in_ool_addrs};
+        } guard{g, daemon.shims(), in_ool_addrs};
 
         uint32_t bits = le32(msg.data());
         uint32_t msgh_size = le32(msg.data() + 4);
         uint32_t req_id = le32(msg.data() + 20);
         // iOS 27.3 fairplayd.H2 puts the 24-byte simple version/info MIG routine at 1203;
         // macOS 27.0.1 fairplayd_26A434 puts the identical routine at 1204 (reply 1304, 52 bytes).
-        bool remap_1203 = (req_id == 1203u && (bits & kComplexBit) == 0 && msgh_size == 24u);
+        bool remap_1203 = allow_remap_1203 && (req_id == 1203u && (bits & kComplexBit) == 0 && msgh_size == 24u);
         if (remap_1203) {
             store_le32(msg.data() + 20, 1204u);
         }
@@ -5992,7 +6400,7 @@ class FairPlayRuntime {
                 if (off + 16 > msg.size()) bail("FPME OOL descriptor truncated");
                 uint64_t guest_buf = 0;
                 if (!ool.second.empty()) {
-                    guest_buf = fairplay_->shims().allocate_aligned(ool.second.size(), 4096);
+                    guest_buf = daemon.shims().allocate_aligned(ool.second.size(), 4096);
                     g.engine().mem_write(guest_buf, ool.second);
                     in_ool_addrs.push_back(guest_buf);
                 }
@@ -6006,8 +6414,8 @@ class FairPlayRuntime {
         uint32_t local_port = le32(msg.data() + 12);
         uint64_t target_handle = kFpFakeHandle;
         uint64_t target_cb = cb;
-        uint64_t target_info = fairplay_->shims().mach_port_info();
-        if (const auto *sp = fairplay_->shims().lookup_mach_port(local_port)) {
+        uint64_t target_info = daemon.shims().mach_port_info();
+        if (const auto *sp = daemon.shims().lookup_mach_port(local_port)) {
             if (sp->callback != 0) {
                 target_handle = sp->handle;
                 target_cb = sp->callback;
@@ -6016,16 +6424,16 @@ class FairPlayRuntime {
         } else {
             // Request targets the primary checked-in service port (bootstrap_check_in returned port 1).
             // Rewrite msgh_local_port from the real iOS Mach port name (e.g. 0x4503) to port 1 so
-            // fairplayd's MIG 1202 port lookup recognizes the primary port instead of returning KERN_FAILURE (5).
+            // the daemon's MIG port lookup recognizes the primary port instead of returning KERN_FAILURE (5).
             store_le32(msg.data() + 12, 1u);
         }
         size_t cap = std::max(msg.size(), receive_cap);
         uint64_t msg_addr = g.scratch(ByteSpan(), cap);
         g.engine().mem_write(msg_addr, msg);
-        fairplay_->shims().clear_mach_reply();
-        (void)fairplay_->invoke(target_cb, {target_handle, msg_addr, call_size, target_info});
-        Bytes rep = fairplay_->shims().mach_reply();
-        if (rep.empty()) bail("fairplayd returned no Mach reply");
+        daemon.shims().clear_mach_reply();
+        (void)daemon.invoke(target_cb, {target_handle, msg_addr, call_size, target_info});
+        Bytes rep = daemon.shims().mach_reply();
+        if (rep.empty()) bail(std::string(daemon_name) + " returned no Mach reply");
         if (remap_1203 && rep.size() >= 24 && le32(rep.data() + 20) == 1304u) {
             store_le32(rep.data() + 20, 1303u);
         }
@@ -6046,8 +6454,8 @@ class FairPlayRuntime {
                     if (addr != 0 && sz > 0 && sz <= kMaxBlob) {
                         blob = g.engine().mem_read(addr, sz);
                     }
-                    if (dealloc && addr != 0 && fairplay_->shims().is_allocated(addr)) {
-                        fairplay_->shims().release_host(g.engine(), addr);
+                    if (dealloc && addr != 0 && daemon.shims().is_allocated(addr)) {
+                        daemon.shims().release_host(g.engine(), addr);
                     }
                     store_le64(rep.data() + doff, 0);
                     out_ools.emplace_back(i, std::move(blob));
@@ -6081,173 +6489,84 @@ class FairPlayRuntime {
     //   tag: 1=DATA, 2=INT64(8B LE), 3=UINT64(8B LE), 4=BOOL(1B), 5=STRING
     Bytes xpc_rpc(ByteSpan env) {
         std::lock_guard<std::mutex> lk(mu_);
-        if (env.size() < 8 || std::memcmp(env.data(), "FPXE", 4) != 0) bail("invalid FPXE envelope header");
-        uint32_t count = le32(env.data() + 4);
-        if (count > 64) bail("FPXE entry count exceeds limit");
-        size_t pos = 8;
-        std::vector<FairPlayShims::XpcEntry> req_entries;
-        req_entries.reserve(count);
-        for (uint32_t i = 0; i < count; ++i) {
-            if (pos + 7 > env.size()) bail("truncated FPXE entry header");
-            const uint8_t *p = env.data() + pos;
-            uint8_t tag = p[0];
-            uint16_t klen = static_cast<uint16_t>(p[1] | (static_cast<uint16_t>(p[2]) << 8));
-            uint32_t vlen = le32(p + 3);
-            pos += 7;
-            if (klen == 0 || klen > 256 || vlen > (1u << 20) || pos + klen + vlen > env.size()) {
-                bail("invalid FPXE entry bounds");
-            }
-            FairPlayShims::XpcEntry e;
-            e.key.assign(reinterpret_cast<const char *>(env.data() + pos), klen);
-            pos += klen;
-            const uint8_t *vptr = env.data() + pos;
-            pos += vlen;
-            switch (tag) {
-                case 1:
-                    e.kind = FairPlayShims::XpcValKind::Data;
-                    e.data.assign(vptr, vptr + vlen);
-                    break;
-                case 2:
-                    if (vlen != 8) bail("invalid FPXE int64 length");
-                    e.kind = FairPlayShims::XpcValKind::Int64;
-                    e.i64 = static_cast<int64_t>(le64(vptr));
-                    break;
-                case 3:
-                    if (vlen != 8) bail("invalid FPXE uint64 length");
-                    e.kind = FairPlayShims::XpcValKind::Uint64;
-                    e.u64 = le64(vptr);
-                    break;
-                case 4:
-                    if (vlen != 1) bail("invalid FPXE bool length");
-                    e.kind = FairPlayShims::XpcValKind::Bool;
-                    e.b = vptr[0] != 0;
-                    break;
-                case 5:
-                    e.kind = FairPlayShims::XpcValKind::String;
-                    e.str.assign(reinterpret_cast<const char *>(vptr), vlen);
-                    break;
-                default:
-                    bail("unsupported FPXE entry tag");
-            }
-            req_entries.push_back(std::move(e));
-        }
+        auto req_entries = decode_fpxe_entries(env);
+        std::vector<FairPlayShims::XpcEntry> rep;
+        bool has_rep = dispatch_xpc_entries_locked(*fairplay_, xpc_peer_conn_, "com.apple.fairplayd.xpc.peer",
+                                                   std::move(req_entries), true, rep);
+        return encode_fpxe_entries(has_rep ? &rep : nullptr);
+    }
 
-        uint64_t listener = fairplay_->shims().xpc_listener_conn();
-        uint64_t listener_blk = listener ? fairplay_->shims().xpc_event_handler(listener) : 0ULL;
-        if (listener == 0 || listener_blk == 0) {
-            bail("fairplayd registered no com.apple.fairplayd.xpc listener handler");
-        }
-        auto &g = fairplay_->guest();
-        auto invoke_block = [&](uint64_t blk, uint64_t event_obj) {
-            uint64_t fn = g.read_u64(blk + 16) & 0x0000ffffffffffffULL;
-            if (fn == 0) bail("fairplayd XPC block has null invoke pointer");
-            (void)fairplay_->invoke(fn, {blk, event_obj});
-        };
+    Bytes lskd_xpc_rpc(ByteSpan env) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!lskdd_) bail("macOS lskdd Unicorn daemon is not loaded");
+        auto req_entries = decode_fpxe_entries(env);
+        std::vector<FairPlayShims::XpcEntry> rep;
+        bool has_rep = dispatch_xpc_entries_locked(*lskdd_, lskdd_peer_conn_, "com.apple.lskdd.xpc.peer",
+                                                   std::move(req_entries), true, rep);
+        last_trace_ = lskdd_->shims().rpc_trace();
+        return encode_fpxe_entries(has_rep ? &rep : nullptr);
+    }
 
-        if (xpc_peer_conn_ == 0 || fairplay_->shims().xpc_event_handler(xpc_peer_conn_) == 0) {
-            xpc_peer_conn_ = fairplay_->shims().new_xpc_connection("com.apple.fairplayd.xpc.peer", false, true);
-            g.begin_call();
-            invoke_block(listener_blk, xpc_peer_conn_);
-            g.clear_scratch();
-        }
-        uint64_t peer_blk = fairplay_->shims().xpc_event_handler(xpc_peer_conn_);
-        if (peer_blk == 0) bail("fairplayd XPC listener did not install peer event handler");
+    void load_adid(ByteSpan adid_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        adid_ = boot_companion_daemon_locked("adid", adid_bytes);
+        adid_peer_conn_ = 0;
+    }
 
-        uint64_t fp_client_id = 1974055701ULL;
-        uint32_t client_pid = 123u;
-        uint32_t client_euid = 0u;
-        uint64_t ent_mask = 0ULL;
-        std::vector<FairPlayShims::XpcEntry> filtered_entries;
-        filtered_entries.reserve(req_entries.size());
-        for (auto &e : req_entries) {
-            if (e.key == "__oneios_fp_client" && e.kind == FairPlayShims::XpcValKind::Uint64) {
-                if (e.u64 != 0) fp_client_id = e.u64;
-            } else if (e.key == "__oneios_fp_pid" && e.kind == FairPlayShims::XpcValKind::Uint64) {
-                client_pid = static_cast<uint32_t>(e.u64);
-            } else if (e.key == "__oneios_fp_euid" && e.kind == FairPlayShims::XpcValKind::Uint64) {
-                client_euid = static_cast<uint32_t>(e.u64);
-            } else if (e.key == "__oneios_fp_ent_mask" && e.kind == FairPlayShims::XpcValKind::Uint64) {
-                ent_mask = e.u64;
-            } else {
-                filtered_entries.push_back(std::move(e));
-            }
-        }
-        fairplay_->shims().set_client_identity(fp_client_id, client_pid, client_euid, ent_mask);
+    void load_lskdd(ByteSpan lskdd_bytes) {
+        std::lock_guard<std::mutex> lk(mu_);
+        lskdd_ = boot_companion_daemon_locked("lskdd", lskdd_bytes);
+        lskdd_peer_conn_ = 0;
+    }
 
-        uint64_t req_obj = fairplay_->shims().new_xpc_dict_with_entries(std::move(filtered_entries));
-        g.begin_call();
-        struct XpcGuard {
-            GuestMachine &g;
-            FairPlayShims &shims;
-            uint64_t req_obj;
-            ~XpcGuard() {
-                shims.set_record_rpc_shims(false);
-                shims.release_xpc_object_host(g.engine(), req_obj);
-                g.clear_scratch();
-            }
-        } xguard{g, fairplay_->shims(), req_obj};
+    bool has_adid() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return adid_ != nullptr && adid_->shims().xpc_listener_conn() != 0;
+    }
 
-        fairplay_->shims().clear_rpc_trace();
-        fairplay_->shims().set_record_rpc_shims(true);
-        fairplay_->shims().clear_xpc_reply();
-        invoke_block(peer_blk, req_obj);
-        fairplay_->shims().set_record_rpc_shims(false);
-        Bytes out;
-        out.insert(out.end(), {'F', 'P', 'X', 'E'});
-        uint8_t hdr[4];
-        if (!fairplay_->shims().has_xpc_reply()) {
-            store_le32(hdr, 0u);
-            out.insert(out.end(), hdr, hdr + 4);
-            return out;
-        }
-        const auto &rep = fairplay_->shims().xpc_reply_entries();
-        store_le32(hdr, static_cast<uint32_t>(rep.size()));
-        out.insert(out.end(), hdr, hdr + 4);
-        for (const auto &e : rep) {
-            uint8_t eh[7];
-            eh[0] = static_cast<uint8_t>(e.kind);
-            uint16_t klen = static_cast<uint16_t>(std::min<size_t>(e.key.size(), 256));
-            eh[1] = static_cast<uint8_t>(klen & 0xffu);
-            eh[2] = static_cast<uint8_t>((klen >> 8) & 0xffu);
-            uint32_t vlen = 0;
-            uint8_t num_buf[8];
-            const uint8_t *vptr = nullptr;
-            switch (e.kind) {
-                case FairPlayShims::XpcValKind::Data:
-                    vlen = static_cast<uint32_t>(e.data.size());
-                    vptr = e.data.data();
-                    break;
-                case FairPlayShims::XpcValKind::Int64:
-                    vlen = 8;
-                    store_le64(num_buf, static_cast<uint64_t>(e.i64));
-                    vptr = num_buf;
-                    break;
-                case FairPlayShims::XpcValKind::Uint64:
-                    vlen = 8;
-                    store_le64(num_buf, e.u64);
-                    vptr = num_buf;
-                    break;
-                case FairPlayShims::XpcValKind::Bool:
-                    vlen = 1;
-                    num_buf[0] = e.b ? 1 : 0;
-                    vptr = num_buf;
-                    break;
-                case FairPlayShims::XpcValKind::String:
-                    vlen = static_cast<uint32_t>(e.str.size());
-                    vptr = reinterpret_cast<const uint8_t *>(e.str.data());
-                    break;
-            }
-            store_le32(eh + 3, vlen);
-            out.insert(out.end(), eh, eh + 7);
-            out.insert(out.end(), e.key.begin(), e.key.begin() + klen);
-            if (vlen > 0 && vptr) out.insert(out.end(), vptr, vptr + vlen);
-        }
-        return out;
+    bool has_lskdd() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return lskdd_ != nullptr &&
+               (lskdd_->shims().mach_port_callback() != 0 || lskdd_->shims().xpc_listener_conn() != 0);
     }
 
     std::string last_trace() {
         std::lock_guard<std::mutex> lk(mu_);
+        if (!last_trace_.empty()) {
+            std::string out = std::move(last_trace_);
+            last_trace_.clear();
+            return out;
+        }
         return fairplay_ ? fairplay_->shims().rpc_trace() : std::string();
+    }
+
+    void set_vfs_dir(const std::string &dir_path) {
+        std::lock_guard<std::mutex> lk(mu_);
+        vfs_dir_ = dir_path;
+        if (fairplay_) fairplay_->shims().set_vfs_dir(dir_path);
+        if (adid_) adid_->shims().set_vfs_dir(dir_path);
+        if (lskdd_) lskdd_->shims().set_vfs_dir(dir_path);
+    }
+
+    void seed_vfs_file(const std::string &guest_path, ByteSpan data) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (fairplay_) fairplay_->shims().seed_vfs_file(guest_path, data);
+        if (adid_) adid_->shims().seed_vfs_file(guest_path, data);
+        if (lskdd_) lskdd_->shims().seed_vfs_file(guest_path, data);
+    }
+
+    size_t vfs_file_count() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return fairplay_ ? fairplay_->shims().vfs_file_count() : 0;
+    }
+
+    void set_mac_override(const uint8_t mac[6]) {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::memcpy(mac_override_.data(), mac, 6);
+        has_mac_override_ = true;
+        if (fairplay_) fairplay_->shims().set_mac_override(mac);
+        if (adid_) adid_->shims().set_mac_override(mac);
+        if (lskdd_) lskdd_->shims().set_mac_override(mac);
     }
 
     FairPlayIoReply iokit_call(uint32_t selector, ByteSpan input, ByteSpan indirect, size_t out_cap) {
@@ -6307,6 +6626,18 @@ class FairPlayRuntime {
                 GuestMachine &g;
                 ~Clear() { g.clear_scratch(); }
             } guard{g};
+            if (selector == 1 && input.empty() && out_cap == 4) {
+                uint32_t val = static_cast<uint32_t>(kernel_->invoke(kFpKextGetVersion, {}));
+                reply.output.resize(4);
+                store_le32(reply.output.data(), val ? val : 1u);
+                reply.code = 0;
+                return reply;
+            }
+            if ((selector == 6 || selector == 18) && input.size() == out_cap && out_cap > 0) {
+                reply.output = input;
+                reply.code = 0;
+                return reply;
+            }
             if (selector == 22 || selector == 23) {
                 uint64_t fn = (selector == 22) ? kFpKextGetVersion : kFpKextGetCaps;
                 uint32_t val = static_cast<uint32_t>(kernel_->invoke(fn, {}));
@@ -6388,12 +6719,241 @@ class FairPlayRuntime {
         return rep;
     }
 
+    static std::vector<FairPlayShims::XpcEntry> decode_fpxe_entries(ByteSpan env) {
+        if (env.size() < 8 || std::memcmp(env.data(), "FPXE", 4) != 0) bail("invalid FPXE envelope header");
+        uint32_t count = le32(env.data() + 4);
+        if (count > 64) bail("FPXE entry count exceeds limit");
+        size_t pos = 8;
+        std::vector<FairPlayShims::XpcEntry> req_entries;
+        req_entries.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            if (pos + 7 > env.size()) bail("truncated FPXE entry header");
+            const uint8_t *p = env.data() + pos;
+            uint8_t tag = p[0];
+            uint16_t klen = static_cast<uint16_t>(p[1] | (static_cast<uint16_t>(p[2]) << 8));
+            uint32_t vlen = le32(p + 3);
+            pos += 7;
+            if (klen == 0 || klen > 256 || vlen > (1u << 20) || pos + klen + vlen > env.size()) {
+                bail("invalid FPXE entry bounds");
+            }
+            FairPlayShims::XpcEntry e;
+            e.key.assign(reinterpret_cast<const char *>(env.data() + pos), klen);
+            pos += klen;
+            const uint8_t *vptr = env.data() + pos;
+            pos += vlen;
+            switch (tag) {
+                case 1:
+                    e.kind = FairPlayShims::XpcValKind::Data;
+                    e.data.assign(vptr, vptr + vlen);
+                    break;
+                case 2:
+                    if (vlen != 8) bail("invalid FPXE int64 length");
+                    e.kind = FairPlayShims::XpcValKind::Int64;
+                    e.i64 = static_cast<int64_t>(le64(vptr));
+                    break;
+                case 3:
+                    if (vlen != 8) bail("invalid FPXE uint64 length");
+                    e.kind = FairPlayShims::XpcValKind::Uint64;
+                    e.u64 = le64(vptr);
+                    break;
+                case 4:
+                    if (vlen != 1) bail("invalid FPXE bool length");
+                    e.kind = FairPlayShims::XpcValKind::Bool;
+                    e.b = vptr[0] != 0;
+                    break;
+                case 5:
+                    e.kind = FairPlayShims::XpcValKind::String;
+                    e.str.assign(reinterpret_cast<const char *>(vptr), vlen);
+                    break;
+                default:
+                    bail("unsupported FPXE entry tag");
+            }
+            req_entries.push_back(std::move(e));
+        }
+        return req_entries;
+    }
+
+    static Bytes encode_fpxe_entries(const std::vector<FairPlayShims::XpcEntry> *rep) {
+        Bytes out;
+        out.insert(out.end(), {'F', 'P', 'X', 'E'});
+        uint8_t hdr[4];
+        if (!rep) {
+            store_le32(hdr, 0u);
+            out.insert(out.end(), hdr, hdr + 4);
+            return out;
+        }
+        store_le32(hdr, static_cast<uint32_t>(rep->size()));
+        out.insert(out.end(), hdr, hdr + 4);
+        for (const auto &e : *rep) {
+            uint8_t eh[7];
+            eh[0] = static_cast<uint8_t>(e.kind);
+            uint16_t klen = static_cast<uint16_t>(std::min<size_t>(e.key.size(), 256));
+            eh[1] = static_cast<uint8_t>(klen & 0xffu);
+            eh[2] = static_cast<uint8_t>((klen >> 8) & 0xffu);
+            uint32_t vlen = 0;
+            uint8_t num_buf[8];
+            const uint8_t *vptr = nullptr;
+            switch (e.kind) {
+                case FairPlayShims::XpcValKind::Data:
+                    vlen = static_cast<uint32_t>(e.data.size());
+                    vptr = e.data.data();
+                    break;
+                case FairPlayShims::XpcValKind::Int64:
+                    vlen = 8;
+                    store_le64(num_buf, static_cast<uint64_t>(e.i64));
+                    vptr = num_buf;
+                    break;
+                case FairPlayShims::XpcValKind::Uint64:
+                    vlen = 8;
+                    store_le64(num_buf, e.u64);
+                    vptr = num_buf;
+                    break;
+                case FairPlayShims::XpcValKind::Bool:
+                    vlen = 1;
+                    num_buf[0] = e.b ? 1 : 0;
+                    vptr = num_buf;
+                    break;
+                case FairPlayShims::XpcValKind::String:
+                    vlen = static_cast<uint32_t>(e.str.size());
+                    vptr = reinterpret_cast<const uint8_t *>(e.str.data());
+                    break;
+            }
+            store_le32(eh + 3, vlen);
+            out.insert(out.end(), eh, eh + 7);
+            out.insert(out.end(), e.key.begin(), e.key.begin() + klen);
+            if (vlen > 0 && vptr) out.insert(out.end(), vptr, vptr + vlen);
+        }
+        return out;
+    }
+
+    bool dispatch_xpc_entries_locked(FairPlayMachine &machine, uint64_t &peer_conn, const char *peer_name,
+                                     std::vector<FairPlayShims::XpcEntry> req_entries, bool record_trace,
+                                     std::vector<FairPlayShims::XpcEntry> &out_rep) {
+        uint64_t listener = machine.shims().xpc_listener_conn();
+        uint64_t listener_blk = listener ? machine.shims().xpc_event_handler(listener) : 0ULL;
+        if (listener == 0 || listener_blk == 0) {
+            bail(std::string(peer_name) + ": daemon registered no XPC listener handler");
+        }
+        auto &g = machine.guest();
+        auto invoke_block = [&](uint64_t blk, uint64_t event_obj) {
+            uint64_t fn = g.read_u64(blk + 16) & 0x0000ffffffffffffULL;
+            if (fn == 0) bail(std::string(peer_name) + ": XPC block has null invoke pointer");
+            (void)machine.invoke(fn, {blk, event_obj});
+        };
+
+        if (peer_conn == 0 || machine.shims().xpc_event_handler(peer_conn) == 0) {
+            peer_conn = machine.shims().new_xpc_connection(peer_name, false, true);
+            g.begin_call();
+            invoke_block(listener_blk, peer_conn);
+            g.clear_scratch();
+        }
+        uint64_t peer_blk = machine.shims().xpc_event_handler(peer_conn);
+        if (peer_blk == 0) bail(std::string(peer_name) + ": XPC listener did not install peer event handler");
+
+        uint64_t fp_client_id = 1974055701ULL;
+        uint32_t client_pid = 123u;
+        uint32_t client_euid = 0u;
+        uint64_t ent_mask = 0ULL;
+        std::vector<FairPlayShims::XpcEntry> filtered_entries;
+        filtered_entries.reserve(req_entries.size());
+        for (auto &e : req_entries) {
+            if (e.key == "__oneios_fp_client" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                if (e.u64 != 0) fp_client_id = e.u64;
+            } else if (e.key == "__oneios_fp_pid" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                client_pid = static_cast<uint32_t>(e.u64);
+            } else if (e.key == "__oneios_fp_euid" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                client_euid = static_cast<uint32_t>(e.u64);
+            } else if (e.key == "__oneios_fp_ent_mask" && e.kind == FairPlayShims::XpcValKind::Uint64) {
+                ent_mask = e.u64;
+            } else {
+                filtered_entries.push_back(std::move(e));
+            }
+        }
+        machine.shims().set_client_identity(fp_client_id, client_pid, client_euid, ent_mask);
+
+        uint64_t req_obj = machine.shims().new_xpc_dict_with_entries(std::move(filtered_entries));
+        g.begin_call();
+        struct XpcGuard {
+            GuestMachine &g;
+            FairPlayShims &shims;
+            uint64_t req_obj;
+            ~XpcGuard() {
+                shims.set_record_rpc_shims(false);
+                shims.release_xpc_object_host(g.engine(), req_obj);
+                g.clear_scratch();
+            }
+        } xguard{g, machine.shims(), req_obj};
+
+        if (record_trace) {
+            machine.shims().clear_rpc_trace();
+            machine.shims().set_record_rpc_shims(true);
+        }
+        machine.shims().clear_xpc_reply();
+        invoke_block(peer_blk, req_obj);
+        if (record_trace) machine.shims().set_record_rpc_shims(false);
+        if (!machine.shims().has_xpc_reply()) return false;
+        out_rep = machine.shims().xpc_reply_entries();
+        return true;
+    }
+
+    std::unique_ptr<FairPlayMachine> boot_companion_daemon_locked(const char *name, ByteSpan image_bytes) {
+        uint64_t entry_off = find_macho_main_entry_off(image_bytes);
+        auto m = std::make_unique<FairPlayMachine>(name, image_bytes, kFpDaemonBase, 0, true, uuid_);
+        if (has_mac_override_) m->shims().set_mac_override(mac_override_.data());
+        if (!vfs_dir_.empty()) m->shims().set_vfs_dir(vfs_dir_);
+        m->shims().set_fairplay_handler(
+            [this](uint32_t selector, const Bytes &in, const Bytes &indirect, size_t out_cap) {
+                return handle_iokit_locked(selector, in, indirect, out_cap);
+            });
+        m->shims().set_xpc_sync_handler(
+            [this](const std::string &svc, std::vector<FairPlayShims::XpcEntry> req,
+                   std::vector<FairPlayShims::XpcEntry> &rep) {
+                return handle_inproc_xpc_sync_locked(svc, std::move(req), rep);
+            });
+        (void)m->invoke(kFpDaemonBase + entry_off, {0, 0, 0});
+        auto threads = m->shims().take_spawned_threads();
+        for (const auto &[fn, fn_arg] : threads) {
+            try {
+                m->guest().begin_call();
+                (void)m->invoke(fn, {fn_arg});
+                m->guest().clear_scratch();
+            } catch (const std::exception &e) {
+                std::fprintf(stderr, "sapd[%s]: spawned init thread %s ended: %s\n", name, hex_u64(fn).c_str(),
+                             e.what());
+                m->guest().clear_scratch();
+            }
+        }
+        return m;
+    }
+
+    bool handle_inproc_xpc_sync_locked(const std::string &svc, std::vector<FairPlayShims::XpcEntry> req,
+                                       std::vector<FairPlayShims::XpcEntry> &rep) {
+        if (svc == "com.apple.adid" && adid_ && adid_->shims().xpc_listener_conn() != 0) {
+            return dispatch_xpc_entries_locked(*adid_, adid_peer_conn_, "com.apple.adid.peer", std::move(req), false,
+                                               rep);
+        }
+        if (svc == "com.apple.fairplayd.xpc" && fairplay_ && fairplay_->shims().xpc_listener_conn() != 0) {
+            return dispatch_xpc_entries_locked(*fairplay_, xpc_peer_conn_, "com.apple.fairplayd.xpc.peer",
+                                               std::move(req), false, rep);
+        }
+        return false;
+    }
+
     std::mutex mu_;
+    std::array<uint8_t, 16> uuid_{};
+    std::array<uint8_t, 6> mac_override_{};
+    bool has_mac_override_ = false;
+    std::string vfs_dir_;
+    std::string last_trace_;
     std::unique_ptr<FairPlayMachine> fairplay_;
     std::unique_ptr<FairPlayMachine> kernel_;
+    std::unique_ptr<FairPlayMachine> adid_;
+    std::unique_ptr<FairPlayMachine> lskdd_;
     uint64_t kernel_context_ = 0;
     uint64_t kernel_task_ = 0;
     uint64_t xpc_peer_conn_ = 0;
+    uint64_t adid_peer_conn_ = 0;
+    uint64_t lskdd_peer_conn_ = 0;
 };
 
 void write_err_buf(char *err_buf, size_t err_cap, const char *msg) {
@@ -6598,6 +7158,192 @@ size_t oneios_fairplay_rt_last_trace(void *rt, char *out_buf, size_t out_cap) {
         if (n > 0) std::memcpy(out_buf, t.data(), n);
         out_buf[n] = '\0';
         return n;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int oneios_fairplay_rt_set_vfs_dir(void *rt, const char *dir_path, char *err_buf, size_t err_cap) {
+    if (!rt || !dir_path || dir_path[0] == '\0') {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay set_vfs_dir arguments");
+        return -1;
+    }
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->set_vfs_dir(dir_path);
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_set_vfs_dir", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_set_vfs_dir");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_seed_vfs_file(void *rt, const char *guest_path, const uint8_t *data, size_t len, char *err_buf,
+                                     size_t err_cap) {
+    if (!rt || !guest_path || guest_path[0] == '\0' || (len > 0 && !data)) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay seed_vfs_file arguments");
+        return -1;
+    }
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->seed_vfs_file(guest_path, len ? oneios::nac_arm64::ByteSpan(data, len) : oneios::nac_arm64::ByteSpan());
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_seed_vfs_file", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_seed_vfs_file");
+        return -1;
+    }
+}
+
+size_t oneios_fairplay_rt_vfs_file_count(void *rt) {
+    if (!rt) return 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        return r->vfs_file_count();
+    } catch (...) {
+        return 0;
+    }
+}
+
+int oneios_fairplay_rt_set_mac(void *rt, const uint8_t mac_6[6]) {
+    if (!rt || !mac_6) return -1;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->set_mac_override(mac_6);
+        return 0;
+    } catch (...) {
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_load_adid(void *rt, const uint8_t *adid_image, size_t adid_len, char *err_buf, size_t err_cap) {
+    if (!rt || !adid_image || adid_len < 64) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay load_adid arguments");
+        return -1;
+    }
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->load_adid(oneios::nac_arm64::ByteSpan(adid_image, adid_len));
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_load_adid", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_load_adid");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_load_lskdd(void *rt, const uint8_t *lskdd_image, size_t lskdd_len, char *err_buf,
+                                  size_t err_cap) {
+    if (!rt || !lskdd_image || lskdd_len < 64) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay load_lskdd arguments");
+        return -1;
+    }
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        r->load_lskdd(oneios::nac_arm64::ByteSpan(lskdd_image, lskdd_len));
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_load_lskdd", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_load_lskdd");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_lskd_mach_rpc_envelope(void *rt, const uint8_t *env, size_t env_len, size_t receive_cap,
+                                              uint8_t **out_env, size_t *out_len, char *err_buf, size_t err_cap) {
+    if (!rt || !env || env_len < 12 || !out_env || !out_len) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay lskd_mach_rpc_envelope arguments");
+        return -1;
+    }
+    *out_env = nullptr;
+    *out_len = 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        oneios::nac_arm64::Bytes rep =
+            r->lskd_mach_rpc_envelope(oneios::nac_arm64::ByteSpan(env, env_len), receive_cap);
+        uint8_t *buf = static_cast<uint8_t *>(std::malloc(rep.empty() ? 1 : rep.size()));
+        if (!buf) {
+            oneios::nac_arm64::write_err_buf(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        if (!rep.empty()) std::memcpy(buf, rep.data(), rep.size());
+        *out_env = buf;
+        *out_len = rep.size();
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::log_error("fairplay_lskd_mach_rpc_env", e);
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::log_unknown("fairplay_lskd_mach_rpc_env");
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_lskd_xpc_rpc(void *rt, const uint8_t *env, size_t env_len, uint8_t **out_env,
+                                    size_t *out_env_len, char *err_buf, size_t err_cap) {
+    if (!rt || !env || env_len < 8 || !out_env || !out_env_len) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "invalid fairplay lskd_xpc_rpc arguments");
+        return -1;
+    }
+    *out_env = nullptr;
+    *out_env_len = 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        oneios::nac_arm64::Bytes rep = r->lskd_xpc_rpc(oneios::nac_arm64::ByteSpan(env, env_len));
+        uint8_t *buf = static_cast<uint8_t *>(std::malloc(rep.size()));
+        if (!buf) {
+            oneios::nac_arm64::write_err_buf(err_buf, err_cap, "out of memory");
+            return -1;
+        }
+        std::memcpy(buf, rep.data(), rep.size());
+        *out_env = buf;
+        *out_env_len = rep.size();
+        return 0;
+    } catch (const std::exception &e) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, e.what());
+        oneios::nac_arm64::log_error("fairplay_lskd_xpc_rpc", e);
+        return -1;
+    } catch (...) {
+        oneios::nac_arm64::write_err_buf(err_buf, err_cap, "unknown C++ exception");
+        oneios::nac_arm64::log_unknown("fairplay_lskd_xpc_rpc");
+        return -1;
+    }
+}
+
+int oneios_fairplay_rt_has_adid(void *rt) {
+    if (!rt) return 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        return r->has_adid() ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+int oneios_fairplay_rt_has_lskdd(void *rt) {
+    if (!rt) return 0;
+    try {
+        auto *r = static_cast<oneios::nac_arm64::FairPlayRuntime *>(rt);
+        return r->has_lskdd() ? 1 : 0;
     } catch (...) {
         return 0;
     }

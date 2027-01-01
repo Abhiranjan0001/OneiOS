@@ -240,10 +240,13 @@ pub enum Command {
     /// the fork's watchers, the kernel's threads, and each Android or vendor process that still runs beside iOS (its
     /// init service, and which bridge needs it). docs/plan-ios-first-session.md
     Procs {
+        /// One native iKernel or GPU host PID's memory by mapping type (reads smaps once)
+        #[arg(long, value_name = "PID", conflicts_with_all = ["threads", "sample", "seconds", "top", "kernel", "raw", "from", "sort"])]
+        memory: Option<std::num::NonZeroU32>,
         /// Show the busiest threads of a Linux PID by interval CPU
         #[arg(long, value_name = "PID", conflicts_with_all = ["kernel", "raw", "from", "sort"])]
         threads: Option<std::num::NonZeroU32>,
-        /// Profile this native iKernel guest with simpleperf instead (1 to 10 seconds)
+        /// Profile this native iKernel guest or GPU host with simpleperf instead (1 to 10 seconds)
         #[arg(long, requires = "threads", conflicts_with = "top")]
         sample: bool,
         /// Seconds between the two CPU readings (0: one reading, no CPU figures)
@@ -696,7 +699,7 @@ pub enum BacklightCommand {
 
 #[derive(clap::Args)]
 pub struct LogArgs {
-    /// Which log: xnuhost (default, session/ or Treble logs/), ioslog (live iOS os_log), treble-init, switch, return, outcome, display, bootui, cpu-cap, watchdog, usb, or logs/xnuhost-<epoch>.log
+    /// Which log: xnuhost (default, session/ or Treble logs/), ioslog (live iOS os_log), musicbridge, treble-init, switch, return, outcome, display, bootui, cpu-cap, watchdog, usb, or logs/xnuhost-<epoch>.log
     #[arg(long, default_value = "xnuhost")]
     file: String,
     /// The named logs with their sizes, and the earlier sessions' (the fork's `oneios_root.sh logs`)
@@ -960,6 +963,7 @@ pub fn main(cli: Cli) -> i32 {
             media_wait::run(serial, stacks, clock_stacks, client.as_deref())
         }
         Command::MediaSample => media_sample::run(serial),
+        Command::Procs { memory: Some(pid), .. } => Adb::connect(serial).and_then(|adb| procs::memory(&adb, pid)),
         Command::Procs { seconds, top, threads: Some(pid), sample, .. } => {
             Adb::connect(serial).and_then(|adb| procs::threads(&adb, pid, seconds, top, sample))
         }
@@ -993,9 +997,16 @@ pub fn main(cli: Cli) -> i32 {
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
         Command::Screenshot { local: true, .. } => snapshot::local(),
-        Command::Screenshot { out: Some(out), photos, .. } => screenshot::validate_out(&out)
-            .and_then(|()| Adb::connect(serial))
-            .and_then(|adb| if photos { screenshot::run(&adb, &out) } else { snapshot::run(&adb, &out) }),
+        Command::Screenshot { out: Some(out), photos, .. } => {
+            screenshot::validate_out(&out).and_then(|()| Adb::connect(serial)).and_then(|adb| {
+                if photos {
+                    return screenshot::run(&adb, &out);
+                }
+                let (width, height) = snapshot::run(&adb, &out)?;
+                println!("Screen snapshot saved to {} ({width}x{height} sRGB).", out.display());
+                Ok(())
+            })
+        }
         Command::Screenshot { out: None, .. } => unreachable!("clap requires --out on the host"),
         Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
             let script = camera_modes_script(&backend)?;

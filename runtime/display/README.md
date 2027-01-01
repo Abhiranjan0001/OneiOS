@@ -1,488 +1,413 @@
 # The display helper
 
-See the [Galaxy S24 Ultra performance validation plan](../../docs/s24-ultra-performance-validation.md) for the SHM snapshot and release-fence candidate.
+`oneios-display` presents hosted iOS frames over One UI when xnuhost uses
+a shared-memory display (`display=shm`). SurfaceFlinger and the composer
+own the panel. For direct DRM see [frame handoff](../../docs/idroid-frame-handoff.md).
+For a dark layer during a running session see [recovery](#when-the-panel-goes-dark-while-ios-draws-2026-11-12).
 
-Puts iOS's frames on the phone's panel during a OneiOS session. xnuhost keeps the guest's frame in a memfd and
-serves it on `session/display.sock` (`docs/booter.md` 2.8); One UI's surfaceflinger and composer keep running and
-hold the panel. `oneios-display` runs on One UI's side, as root, outside xnuhost's mount namespace: it takes the
-frame from the socket and shows it on a surfaceflinger layer above everything else.
+`oneios-display --speaker-snapshot` is separate. Before iKernel takeover
+it reads Media mute, index, maximum and the built-in speaker port through
+AudioManager without creating a socket or layer. It requires a stable,
+positive, unmuted result. See [speaker handoff](../../docs/hardware.md#ikernel-takeover-speaker-handoff).
 
-**On the phone since the sessions of 2026-11-11** (backboardd's frames on the panel, `README.md` "Status"; the 2026-11-12 23:45 boot logged `1440x3120 buffer, stride 1472, format 5`). The colour handling of 2026-11-13 (dataspaces, half floats) has not run there; its first test is `displayctl test --format rgba16f` below.
+## Build and host checks
 
-What the guest shows comes from its framebuffer driver (`kernel/patches/oneios-hosted/display/`): the kernel
-console until `backboardd`'s first frame, then iOS. On the PC, `oneios-tool kernel display-capture` (tools/oneios-tool) is a
-client of `display.sock` in this helper's place: it says when the picture changed and writes it as PNGs.
-
-Before an iKernel takeover, `oneios-display --speaker-snapshot` only reads Media mute, index,
-maximum and the built-in speaker port through AudioManager. It creates no display layer or socket.
-No stable, positive, unmuted speaker snapshot means a nonzero exit. See [audio](../../docs/hardware.md#ikernel-takeover-speaker-handoff).
-
-The helper is Rust, the crate `oneios-display` of the runtime's workspace ([runtime/RUST.md](../RUST.md)), ported 1:1
-from C on 2026-11-23 (every log line, default and protocol layout). **The Rust helper first ran on the phone on
-2026-11-23** (iOS's frames on the screen, the session's `oneios-display:` lines; docs/booter.md 2.6a); every other
-phone result below is of the C helper.
+Use the [runtime build prerequisites](../../docs/building.md), including
+NDK 28.2.13676358, Rust `aarch64-linux-android`, JDK and `d8` from SDK
+build-tools (`ANDROID_SDK_ROOT`, `ANDROID_HOME`, NDK's SDK or `PATH`).
+Reflection avoids an `android.jar` dependency.
 
 ```sh
-oneios-tool build runtime display OUT # OUT/bin/{oneios-display,displayctl,liboneios-display.so}, OUT/lib/oneios-display.dex
-runtime/package/elf-check.sh OUT       # the .so: NEEDED libandroid, libnativewindow, libdl, libm, libc; 0 failures
-cd runtime && cargo test -p oneios-display   # host: the socket protocol, the fit, the damage rectangles, the copy,
-                                             # displayctl, and the choice of the panel's native mode (TestModes.java)
+oneios-tool build runtime display OUT
+cargo test --manifest-path runtime/Cargo.toml -p oneios-display
 ```
 
-`oneios-tool build runtime STAGE` builds the same display artifacts and strips the three ELF files into the stage. Needs NDK 28.2, rustup's
-`aarch64-linux-android` target, a JDK (`javac`) and `d8` from the Android SDK's build-tools (`ANDROID_SDK_ROOT`,
-`ANDROID_HOME`, or the SDK the NDK is in). No `android.jar`: the Java source reaches the framework by reflection only.
-The Rust builder links the library with `cargo rustc --release --target aarch64-linux-android -p oneios-display
---lib --features jni --crate-type cdylib -- -C link-arg=-Wl,-z,defs -C link-arg=-Wl,-soname,liboneios-display.so`
-(`-z defs`: a symbol that none of its libraries has fails the link; the dataspace calls are libnativewindow's),
-builds the two programs with `+crt-static` in a target dir of their own (`$CARGO_TARGET_DIR-static`, default
-`runtime/target/display-static` for a display-only build), and the dex with javac and d8 (min API 30). The builder then checks the
-library's NEEDED libraries and undefined symbols against the NDK's API 30 stubs (`runtime/package/elf-check.sh`;
-`docs/building.md` section 4).
+[The builder](../../tools/oneios-tool/crates/oneios-tool/src/build_runtime.rs)
+also includes these files in `oneios-tool build runtime STAGE`, which
+strips the three ELF files. Both paths run [ELF checks](../package/elf-check.sh)
+against API 30 stubs.
 
-| File | What it is |
-|---|---|
-| `src/xhd/` | the portable core, shared with xnuhost (which links this crate): `mod.rs` (formats, dataspaces, `Rect`, `fit`, `copy`, `hold_first`), `protocol.rs` (the `display.sock` messages, `check_hello`, `connect`, `send_panel`, `recv_hello`, `drain`/`drain_direct`, `send_done`; xnuhost's side: `listen`, `send_hello`, `send_flush`, `memfd`), `direct.rs` (the direct frames: `Direct`, `Slot`, `Seg`, `copy_direct`), `snapshot.rs` (`Snapshot`, `hash_tile`), `buffers.rs` (`Buffers`); its tests in `src/xhd/tests.rs` |
-| `src/xhd/run.rs` | the run loop, portable (2026-11-24): the reader thread (the socket, the snapshot, the answers) and the poster (the layer's buffer, the fill, the post) over a `Layer` trait; host-tested with a stand-in layer (`test_run_*` in `src/xhd/tests.rs`) |
-| `src/jni.rs` | `liboneios-display.so` (feature `jni`, Android only: the `Java_OneiOSDisplay_n*` exports): the socket, the mapped frame, the layer's `ANativeWindow` as `xhd::run::Layer`, the stop signals |
-| `src/frame_perf.rs` | the bounded, allocation-free frame-timing statistics |
-| `src/sys.rs` | the system calls the helper and xnuhost's display share |
-| `java/OneiOSDisplay.java` | `oneios-display.dex`: the layers (`SurfaceControl`, `BLASTBufferQueue`), the panel's mode, the placement |
-| `src/bin/launcher.rs` | `oneios-display`: finds the dex and the library next to itself and execs `app_process` (same pid) |
-| `src/bin/displayctl.rs` | `displayctl`: the phone test; stands in for xnuhost with a moving pattern |
-| `tests/displayctl.rs`, `tests/java_modes.rs`, `tests/TestModes.java` | displayctl's checks (no harness: the binary is also the stand-in helper); the native-mode choice on the host's JVM (skipped without javac and java) |
+| Output | Implementation |
+| --- | --- |
+| `bin/oneios-display` | [Static launcher](src/bin/launcher.rs) finds sibling library and dex in `../lib` or beside it. Execs `app_process` with the same pid. |
+| `bin/displayctl` | [Static test client](src/bin/displayctl.rs) supplies a moving pattern or reads DRM state. |
+| `bin/liboneios-display.so` | [Android JNI](src/jni.rs), `Java_OneiOSDisplay_n*`, socket, maps, stop signals and native layer. Rust `cdylib`, `jni` feature, `-Wl,-z,defs`, matching SONAME. Needs libandroid, libnativewindow, libdl, libm and libc. |
+| `lib/oneios-display.dex` | [OneiOSDisplay.java](java/OneiOSDisplay.java), `javac` and `d8` minimum API 30. |
 
-The pixel formats and conversions are xh-core's (`xh_core::pixels`, the mirror of
-`runtime/xnuhost/include/xnuhost/pixels.h`). Changes from the C: a direct slot whose row offsets would wrap a 64-bit
-sum is refused (EINVAL) where the C let them wrap; a pixel split across two guest pages is swapped whole by
-`copy_direct` (the C swapped whole pixels of each piece only). The C files the names below come from (`xhd.c`,
-`jni.c`, `launcher.c`, `displayctl.c`, `frame_perf.c`, `tests/test_display.c`) are in git history before 2026-11-23.
+Display-only builds isolate `+crt-static` binaries in `$CARGO_TARGET_DIR-static`
+(default `runtime/target/display-static`). [Portable tests](src/xhd/tests.rs)
+cover protocol, fitting, format conversion, damage, posting and fences.
+[displayctl tests](tests/displayctl.rs) use a stand-in helper.
+[Mode tests](tests/java_modes.rs) run [TestModes.java](tests/TestModes.java)
+when `javac` and `java` exist. [FramePerf](src/frame_perf.rs) has bounded,
+allocation-free host tests. Its own helper log integration remains open.
 
-## How the layer is made, and why
+On Linux `oneios-tool kernel display-capture --session DIR --out PREFIX`
+can watch an existing PC session in place of the helper and write changed
+PNGs. [Direct phone snapshots](../../docs/phone-takeover-screenshot.md) require
+an awake, upright SDR iKernel session with `ikernel-gpuhost`. They cannot capture
+this hosted helper’s screen.
 
-By a dex that `app_process` runs, on the framework's hidden `SurfaceControl` classes: a `SurfaceControl.Builder`
-BLAST layer with no parent, a `BLASTBufferQueue` on it, and the queue's `Surface`. This is what the OneOS fork's
-`OneOSBootStatus` does for its entry and return screens (`switcher/patches/OneOSBootStatus.java`), which draw
-while the framework is down, so it is the one way already shown to work with surfaceflinger alone on these
-phones. `app_process` starts its own runtime; no zygote and no system_server are needed, only surfaceflinger and
-servicemanager.
+<a id="how-the-layer-is-made-and-why"></a>
+## Create the SurfaceFlinger layer
 
-Not native libgui through `dlopen`: `SurfaceComposerClient` and `Surface` are C++ with mangled, unversioned
-symbols and class layouts that change between Android releases (this phone is on Android 17), and there is no NDK
-call that makes a parentless layer (`ASurfaceControl_create` needs a parent). The Java classes are the same
-library underneath with a surface that changes far less; where a method was renamed, the dex falls back.
+The root helper runs on One UI's side, outside xnuhost's mount namespace.
+`app_process` needs SurfaceFlinger and servicemanager, even without zygote or
+system_server. Like OneOSBootStatus, Java creates a parentless
+`SurfaceControl.Builder` BLAST layer, `BLASTBufferQueue` and its `Surface`.
+Reflection handles renamed methods. This avoids binding unversioned C++
+libgui layouts and the NDK's parent requirement. Native code fills gralloc
+buffers via `ANativeWindow` or a child SurfaceControl.
 
-The frame's path is native all the same. The dex only makes and places the layers; the copy goes through the
-NDK's `ANativeWindow` on that `Surface`, from the mapped memfd straight into the layer's gralloc buffer.
+### Panel and projection
 
-## What it does
+- Without `--takeover`, use the display manager's logical dimensions,
+  `--logical` or the active mode. Leave panel settings alone. Vote for the
+  highest refresh at that size with `setFrameRate`.
+- With `--takeover`, read active and native modes via `DisplayControl`.
+  Select the largest size at its highest rate and request its id every
+  time. Open refresh ranges even if already native. Motion smoothness
+  Standard can cap a 1440×3120 panel at 60 Hz despite the same resolution
+  ([orumanayurpanjayat-ux 84cb2ef](https://github.com/orumanayurpanjayat-ux/OneiOS/commit/84cb2ef)).
+  A 120 Hz mode has a different id. FHD+ is typically 1080×2340.
+- Read desired specs, replace default mode and widen ranges. Try
+  `setDesiredDisplayModeSpecs` on SurfaceControl or DisplayControl with
+  token and specs, a trailing `false` or an array with `displayToken` set.
+  Look for `via CLASS.setDesiredDisplayModeSpecs(2 args, array)`.
+  [emiliauh df01af70](https://github.com/emiliauh/OneiOS/commit/df01af70)
+  supplied the SM-S938U One UI 9 / Android 17 variants.
+- When projected size changes on Samsung Android 17, bracket the request
+  with `startChangeResolution(true/false)` if available. Stage target
+  `setDisplaySize` and projection. Reapply actual dimensions and projection
+  even when a stale grid remains at native resolution. This uses only
+  transactions from [emiliauh 13a4d2fa](https://github.com/emiliauh/OneiOS/commit/13a4d2fa).
+  No raw Binder fallback.
+- For a different id or size allow up to 1 s (20 × 50 ms, split 10+10
+  around resolution signalling when used). Keep the original target through
+  transient missing ids. Otherwise skip the wait. On refusal retain the
+  last valid active size. If unknown, xnuhost tries DRM before device fallback.
+  Explicit guest dimensions win. DRM sessions select their own connector mode.
 
-The hosted AHardwareBuffer path waits for a release fence or completion notification when all buffers are busy, rather than polling every 4 ms. See [frame handoff](../../docs/idroid-frame-handoff.md#hosted-wait-on-the-release-fences).
+At native size expect `the frame is the panel's size: shown 1:1, not scaled`.
+On mismatch the compositor centres the largest aspect-preserving fit over
+a black layer (1320×2868 on 1440×3120 → 1436×3120 at x=2). Both are on top
+of the built-in stack. The helper keeps the portrait frame unrotated.
 
-- **Protocol.** Connects to `display.sock` (waiting for it to appear, `--wait`), works out the panel (below), sends
-  `panel {"XHDP", width, height, hz, 0}`, the mode the layers will be placed in, from which xnuhost sizes the guest's
-  frame in a session (`docs/booter.md` 2.8), then takes the hello and the memfd and
-  maps the frame read-only. The session folder is writable by the guest, so nothing is trusted: the path must be
-  a socket (not a link), the sizes are bounded, the stride must cover a row, the frame must fit in the memfd,
-  flush rectangles are clipped, unknown messages are ignored.
-- **Layers.** The frame's layer has buffers of the guest's size. The guest renders the panel's native mode
-  (1440x3120), so in a session the layer covers the panel pixel for pixel: no matrix, no bars, no background
-  layer (the log says `the frame is the panel's size: shown 1:1, not scaled`). A frame of another size (a
-  mismatch: an override on xnuhost's side, or a panel that stayed in a lower mode) is scaled by the compositor
-  to the largest rectangle of its aspect, centred, over a black layer that fills the bars (1320x2868 on
-  1440x3120: 1436x3120 at x = 2). When the guest's and panel's orientations differ, the helper rotates the
-  layer 90 degrees clockwise by default before fitting it. `--rotate 0|90|180|270` selects another clockwise
-  rotation and `--rotate auto` restores the aspect-based choice. On the Tab S9, the 2048x1280 guest is rotated and scaled
-  onto the 1600x2560 Android panel; the host profile applies the inverse 270-degree mapping to touch and S Pen.
-  Both layers are at the top of the built-in display's stack.
-- **The panel.** The modes come from surfaceflinger (`DisplayControl`, the way scrcpy reads them): the active
-  one, and the native one, which is the largest the panel has at its highest refresh rate. With `--takeover` (a
-  session: system_server is gone) the panel is asked for the native mode in **every** takeover: the display's
-  desired mode specs are read, their default mode replaced and their refresh ranges opened to that mode's rate,
-  and written back (`SurfaceControl.setDesiredDisplayModeSpecs`; where that signature is gone, Android 17 / One UI 9,
-  a static overload on `SurfaceControl` or `DisplayControl` taking the specs, the specs and `false`, or an array of
-  specs with their `displayToken` set: the SM-S938U's One UI 9.0, emiliauh/OneiOS `df01af70`, ported 2026-12-08; the
-  line then says `via CLASS.setDesiredDisplayModeSpecs(2 args, array)`; `tests/TestModes.java` host-tests the three,
-  not booted). Asked even when the panel is already in that
-  mode, because One UI can leave it at its native resolution with the refresh ranges capped at 60 Hz (Motion
-  smoothness: Standard), which neither the size nor the mode id shows (ported 2026-11-25 from
-  orumanayurpanjayat-ux/OneiOS `84cb2ef`, CREDITS.md). The native mode is told by its id, not only its size
-  (1440x3120 at 60 Hz is another mode than 1440x3120 at 120 Hz): when the active id or size differs (FHD+
-  1080x2340 is One UI's default resolution setting) the helper waits up to a second (20 x 50 ms) for the mode to
-  become active; when it is already active it does not wait. On Samsung Android 17, a projected takeover that
-  changes display size also brackets the request with `startChangeResolution(true/false)`, stages the target
-  `setDisplaySize` and projection, then reapplies the dimensions actually reported by SurfaceFlinger. Missing
-  methods fall back to the existing path. This is the transaction-only subset of emiliauh/OneiOS `13a4d2fa`;
-  it does not use a raw Binder fallback or change any device defaults. Host-tested only in this tree.
-  The helper waits for the original target, not whichever mode happens to be largest in a transient list. It retries
-  temporary missing active IDs, then synchronizes both display size (where available) and projection to the actual
-  active mode. This also fixes a stale low-resolution layer grid if the panel was already in its native mode. If it
-  cannot read the panel dimensions, xnuhost probes DRM before using its per-device fallback, rather than accepting a
-  hard-coded QHD+ report. If a mode switch is refused, use the last valid active geometry. Explicit guest resolution
-  overrides still win. Direct DRM sessions still select the largest advertised built-in connector mode themselves. The return restarts
-  surfaceflinger, which forgets both. The lines (`control/display.log`; `oneios-tool phone log --file display
-  --grep 'panel modes|native mode'`): `panel modes: active WxH (mode id A, up to R Hz), native WxH at R Hz (mode
-  id N)`, then one of `the panel is in its native mode WxH (mode id N), refresh ranges open to R Hz` (with `(it
-  was already in that mode: only the ranges were asked for)` when it was), `the native mode (id N) is not active
-  after 1 s: the panel stays at ...` or `the native mode was not asked for: ...`, each saying whether the frame is
-  shown 1:1 or scaled. Not booted with this change yet: the proof on the phone is the first line's `mode id` and
-  the second line, with the panel at 120 Hz under Motion smoothness Standard (`dumpsys SurfaceFlinger` beside the
-  session, or the guest's frame rate). Without `--takeover` nothing of the display is
-  changed and the logical size comes from the display manager. By default the layer votes for the mode's highest refresh
-  rate (`setFrameRate`, 120 Hz on this panel). The Galaxy Tab S9 Wi-Fi (SM-X710) launch path passes `--hz 60` to
-  match its guest profile; its latest session log showed that SurfaceFlinger chose 30 Hz after the helper requested
-  120 Hz while the guest itself was configured for 60 Hz. This change aligns the helper vote and present cadence;
-  it does not establish that the refresh vote alone caused the observed flicker or slow response.
-  Whether One UI's resolution setting is a panel mode or only a logical size on this phone is not known; the
-  helper's `panel modes: active ..., native ...` line of the first run says.
-- **Frames.** One copy per frame, of the damaged rectangle only: the window copies back what the last buffer had
-  and hands out the rectangle to draw. The layer's buffers are in the guest frame's own layout, so the copy is a
-  `memcpy`: an 8-bit frame (hello format 1) goes into `BGRA_8888` buffers (format 5; the layer is marked opaque), a
-  half-float frame (format 2, xnuhost's `display-format=rgba16f`) into `RGBA_FP16` buffers (format 22). If the phone
-  gives no `BGRA_8888` buffer the helper falls back to `R,G,B,X` and swaps while it copies; with no `RGBA_FP16` one
-  it falls back to `BGRA_8888` and encodes the half floats to sRGB, clamped (what is outside sRGB is lost). With
-  direct frames (the default; `--no-direct` asks xnuhost for the old way) the helper says so in its `panel` report,
-  xnuhost hands it guest RAM and a table of frame descriptions (`XHDM`), and a `frame` message (`XHDS`) makes the
-  helper read that frame's rows straight from the guest's pages (the compositor's surface, scattered over RAM; the
-  table has its segments) into its snapshot and answer `done` (`XHDA`) at once, which is when xnuhost answers the
-  guest's flush; then it fills and posts a buffer from the snapshot. Until 2026-11-23 `done` went after the post, so
-  the guest's next frame also waited for `ANativeWindow_lock` (a free buffer: to the panel's vsync when the queue is
-  full, "buffer wait mean 4.1 ms" on the phone, 2026-11-22) and the fill; now it is drawn while the helper posts
-  (`docs/gpu.md` 2.5). **Since 2026-11-24 (fix/frame-path) the read and the post are two threads** (`src/xhd/run.rs`):
-  the reader reads each frame into the snapshot and answers as soon as it comes; the poster waits for a buffer, fills it
-  from the snapshot under the snapshot's lock (so a post is always one whole frame as read) and posts the newest
-  picture, so frames that came while it waited are one post. Before, one loop read a frame only after the post before
-  it: the phone's line of 2026-11-23 19:06 had the read start 5.5 ms after xnuhost sent the frame (buffer wait mean
-  3.6 ms), so the guest's next frame waited for a vsync on top of the read. Host test `test_run_answers_before_the_post`:
-  with every lock of a stand-in layer taking 100 ms, 20 frames are each answered within 50 ms (all of them inside the
-  first lock), and every post is one whole frame, in order. `display-post=serial` in xnuhost.conf (docs/switches.md)
-  gives the one loop's timing back (`test_run_serial`). Not run on the phone yet. xnuhost copies nothing then. A frame that only xnuhost's own pixels changed is answered after
-  its post, as before. The memfd stays for what xnuhost still draws itself
-  (the boot console, 2D resources): it is put into the snapshot too. A frame that cannot be read (a slot reused, a
-  segment outside RAM, no snapshot: half-float frames or no memory for it) is answered with the failure flag and
-  xnuhost copies the frames itself from then on. The guest flushes its whole surface every frame, so the helper finds
-  the damage itself: each scanline is read once into the cache, then its tiles are hashed there and copied into the snapshot
-  only when their hashes differ ("The snapshot" below). An unchanged frame is answered at once and nothing is posted. A
-  changed one: the layer's buffer is locked whole and the helper fills from the snapshot what that buffer lacks ("The
-  layer's buffers" below). Protocol: `docs/booter.md` 2.8. Every 10 s the log has `10 s: N frames from xnuhost, U
-  unchanged (nothing posted), P posted (M from guest RAM, C% of the rows changed, F% filled); guest pages read in one
-  pass for mean ... ms, max ... ms, from ... ms after xnuhost sent the frame (mean; max ... ms); buffer wait mean ...
-  ms; copy mean ... ms, max ... ms; posted mean ... ms, max ... ms after the read's answer; B buffers seen (K forgotten); this
-  process P% of a core` (the "posted ... after the read's answer" part since 2026-11-24: from the first change the reader
-  put into the snapshot to the post that showed it, the buffer wait and the fill), and once `frames come
-  straight from guest RAM now, read once into the snapshot; each buffer gets what it lacks`. Pacing is the buffer queue's: the next buffer is handed out when
-  surfaceflinger has taken the last, so the loop runs at the panel's vsync and every flush that came meanwhile is
-  one post.
-- **The first post waits for `session/ready` (since 2026-11-15).** With `--session DIR` the helper posts nothing
-  until `DIR/ready` exists (`hold_first`): xnuhost makes it at the guest's first frame of its own that is not
-  all black, or `ready-content-wait` seconds (120) after its first black one (`docs/booter.md` 2.8, "the ready
-  rule"). Until then the layer is up but has no buffer, so the OneOS boot screen under it stays on the panel. The
-  flushes that come meanwhile add up to the damage (the first post is the whole frame anyway); the helper looks for
-  the file at every flush and every 250 ms between them, and only until its first post. Before this the helper
-  posted the empty memfd (black) at once, a second after `layer up`, then the console's and backboardd's black
-  frames: its opaque layer covered the boot screen and the fork ended the boot screen at that `first frame posted`,
-  and the panel was black until iOS's Apple logo (phone, main 3233fed, 2026-11-15). Lines: `the first frame waits
-  for DIR/ready (xnuhost's first frame of the guest's own with content); the boot screen stays`, then `first frame
-  posted (...; held T s for session/ready, N wakes for flushes not shown)`. A helper started again in a session that is ready
-  (`oneios-tool phone display-restart`) posts at once. `--socket PATH` (and `displayctl`) never waits. Not run on
-  the phone yet; the host test is `test_hold_first`. The bars' black background layer (only for a frame that is not
-  the panel's size) is still drawn before the hold: in a session the frame is the panel's size, so there is none.
-- **Colour.** The buffers are tagged with a dataspace (`ANativeWindow_setBuffersDataSpace`, libnativewindow's: the
-  library links `-lnativewindow` and `-Wl,-z,defs`; without the first, `1f7dd1f`'s library could not be loaded on the
-  phone, 2026-11-14: `cannot locate symbol "ANativeWindow_getBuffersDataSpace"`, and the panel stayed on the OneOS
-  splash while iOS drew), which says what their
-  numbers mean, so that surfaceflinger turns them into the panel's colours: `SRGB` (`0x8810000`) for an 8-bit frame
-  (iOS composites this display in sRGB: QuartzCore's `IOMFBDisplay::compositing_color_space` is `kCGColorSpaceSRGB`,
-  `kernel/patches/oneios-hosted/display/README.md` "What iOS renders into"), `SCRGB_LINEAR` (`0x18410000`) for half
-  floats (linear light, sRGB primaries, extended range: Display P3's colours are components below 0 and above 1). Before
-  2026-11-13 the buffers had no dataspace (`UNKNOWN`: surfaceflinger's legacy handling). `--dataspace` overrides it for
-  a test (`auto`, `unknown`, `srgb`, `p3`, `scrgb`, `scrgb-linear`). The helper sets no colour mode, no brightness
-  and no HDR ratio of its own; a wide dataspace on screen may make surfaceflinger pick another colour mode of the
-  panel while the layer is shown (its own choice, undone when the layer goes; the return restarts surfaceflinger).
-  It logs what it found and what it set: `panel colour mode N (of ...); HDR types [...], luminance max ... nits, max
-  average ..., min ...` (read only), `buffers tagged srgb (dataspace 0x8810000)`, and in `first frame posted` the
-  buffer's format and dataspace and the guest frame's pixels.
-- **Leaving.** On SIGTERM, SIGINT or SIGHUP it removes its layers and exits 0. When xnuhost closes the socket without
-  that (since 2026-11-25), it removes its layers and **connects again**, up to 8 times (`connecting again (N of 8; a guest
-  restart in place)`), only with `--session DIR` (a session): with `--socket PATH` (`displayctl test`) the socket closing
-  ends the helper with exit 0 (since 2026-12-13; before, `displayctl test` reported `FAILED` with "the helper did not
-  leave within 3 s" on a display that showed every frame, issue #289). A guest restart in place (iOS restarting itself, or its kernel starting the Data store over for a
-  new seed, the first boot of every new image) re-execs xnuhost, which makes the socket again and waits 10 s for a
-  helper. Before, the helper left there, xnuhost logged `display: no helper connected within 10 s`, and iOS ran on with
-  nothing on the panel (phone, v0.1.30, the first boot of a 27.2.1 image). When xnuhost ended for good the return kills
-  the helper (`oneios_return.sh`); else its `--wait` ends the next connect. Killed with SIGKILL, surfaceflinger drops a
-  dead client's layers.
+<a id="what-it-does"></a>
+## Frame delivery and buffer formats
 
-```
+### Socket protocol
+
+The [portable core](src/xhd/mod.rs) and [system calls](src/sys.rs) are shared
+with [xnuhost](../xnuhost/src/display.rs). Each [`SOCK_SEQPACKET` message](src/xhd/protocol.rs)
+is 20 bytes, magic plus four little-endian u32 words. Pass fds by `SCM_RIGHTS`.
+
+| Magic | Sender | Words and descriptors |
+| --- | --- | --- |
+| `XHDP` panel | helper | Width, height, Hz, flags. Bit 0 accepts direct frames. Sent before xnuhost sizes the guest. |
+| `XHD1` hello | xnuhost | Width, height, byte stride, format. Frame memfd. |
+| `XHDO` options | xnuhost | Flags, 0, 0, 0. Bit 0 serializes posts, bit 1 requests AHB. Follows hello. Older readers ignore it. |
+| `XHDF` flush | xnuhost | x, y, width, height in memfd. No completion handshake. |
+| `XHDM` memory | xnuhost | RAM bytes low/high, slots, bytes per slot. RAM and table memfds. |
+| `XHDS` frame | xnuhost | Slot, sequence low/high, low 32 bits of monotonic send time in µs (0 before November 22). |
+| `XHDA` done | helper | Sequence low/high, flags, 0. Through this sequence. Bit 0 failed, bit 1 unchanged. |
+
+The guest can write the session folder. Require a socket, reject symlinks,
+ignore unknown messages, clip damage and map only read-only. Each hello
+dimension is 1–16,384. Require pixel-aligned stride covering one row,
+at most 131,072 bytes, and a full image within the memfd.
+
+[Direct tables](src/xhd/direct.rs) accept one memory announcement with two
+sufficiently large fds, nonzero RAM, 1–64 slots of 64 bytes to 64 MiB each,
+8-byte aligned. xnuhost uses four slots with at most 16,384 segments each.
+
+- A 64-byte header carries u64 sequence and offset, then u32 stride, width,
+  height, segment count, x, y, w, h and format. Each 16-byte segment gives
+  u64 RAM-file offset and length. Publish sequence last with release ordering.
+  Check the decoded and acquire-loaded sequences. Newest pending frame wins.
+- Require format 1, valid dimensions, stride and segment count. Reject reused
+  slots (`ESTALE`), wrapping row offsets and out-of-RAM segments (`EINVAL`).
+  `copy_direct` handles pixels split across pages. On read failure or missing
+  snapshot, answer `DONE_FAILED` so xnuhost resumes memfd copies.
+  `--no-direct` requests that path from the start.
+
+### Frames
+
+[Reader and poster](src/xhd/run.rs) share a snapshot lock. The reader
+answers a direct frame once captured. The poster waits for a buffer outside
+the lock, fills it from one complete picture under lock and posts the newest
+picture. Frames arriving during a wait can coalesce. No change means no post.
+`display-post=serial` waits for the previous post before the next read.
+[Guest flush acknowledgement](../../docs/gpu-pacing.md#120-hz-controls-and-acknowledgement-limits)
+can occur earlier with `display-ack=send`.
+
+1. [Snapshot](src/xhd/snapshot.rs) stores the 8-bit picture (~18 MB at
+   1440×3120). Scan full rows because a newer slot can supersede unseen
+   damage. View contiguous guest rows in place, using row scratch only
+   across discontiguous segments. Ignore an incomplete row after failure.
+2. Exact matches against a full snapshot skip hashing. Compare other rows
+   in up to 24 horizontal tiles at width ≥256 (60 px each at 1440), four
+   for smaller frames. Hash ignores X. Copy changed tiles and rehash the
+   destination of a direct view so concurrent changes cannot stale the hash.
+   `Snapshot::put` overlays console/2D memfd damage and invalidates its tiles.
+3. Lock the entire layer buffer. [Buffers](src/xhd/buffers.rs) fills the
+   union of changes since that buffer's previous post and this post's change.
+   Identify windows by mapped address, AHB by slot. Fill whole for unknown
+   or forgotten buffers (eight tracked), or on size mismatch.
+4. Read `oneios-display: 10 s:` for frames, unchanged, posted, direct, rows
+   changed/filled, guest read mean/max and delay from send, buffer wait,
+   copy, `posted mean ... after the read's answer`, `buffers seen (K forgotten)`
+   and `this process P% of a core`. The posting delay includes buffer wait
+   and fill from the first pending change. `direct damage:` separates
+   producer, scanned and snapshot bytes and counts equal rows.
+
+The helper avoids `Surface::lock` copy-back. Its `mDirtyRegion - dirty`
+accounting could lose another buffer's updates and briefly display an old
+widget or page. `test_buffers` reproduced that on an 8×8 picture over 300
+frames with three and four buffers, never two. The repair worked with one
+to five buffers in arbitrary order. `test_run_answers_before_the_post`
+confirmed 20 replies within 50 ms each despite 100 ms simulated locks,
+with complete ordered posts.
+
+### Colour
+
+| Guest | Preferred buffer | Fallback |
+| --- | --- | --- |
+| 1, BGRX8 (QuartzCore `kCGColorSpaceSRGB`) | Opaque `BGRA_8888` (5), `SRGB` `0x8810000` | Swap to `RGBX_8888` (2) during copy. |
+| 2, `display-format=rgba16f` | Window `RGBA_FP16` (22), `SCRGB_LINEAR` `0x18410000` | Encode clamped sRGB in BGRA8, losing extended colours. No snapshot or direct read. |
+
+[Shared pixels](../core/src/pixels.rs) support linear extended sRGB primaries,
+including P3 components outside [0,1]. `ANativeWindow_setBuffersDataSpace`
+tags buffers. `--format` only chooses 8-bit layout. `--dataspace` can
+override the tag, including historical `unknown`. SurfaceFlinger may select
+another panel mode while the layer exists. The helper requests no brightness,
+colour mode or HDR headroom. Check
+`panel colour mode N (of ...); HDR types [...], luminance max ... nits, max average ..., min ...`,
+`buffers tagged srgb (dataspace 0x8810000)`, and first-post format, tag
+and guest pixels. See [guest rendering](../../kernel/patches/oneios-hosted/display/README.md).
+
+<a id="write-only-buffers-display-presentahb-2026-11-25-not-booted"></a>
+## Write-only buffers with `display-present=ahb`
+
+[Portable presentation](src/xhd/present.rs) uses three frame-sized 8-bit
+AHardwareBuffers with `CPU_WRITE_RARELY | CPU_READ_NEVER | GPU_SAMPLED_IMAGE | COMPOSER_OVERLAY`,
+BGRA then RGBX. xnuhost requests this by default. `display-present=window`
+uses the window. Helper environment `ONEIOS_DISPLAY_PRESENT=ahb|window` wins.
+
+- [Child selection](src/xhd/child.rs) runs on first use after options arrive.
+  Try `ASurfaceControl_createFromWindow` (API 29) on the BLAST surface.
+  Otherwise use `nRun`'s parent layer via `ASurfaceControl_fromJava`
+  (API 34, `dlsym` against API 30 linkage) and `ASurfaceControl_create`.
+  This handles SM-S938B `S938BXXUDDZJB` reporting
+  `no child surface of the layer (ASurfaceControl_createFromWindow gave none)`.
+- The child inherits placement. `ASurfaceTransaction` sets buffer with
+  unlock fence and damage region. First post sets visibility, opacity,
+  dataspace and rate. Keep at most two transactions in flight. Wait up to
+  1 s for completion and 200 ms for release. Select another free slot when
+  possible. [Wait on actual releases](../../docs/idroid-frame-handoff.md#hosted-wait-on-the-release-fences).
+- Track transaction ids, `on_screen` and deferred slots. On completion without
+  a release fence while a newer post remains pending, hold both candidates
+  for the newer completion and its real fence. This prevents tearing and
+  misassigned release fences ([#109](https://github.com/akshaynexus/OneiOS/issues/109)).
+  A broken fence does not free a slot.
+- Missing option, unsupported format, `AHardwareBuffer_isSupported` failure,
+  child/allocation failure, lock/post failure or timeout falls back to the
+  window. Never overwrite an unreleased buffer. On exit wait up to 1 s,
+  hide and detach the child in one transaction and release buffers.
+  Java removes the parent in `finally`.
+
+Look for `display-present=ahb: the child surface by ...`, `3 write-only buffers`
+and `at most 2 posts in flight`, or `WHY: the window path`, `the window path from now on`
+or `display-present=window:`. At shutdown check `N posts, C completed`,
+locks waiting for in-flight posts, waits past 1000 ms and release waits.
+Compare wait, fill, CPU share and frames per 10 s against window presentation.
+Host `test_present_*` cases cover selection, ring, first-post damage, fallback,
+timeouts, coalesced transactions and real release waits on a fake compositor.
+
+<a id="in-a-session"></a>
+## Session startup and return
+
+When a switch uses the helper, the OneOS fork starts
+`runtime/bin/oneios-display --session <stage>/session --takeover --wait 60`
+from the verified runtime in its own session, cgroup `oneios_session`.
+The guest cannot write `control/display.pid` or `control/display.log`.
+A missing helper can leave the screen dark while iOS and return still work.
+It takes no input devices, realtime threads or `/sys/power` controls.
+
+```text
 oneios-display (--session DIR | --socket PATH) [--takeover] [--wait SECONDS] [--logical WxH]
                [--hz N] [--format bgra|rgbx] [--dataspace auto|unknown|srgb|p3|scrgb|scrgb-linear]
-               [--rotate auto|0|90|180|270] [--no-projection] [--no-direct]
+               [--no-projection] [--no-direct]
 ```
 
-`--format` chooses among the 8-bit layouts only; a half-float frame always gets `RGBA_FP16` buffers first.
+`--wait` defaults to 30 s. Exit status is 0 on stop or clean close, 2 on
+usage or missing files, 3 on socket/hello failure, 4 on buffer failure and
+5 on framework exception (stderr trace).
 
-Exit codes: 0 the session ended or it was asked to stop, 2 usage or a missing file, 3 no socket or no usable
-hello, 4 the layer's buffers failed, 5 an exception (the framework's classes changed; the trace is on stderr).
+### The OneOS boot screen and this layer
 
-It grabs no input device, uses no realtime thread, writes nothing under `/sys/power`, and changes nothing that
-outlives surfaceflinger.
+With `--session DIR`, `hold_first` defers posting until `DIR/ready`.
+xnuhost marks the first nonblack guest frame or waits `ready-content-wait`
+seconds after the first black guest frame (default 120, range 0–480,
+0 accepts the first). Console frames do not qualify. Check at each flush
+and every 250 ms until first post. Accumulate damage and fill the first
+frame whole. A mismatch can draw the black bar layer sooner.
+`--socket` and an already-ready session have no hold.
 
-## Write-only buffers: `display-present=ahb` (2026-11-25, not booted)
+[OneOS fork 3876dd5 and November 15 evidence](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/display/README.md#L457-L480) explain
+the handoff. Opaque layer z 2,147,483,646 covers the boot renderer at
+2,000,000,000. Panel blanking sends a black frame on that same layer.
+The feeder checks the registered helper's `first frame posted` or
+`session/ready` plus `layer up`. `fix-bootui-handoff` starts with an empty
+display log to exclude stale lines. The original 30 s no-draw and 600 s
+no-ready protections remain separate.
 
-Ported from YumikoHayamato/OneiOS `cdb297bbf` (the S25 Ultra fork of this repository, CREDITS.md; their C in
-`jni.c`, rewritten here in Rust: `src/xhd/present.rs`, the NDK half in `src/jni.rs`). The window path's buffers are the
-CPU's cached ones (`ANativeWindow_lock` is Surface::lock, which asks for SW_READ_OFTEN and SW_WRITE_OFTEN), and each
-lock and each post cleans and invalidates the CPU caches over the whole buffer, whatever was written. Their simpleperf
-on the S25 (1080x2340, 60 frames a second): `dcache_inval_poc` 36%, `dcache_clean_poc` 31%, `arch_sync_dma_for_cpu` and
-`arch_sync_dma_for_device` 9% each, the copy 10%; with the buffers below 114 frames a second at 17.1% of a core against
-60 at 49.5%. Our frame is 1440x3120, 1.8 times theirs; on our phone it is not measured yet.
+On `3233fed` an empty memfd posted ~1 s after layer creation obscured the
+boot screen until the Apple logo. Check the following sequence against
+`control/bootui.log` and `control/bootui/renderer.log`. An all-black guest
+can still time out to black.
 
-How: three AHardwareBuffers of the frame's size that the CPU only writes (`CPU_WRITE_RARELY | CPU_READ_NEVER |
-GPU_SAMPLED_IMAGE | COMPOSER_OVERLAY`, B,G,R,A, else R,G,B,X) on a child of the layer (`ASurfaceControl_createFromWindow`
-on the layer's BLAST surface, so the layer's matrix and position place it), posted with ASurfaceTransaction
-(`setBuffer` with the unlock's fence, `setDamageRegion` with the post's change; the first post shows the child, opaque,
-with the frame's dataspace and the panel's rate as its frame-rate vote). The run loop's `Buffers` fills each buffer with
-what it lacks, told apart by slot (`Locked::key`) instead of by address. At most two transactions are in flight (the
-next lock waits for a completion, up to 1 s), and a buffer is written again only after the release fence the compositor
-gave when it was replaced (up to 200 ms). The helper never reads the layer's buffers (it fills them from the snapshot),
-so buffers the CPU cannot read lose nothing. Half-float frames keep the window path.
-
-The choice: xnuhost's `display-present=ahb` (the default; docs/switches.md) sets bit 1 of the `options` message
-(`OPTION_PRESENT_AHB`), which comes right after the hello; the poster reads it before its first lock. In the helper's
-own environment `ONEIOS_DISPLAY_PRESENT=ahb|window` wins (a test by hand). Their child came from the Java half
-(`ASurfaceControl_fromJava`, Android 14); ours is made by the native half at the first post, because the choice is known
-only after the hello (OneiOSDisplay.java's `finally` removes the layer, which takes the child with it). First
-`ASurfaceControl_createFromWindow` on the layer's window (API 29, their fallback); when it gives none,
-`ASurfaceControl_create` under the layer's own SurfaceControl, which `nRun` now receives (`layer`) and the native half
-turns into the NDK's with `ASurfaceControl_fromJava`, looked up with `dlsym` (API 34; the runtime links against API 30
-stubs). `src/xhd/child.rs` chooses (tested in `cargo test -p oneios-display`), and the helper says which:
-`oneios-display: display-present=ahb: the child surface by ...`. Why: on an SM-S938B with Android 17
-(`S938BXXUDDZJB`, 2026-11-29/30) every session logged `display-present=ahb: no child surface of the layer
-(ASurfaceControl_createFromWindow gave none): the window path`.
-
-The fallback: whatever is missing (the option, an 8-bit frame, `AHardwareBuffer_isSupported`, the child, one of the
-three allocations; later a lock, a post, or an in-flight completion timeout past `IN_FLIGHT_WAIT`), the helper says why
-once and posts through the window as before (`test_present_fallbacks`, `test_present_gives_up`,
-`test_present_timeout_falls_back_to_window`). Per-slot ownership tracks the currently scanned-out (`on_screen`) buffer
-and active transaction IDs: if SurfaceFlinger coalesces/supersedes a queued transaction (`onComplete` with no release
-fence while a newer transaction is still in flight), both candidate slots are held deferred until the newer transaction
-completes and delivers the real release fence (`test_present_coalesced_preserves_on_screen_and_fence`), preventing
-mid-scanout overwrites (horizontal tearing) and misassigned release fences (issue #109, 2026-11-30). The way back to One UI: at the run's end the child is hidden and
-taken off the layer in one transaction and the buffers are let go (`Present`'s drop, after up to 1 s for what is in
-flight); every buffer goes with the process anyway, and the return restarts surfaceflinger.
-
-Lines (stderr, the helper's log): one of `oneios-display: display-present=ahb: 3 write-only buffers (1440x3120
-BGRA_8888, CPU_WRITE_RARELY: no CPU cache to maintain) on a child surface of the layer; at most 2 posts in flight`,
-`oneios-display: display-present=ahb: WHY: the window path`, or `oneios-display: display-present=window: ...`; a later
-`... : WHY: the window path from now on`; at the end `oneios-display: display-present=ahb: N posts, C completed; locks
-that waited for a post in flight W (L past 1000 ms), for a release fence F`. The 10 s line is the same as before: its
-`buffer wait` is then the wait for a completion or a release fence and the lock, its `copy` the fill. Proof on the
-phone: `this process P% of a core` and `copy mean` down against a `display-present=window` boot, frames per 10 s up.
-Host tests: `test_present_choice`, `test_present_fallbacks`, `test_present_ring` (the three slots in turn, the first
-post whole with its dataspace, the damage), `test_present_in_flight_and_release` (the third lock waits for a
-completion, the fourth for its release fence), `test_present_gives_up`, `test_present_run` (xnuhost's option through
-the whole run loop onto a fake compositor). This is step 1 of the zero-copy panel pool (`docs/s24-fps-heat-camera.md`).
-
-## In a session
-
-The OneOS fork (`oneios` branch) starts it from `oneios_switch.sh` once xnuhost runs, from the runtime the
-preflight hashed: `runtime/bin/oneios-display --session <stage>/session --takeover --wait 60`, in a session of
-its own, in the cgroup `oneios_session`, pid in `control/display.pid`, output in `control/display.log` (the
-guest cannot write `control/`). It is not needed for the session to run: with a runtime that has no helper, or
-a helper that fails, the session goes on with a dark screen and the way back works as before.
-`oneios_return.sh` ends it after xnuhost (SIGTERM, one second, SIGKILL) before it restarts the composer and
-surfaceflinger; the watcher kills it before it starts the return; the cgroup kill gets it in any case.
-
-In the runtime package: `bin/oneios-display`, `bin/liboneios-display.so`, `lib/oneios-display.dex`.
-
-## The phone test: `displayctl`
-
-With One UI running, as root. `displayctl` makes a session folder of its own under `/data/local/tmp`, serves a
-1440x3120 frame the way xnuhost does, starts the helper on it and draws for 5 s: eight colour bars, darker at the
-top, inside a white frame two pixels wide, with a white square that bounces. Then it closes the socket; the
-helper removes its layer and One UI is back. Nothing of the display's state is changed (no `--takeover`).
-The test path launches the helper with `--socket` (never `--session`: a standalone test has no guest, so the
-session's `ready` hold would wait for a marker XNU never makes). Extra helper options are allowlisted to
-`--hz`, `--format`, `--dataspace` and `--no-projection`; `--takeover`, `--session`, `--socket`, `--lib`,
-`--wait` and `--logical` are refused before any helper starts. Each animation step sends one union damage
-flush (erased + drawn square together), not two per-rectangle flushes. `src/frame_perf.rs` is a bounded,
-allocation-free frame-timing statistics module with a host unit test; helper-side log wiring is still open.
-
-```sh
-oneios-tool build runtime display out/display
-adb shell 'mkdir -p /data/local/tmp/oneios-display-test'
-adb push out/display/bin/oneios-display out/display/bin/liboneios-display.so \
-         out/display/lib/oneios-display.dex out/display/bin/displayctl \
-         /data/local/tmp/oneios-display-test/
-adb shell su -c 'chmod 0755 /data/local/tmp/oneios-display-test/oneios-display /data/local/tmp/oneios-display-test/displayctl'
-adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test'
+```text
+the first frame waits for DIR/ready ... the boot screen stays
+display: the guest's first frame of its own: all black ...
+guest ready: first frame with content, T s and N frames after the guest's first (black) frame
+first frame posted (...; held T s for session/ready, N wakes for flushes not shown)
+the boot screen ends
 ```
 
-What to see: the pattern over everything (status bar and navigation bar included), the white frame whole on all
-four sides of the picture, at the very edges of the screen when One UI's resolution setting is WQHD+ (with FHD+
-or HD+ the test, which changes nothing of the display, shows the frame scaled to that size), the square moving smoothly, colours in this
-order from the left: white, yellow, cyan, green, magenta, red, blue, dark grey. Red and blue swapped means the
-buffer format is not what the copy assumed.
+### Guest restart and return
 
-What to send back: the command's whole output. It ends with `displayctl: ok` when the helper connected, took
-the frames and exited 0 after the socket closed. The helper's own lines (`oneios-display: ...`) say the guest
-frame, the panel, the placement, the buffer it got and the number of frames.
+An in-place restart, including first-boot Data initialization, can re-exec
+xnuhost. On socket close without a stop, remove layers and reconnect only
+in session mode (`connecting again (N of 8; a guest restart in place)`).
+v0.1.30 with a fresh 27.2.1 image had logged `display: no helper connected within 10 s`
+and gone dark before reconnect support. `--socket` exits 0 on close.
+[Galaxy S26 #289](https://github.com/akshaynexus/OneiOS/issues/289) previously
+showed 496 frames in 5 s but failed the 3 s exit check by reconnecting.
 
-Variants:
+SIGTERM, SIGINT or SIGHUP removes layers. The return script ends the helper
+after xnuhost (SIGTERM, 1 s, SIGKILL), then restores composer and restarts
+SurfaceFlinger, clearing projection and mode changes. The watcher ends the
+helper before return. Cgroup cleanup and dead-client layer removal cover
+forced termination.
 
-```sh
-# longer, or another frame size (a mismatch: scaled, with bars)
-adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test --seconds 20 --size 1320x2868'
-# options after -- go to the helper: the swapping copy, a fixed refresh rate, another dataspace
-adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test -- --format rgbx'
-adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test -- --hz 60'
-adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test -- --dataspace unknown'
-# wide colour: a half-float frame (what xnuhost's display-format=rgba16f serves), see below
-adb shell su -c '/data/local/tmp/oneios-display-test/displayctl test --seconds 20 --format rgba16f'
-# what surfaceflinger has while it runs (second shell)
-adb shell su -c 'dumpsys SurfaceFlinger --list' | grep OneiOS
-# read-only DRM/KMS probe (stage 3a of docs/plan-ios-first-session.md; no master, nothing set)
-adb shell su -c '/data/local/tmp/oneios-display-test/displayctl drm'
-# clean up
-adb shell su -c 'rm -rf /data/local/tmp/oneios-display-test'
+<a id="when-the-panel-goes-dark-while-ios-draws-2026-11-12"></a>
+## Recover a dark panel while iOS keeps drawing
+
+Only use these steps for an authorized, running **shared-memory** session.
+First confirm that xnuhost is still flushing and return has not begun.
+
+1. Read `oneios-tool phone log --file display`. Filter with
+   `--grep 'panel modes|native mode|layer up|first frame posted|socket|layer removed'`.
+   Check `panel modes: active WxH (mode id A, up to R Hz), native WxH at R Hz (mode id N)`
+   and `refresh ranges open to R Hz`, `is not active after 1 s` or
+   `the native mode was not asked for`. Distinguish scaling from layer loss.
+2. For a lost helper, use `oneios-tool phone display-restart`. It refuses
+   absent, starting or returning sessions. It checks the executable and
+   `/proc/PID/cmdline` before stopping registered helpers (SIGTERM then
+   SIGKILL, `--kill-after` defaults to 3 s). Reused unrelated pids survive.
+3. Verify `layer up` and `first frame posted` in new log output
+   (`--timeout` defaults to 30 s). The command preserves xnuhost and iOS,
+   uses the switcher's arguments and stdin, init mount namespace,
+   OOM score adjustment 0, session cgroup, pid file and log. If recovery
+   fails, use `oneios-tool phone return`. A manual unregistered helper
+   previously left the old boot screen visible after exit.
+
+[Replacement options](../../tools/oneios-tool/crates/oneios-phone/src/session.rs)
+`--lib PATH` and `--dex PATH` **install files**. They require separate
+authorization. They check local types and SHA-256 against staged copies,
+update `runtime.sha256` and any existing `runtime.ids` and affect future preflight.
+Preserve originals. Each replacement can persist even if the next write or
+[restart](../../tools/oneios-tool/commands/session.md#restart-the-display-helper) fails.
+Check both files and the lists before retrying. Reverting to a complete matching runtime package after
+return is a separate staging operation. Historical restart testing used
+a stand-in phone.
+
+| Symptom | Interpretation |
+| --- | --- |
+| `the socket closed after 7 frames`, `layer removed` | November 12 15:35, cause unresolved. Look for `xnuhost closed the socket` vs `reading xnuhost's socket failed: ...`. |
+| `display: the helper's socket is gone (...): closed` | EPIPE, ECONNRESET or ENOTCONN. Other send errors including ENOBUFS and ENOMEM drop only that flush. `dropped, the socket kept (N so far)` logs once per 1,000. |
+| `cannot locate symbol "ANativeWindow_getBuffersDataSpace"` | `1f7dd1f`, November 14. The splash remained while iOS drew. Check `-lnativewindow` and `-z defs` in the library build. |
+| Flickering stripes, 100% of rows copied every still frame | Check RAM-file offset zero. The old window base read every page 16 KiB too low. |
+| SIGBUS | Truncated frame memfd can end the helper. The session and return remain independent. |
+
+<a id="the-phone-test-displayctl"></a>
+## Verify the layer with `displayctl`
+
+For a separately authorized display fix check on a rooted phone running
+One UI, use the app's **Hardware checks → Display layer** with a matching
+installed runtime. It runs [`displayctl test`](src/bin/displayctl.rs).
+The full-screen pattern covers status and navigation for 5 s. This check
+does not take over the panel or start iOS.
+
+1. Check eight bars shaded darker at the top, left to right white, yellow,
+   cyan, green, magenta, red, blue, dark grey. Red/blue reversal indicates
+   layout mismatch. Look for smooth square motion and all four sides of
+   the two-pixel white frame. WQHD+ reaches the edges, FHD+/HD+ scales.
+2. Confirm One UI returns with original colours, resolution and brightness.
+   Keep the full output including placement, format, frame count and
+   `displayctl: ok` (connected, took frames and exited 0). The client
+   stops a stuck helper after 3 s. If the client itself dies, identify
+   only its standalone `OneiOSDisplay --socket` child before ending it.
+3. For saved output, `oneios-tool checks classify display --exit N` reads
+   stdin. The [catalog](../../tools/oneios-tool/crates/oneios-phone/src/checks.rs)
+   sets a 30 s check limit.
+
+**Low-level variants.** The app check has no custom argument interface.
+For authorized variants the installed `runtime/bin/displayctl` accepts
+the following syntax on the phone.
+
+```text
+displayctl test [--seconds N] [--size WxH] [--format bgrx|rgba16f] [--helper PATH] [-- helper options]
+displayctl drm [PATH]
 ```
 
-If the helper hangs, `displayctl` ends it 3 s after the test; if `displayctl` itself is killed,
-`adb shell su -c 'pkill -f OneiOSDisplay'` removes the layer.
+The test creates its own socket under `/data/local/tmp`, uses `--socket`
+without a ready hold, and sends one union of the erased and new square
+per step. Default 1440×3120 BGRX. Dimensions 16–8192 and duration >0 to
+3,600 s. `--seconds 20 --size 1320x2868` exercises scaling. After `--` only
+`--format rgbx`, `--hz 60`, `--dataspace unknown` or other valid values of
+those options and `--no-projection` are allowed. Reject `--takeover`,
+`--session`, `--socket`, `--lib`, `--wait` and `--logical` before launch.
+`drm` reads KMS state (default `/dev/dri/card0`) without master or mode changes.
 
-**Wide colour (`--format rgba16f`).** The same bars in half floats, and in the lowest quarter of the screen eight
-patches from the left: sRGB's red, Display P3's red, sRGB's green, P3's green, sRGB's blue, P3's blue (P3's as linear
-extended sRGB: components below 0 and above 1), white at 1.0, white at 2.0. What to look for:
-- the helper's lines `buffers tagged scrgb-linear (dataspace 0x18410000)` and `first frame posted (... format 22
-  RGBA_FP16, dataspace 0x18410000 scrgb-linear ...)`. `no buffer in format 22 RGBA_FP16 (...), using BGRA_8888` means
-  this phone's gralloc or surfaceflinger refused half floats: then the band shows each pair the same.
-- each P3 patch visibly more saturated than the sRGB patch on its left (red and green most; blue barely). The same
-  colour in a pair means the layer was clipped to sRGB. Compare in One UI's Settings > Display > Screen mode both
-  "Natural" (colour-managed) and "Vivid" (Samsung stretches every layer to the panel's gamut; say which mode the
-  phone was in). A photo of the band and the command's output are what to send back.
-- the 2.0 white the same as the 1.0 white is expected: the helper asks for no HDR headroom (no
-  `setExtendedRangeBrightness`), so surfaceflinger shows extended range at SDR white.
-- the line `panel colour mode ...; HDR types ..., luminance max ...`: the panel's own numbers (what the guest's EDR
-  headroom and nits should be set from, `drivers/brightness`).
-- after it, One UI's colours, brightness and resolution as before (nothing of the display was changed).
+**Wide colour.** `test --seconds 20 --format rgba16f` adds eight patches
+to the bottom quarter. Each sRGB primary precedes its P3 counterpart,
+then white at 1.0 and 2.0. Expect `buffers tagged scrgb-linear (dataspace 0x18410000)`
+and `first frame posted (... format 22 RGBA_FP16, dataspace 0x18410000 scrgb-linear ...)`.
+`no buffer in format 22 RGBA_FP16 (...), using BGRA_8888` signals clipping.
+P3 should look more saturated, mainly red and green. Record Natural vs
+Vivid in One UI's Screen mode because Vivid stretches layers to panel
+gamut. Equal whites are expected without `setExtendedRangeBrightness`.
+Retain the panel luminance line for guest EDR/brightness comparisons.
 
-## Not done
+<a id="not-done"></a>
+## Measurements and remaining limits
 
-- The dataspaces, `RGBA_FP16` buffers and the half-float path (2026-11-13) are host-tested only (the C helper's `make test` then: 110 +
-  10 checks; today `cargo test -p oneios-display`): whether this phone's surfaceflinger takes an `RGBA_FP16` BLAST layer, and how One UI's screen modes
-  show `SRGB` and `SCRGB_LINEAR` layers, is the wide-colour test above. No HDR headroom is asked for.
-- Not every framework call has been seen working on Android 17 (the native-mode request and the projection, `--takeover`, have no log of a run here): the hidden methods used are all
-  in `java/OneiOSDisplay.java`, and each has a fallback or a logged failure.
-- The copy is not zero-copy: one CPU copy a frame remains (`docs/booter.md` 2.8 says why; `display-present=ahb` takes
-  away the cache maintenance of the whole buffer around it, not the copy). The helper maps all of
-  guest RAM read-only for it; the pages it touches count in its resident size as well as xnuhost's.
-- Direct frames ran on the phone on 2026-11-22 (S24 Ultra, runtime 0.1.15 with the offset fix, `docs/booter.md`
-  2.8). Before that fix, xnuhost gave the helper the window's address instead of the address of the RAM memfd's
-  offset 0, so every page was read 16 KiB too low and the screen showed flickering stripes of other memory. With
-  the fix the picture is correct. The helper's 10 s lines: 24-43% of the rows copied while iOS moves, hash mean
-  5.3-5.9 ms, buffer wait mean 4.3 ms, copy mean 0.5-1.0 ms (max 7.0 ms), 9-23% of a core; xnuhost's line: posted
-  to in the layer mean 10.4-11.5 ms, 0 not answered within 100 ms. A sign of wrong offsets: 100% of the rows
-  copied in every frame on a still screen. Whether answering the flush after the post slows the guest's swaps is
-  not measured yet.
-- **The snapshot (2026-11-22; row-read optimization 2026-11-24).** The helper's own copy of the picture (`Snapshot`,
-  `src/xhd/snapshot.rs`, 18 MB at 1440x3120 and one hash per tile, made before the first post), which every post is
-  filled from. A direct frame is read into it when it comes (`Snapshot::update`): each scanline is copied from the
-  guest's pages into a full-row scratch buffer once, then divided into tiles and hashed from that same copy. A changed
-  tile is copied into the snapshot only when its hash differs. So the hash always says what the snapshot holds and a
-  failed partial row cannot publish mixed data. At 1440 pixels wide the helper now uses 24 tiles of 60 pixels each;
-  small frames keep the original four-tile layout. This avoids repeated segment-table walks within each row and narrows
-  the changed rectangle for localized updates. The change has not been measured on the S24 Ultra yet.
-  Before the 2026-11-22 one-pass change, the hash read all 18 MB and then changed tiles were read a second time:
-  `guest pages read for mean 5.2-6.0 ms, max 8.6-21.2 ms` on the phone. The earlier one-pass version measured on the
-  build host (Apple M4, in the host tests' container, `-O2`, a 1440x3120 frame of stride 5888 in scattered 16 KiB
-  pages) at 3.2-3.3 ms a frame where the old hash and copy cost 9.2-9.3 ms (unchanged frame), and 3.6-4.7 ms against
-  9.3-10.2 ms with 30% of the rows changed. Those are measurements of the earlier one-pass implementation, not this
-  row-read change; the phone's line is still needed for a result. xnuhost's own pixels (the memfd) are put over it
-  (`Snapshot::put`), and their tiles lose their hashes, so the next direct frame takes them from the guest again.
-  The 10 s line says how long the read took and how long after xnuhost's send it began (`from X ms after xnuhost
-  sent the frame`: `XHDS`'s fifth word is the send time since 2026-11-22). The guest does not draw into a frame's
-  surface while the helper reads it. Its display driver lands the frame in flight (waits for the flush's answer, which
-  xnuhost holds until `done`) before it posts the next one (`DroidVMVirtioGpuDisplay.cpp`, `land()`), and the
-  compositor needs that next swap to free the surface again.
-- **The layer's buffers (2026-11-22): the fix of "when the UI changes it glitches and updates".** Until then the
-  helper locked only the changed tiles' rectangle and left the rest to Surface's copy-back. AOSP's `Surface::lock`
-  (`libs/gui/Surface.cpp`) copies back `mDirtyRegion - dirty` from the last posted buffer and keeps `mDirtyRegion`
-  by subtracting the handed-out buffer's own last dirty region. That is right for two buffers, but with three or more
-  a change posted in another buffer is lost wherever this buffer's old region covered it. The buffer then shows that
-  area as it was two or more frames ago, for one frame: a widget or a page that changes flashes back to an older
-  picture of itself and then updates. xnuhost's own copy never did this, because the guest flushes its whole surface,
-  so every post was whole. Now the buffer is locked whole (Surface copies nothing back) and the helper fills what
-  that buffer lacks from the snapshot: the union of what every post changed since it was last filled, and this post's
-  change (`Buffers`, `src/xhd/buffers.rs`; C: `struct xhd_buffers`). Buffers are told apart by the address the lock maps them at. A buffer not seen yet,
-  or forgotten (more than 8), is filled whole, and so is every buffer when one is not of the frame's size. The 10 s
-  line has `B buffers seen (K forgotten)` and `F% filled`. Test: `test_buffers` in `src/xhd/tests.rs` (from `test_display.c`), a model of
-  `Surface::lock` on an 8x8 picture through 300 frames of changing rectangles. The old way shows a wrong picture
-  with 3 and 4 buffers and none with 2, and the new way none with 1 to 5 buffers, in turn or in any order. How many
-  buffers this phone's queue has is not known yet: the phone's line says it.
-- The native-mode request (`setDesiredDisplayModeSpecs` by reflection) is unproven like the rest; a refusal is
-  logged and the frame is scaled. At 1440x3120 a full-frame copy is 18 MB, 2.2 GB/s at 120 Hz when every frame
-  is all damage.
-- A guest that truncates the memfd kills the helper (SIGBUS) and the screen goes dark; the session and the way
-  back are not affected.
-- Direct frames have a handshake (`done`, above), the memfd's flushes have none: xnuhost can write the memfd while
-  a row is copied. A guest frame whose GPU work had not ended when it was posted (a fence that retires early: not
-  seen, not ruled out) would be read part-drawn. Its tiles then hash as what was read, so the next frame puts the
-  finished pixels in.
-- Rotation: the picture is the guest's portrait frame; the panel is not rotated.
-
-## When the panel goes dark while iOS draws (2026-11-12)
-
-In the 15:35 session the helper printed `the socket closed after 7 frames` and `layer removed` about a minute into
-the boot, while xnuhost went on flushing frames: the panel stayed dark until the helper was started again by hand
-(the switch script's own command). Neither side said why. Now:
-- xnuhost closes the helper's socket only when the helper is gone (`EPIPE`, `ECONNRESET`, `ENOTCONN`) and logs
-  `display: the helper's socket is gone (...): closed`. Any other send error (a full queue, `ENOBUFS`, `ENOMEM`)
-  drops that one flush and keeps the socket: `display: a flush to the helper failed (...): dropped, the socket
-  kept (N so far)`, once per 1000.
-- The helper logs why its read ended: `oneios-display: xnuhost closed the socket` or `oneios-display: reading
-  xnuhost's socket failed: <error>`.
-
-**To get the picture back during a session: `oneios-tool phone display-restart`** (`tools/oneios-tool/README.md`,
-"The session's own commands"; refused without a session). It ends the helper that `control/display.pid` names
-(only a pid whose `/proc/PID/cmdline` is a display helper's; SIGTERM, and SIGKILL after 3 s), starts a new one with
-the switch script's own command (the same file and arguments, stdin, `control/display.log`, `control/display.pid`,
-OOM score 0, the cgroup `oneios_session`, init's mount namespace), and waits for the new helper's `layer up` and
-`first frame posted`, which it prints. `--lib PATH` and `--dex PATH` first put a new `liboneios-display.so` or
-`oneios-display.dex` into the staged runtime (`runtime/bin/`, `runtime/lib/`; the SHA-256 printed for the local
-file and the phone's, refused when they differ; `runtime.sha256` and `runtime.ids` follow, so the next switch's
-preflight takes the new files): the way to try a rebuilt helper without ending the session, as after the library
-fault of 2026-11-14 (above, "Colour"). xnuhost and iOS are not touched, and the return ends the new helper by the
-same pid file. Tested against the stand-in phone only (`tools/oneios-tool/tests/phone/session-cmds.sh`); not run on
-the phone yet.
-
-To get the picture back by hand during a session (as root on the phone, the switch script's own command):
-`busybox setsid /data/local/tmp/oneios/runtime/bin/oneios-display --session /data/local/tmp/oneios/session --takeover --wait 60 >> /data/local/tmp/oneios/control/display.log 2>&1 & echo $! >> /data/local/tmp/oneios/control/display.pid`
-(the pid appended to `control/display.pid`: the fork's boot-screen hand-off and the return find the helper by it; without it the
-OneOS boot screen stays up under the helper's layer, as on 2026-11-13, and shows when the helper ends.)
-
-**The OneOS boot screen and this layer (2026-11-14, read in the fork 3876dd5) [F, I].** The fork's renderer
-(`OneOSBootStatus`, `control/bootui/renderer.log`) puts its layer at z 2,000,000,000; this helper's is at
-2,147,483,646 and opaque, so it is always above. The helper does not re-create or re-place its layer on a display
-off or on, a power-key press or a refresh-rate change: nothing in it listens for them, and iOS's display off is a
-black (blank) frame on the same layer. So once the helper has posted a frame, the boot screen can only show through
-when this layer is gone, i.e. the helper ended or was killed [I: the 2026-11-13 helper had been started late, by
-hand, after the libnativewindow fault, and was not in `control/display.pid`, so the hand-off never ended the
-renderer]. The fork's feeder ends the renderer once a helper in `control/display.pid` logs `first frame posted`, or
-`session/ready` exists and the helper logged `layer up` (OneOS `switcher/assets/oneios_switch.sh` `display_up`); since
-OneOS `fix-bootui-handoff` the switch starts each session with an empty `display.log`, so an earlier session's line
-cannot end it early.
-**The black screen between the boot screen and the Apple logo (phone, main 3233fed, 2026-11-15), fixed here and in
-xnuhost [F for the code, not run on the phone].** Before the fix both of the fork's markers came with black
-frames: `first frame posted` a second after `layer up` (the helper posted the empty memfd at once, and the frame
-stayed black or the console's), and `session/ready` at backboardd's first frame, which is black. Whichever ended the
-renderer, this opaque layer had covered it with black, and it stayed black until iOS drew its logo. Now
-`session/ready` comes at the guest's first frame with content (`docs/booter.md` 2.8, "the ready rule") and this
-helper posts nothing before it (above, "The first post waits for `session/ready`"), so both markers come with the
-logo: the boot screen shows until the logo replaces it. The fork needs no change: its markers, its 30 s rule for a
-renderer that never drew, and the dead-man timer (600 s without `ready`) are as they were. If iOS only ever draws
-black, `ready` comes `ready-content-wait` (120) seconds after its first frame: then the helper posts that black
-frame, the boot screen ends, and the panel is black as before. On the phone, read: in `control/display.log` the
-`first frame posted (...; held T s for session/ready ...)` line; in `session/xnuhost.log` `display: the guest's first
-frame of its own: all black ...` (where the old rule was ready) and `guest ready: first frame with content, T s and N
-frames after the guest's first (black) frame`; in `control/bootui.log` the feeder's `the boot screen ends` line at
-the same time, and on the glass the boot screen until the Apple logo.
+- [November 11–23 sessions](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/display/README.md#L3-L27) showed backboardd frames on the panel.
+  November 12 23:45 logged `1440x3120 buffer, stride 1472, format 5`.
+  The [Rust port](../RUST.md) first displayed phone frames November 23.
+  Earlier results below refer to the C implementation.
+- [S24 Ultra 0.1.15, November 22](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/display/README.md#L370-L398) fixed RAM offsets.
+  Motion changed 24–43% of rows, hashing 5.3–5.9 ms, buffer wait 4.3 ms,
+  fill 0.5–1.0 ms (max 7.0), CPU 9–23% of a core. Send-to-layer mean
+  10.4–11.5 ms, zero unacknowledged after 100 ms. Earlier double reads
+  took 5.2–6.0 ms mean, 8.6–21.2 max.
+- On M4 `-O2` at 1440×3120, stride 5888, scattered 16 KiB pages, the
+  early one-pass design took 3.2–3.3 vs 9.2–9.3 ms unchanged and
+  3.6–4.7 vs 9.3–10.2 ms at 30% changed rows. This predates row-view
+  and equality optimizations. See [S24 validation](../../docs/s24-ultra-performance-validation.md).
+- [YumikoHayamato cdb297bbf](https://github.com/YumikoHayamato/OneiOS/commit/cdb297bbf)
+  supplied the C AHB design ported to Rust. S25 Ultra 1080×2340, 60 FPS
+  simpleperf measured `dcache_inval_poc` 36%, `dcache_clean_poc` 31%,
+  `arch_sync_dma_for_cpu` and `_for_device` 9% each, copy 10%.
+  Cached `SW_READ_OFTEN | SW_WRITE_OFTEN` windows maintained the whole
+  buffer. AHB reached 114 FPS at 17.1% of one core vs 60 at 49.5%.
+  S24 Ultra has ~1.8× the pixels. One full 18 MB fill at 120 Hz costs
+  ~2.2 GB/s plus snapshot work. Read-only guest pages count in both RSSes.
+- Android 17 overload/projection changes and FP16 BLAST support need device
+  confirmation, including 120 Hz under Motion smoothness Standard and
+  physical vs logical resolution. Historical colour checks were 110 + 10
+  on host. Memory-backed flushes can race writes. An early GPU fence could
+  expose partial pixels, though none was confirmed. Tile hashes reflect
+  the actual snapshot so a later frame can repair it.

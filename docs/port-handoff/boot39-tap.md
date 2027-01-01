@@ -1,73 +1,42 @@
 # Native double-tap wake on the Galaxy S24 Ultra
 
-[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) covers the native
-iKernel runtime. This change is host-tested only.
+In [Boot 39](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/boot39-tap.md#boot-39-baseline-2026-12-14), SM-S928 event7
+`sec_touchscreen` advertised `KEY_WAKEUP` and axes 0–4095. Brightness
+entered AOD with the touch IC awake. IDPW reported 1 Hz 1 ms later.
+The GPU hold expired after 2.58 s. Neither capture showed a forwarded
+firmware wake or raw contacts. Linked side-key presses restored the panel
+at 120 Hz in 167 and 182 ms.
 
-## Boot 39 baseline, 2026-12-14
+## Input policy
 
-In `out/session-logs/2026-12-14/boot39/aod-live.log`, the SM-S928 opened
-`sec_touchscreen` on event7 with both axes at 0..4095 and advertised
-`KEY_WAKEUP` at 328121.687. At 329667.386 the brightness bridge entered
-AOD with the touch IC awake. IDPW followed at 329667.387 with 1 Hz.
-The GPU hold expired at 329669.964. Neither this log nor `wifi-late.log`
-records a forwarded firmware wake gesture. The logs do not record raw
-finger coordinates or establish which contacts the controller reported.
+After [75bf48f7](https://github.com/akshaynexus/OneiOS/commit/75bf48f7fcc88481ddd041bd906380c94eb5e858), incidental AOD contacts cannot renew the GPU hold.
+[The reader](../../runtime/xnuhost/src/ikernel_host/touch.rs) also
+recognizes ordinary slots on an eligible SM-S928 touchscreen advertising
+`KEY_WAKEUP`. Either power channel may announce AOD first. Explicit Off
+excludes raw recognition. Firmware wake remains valid from Off or AOD.
 
-The side button did reach iOS. In `wifi-late.log` a linked power down at
-329453.455 was followed by panel On at 329453.622. In `aod-live.log` the
-same sequence took 182 ms at 329688.246. Both resumed at 120 Hz.
-
-## Changes
-
-* **Wake input.** [75bf48f7](https://github.com/akshaynexus/OneiOS/commit/75bf48f7fcc88481ddd041bd906380c94eb5e858)
-  stopped incidental AOD contacts from renewing the GPU hold. It left
-  recognition to the firmware key or iOS. With the controller awake in AOD,
-  the reader can receive normal touch slots instead of a low-power wake key.
-  The native SM-S928 reader now also recognizes two nearby single-finger taps
-  on the selected `sec_touchscreen` advertising `KEY_WAKEUP`. Each tap lasts
-  15–220 ms with 30–350 ms between the first lift and second press.
-  It rejects drags, simultaneous fingers, slot replacements, dropped reports
-  and failed writes. These thresholds still need physical testing.
-* **Power and delivery.** Either power channel can announce AOD first.
-  Explicit Off excludes raw recognition. All touch frames still go to iOS.
-  After the second lift the reader checks for AOD again, then sends one
-  Consumer/Power down and up pair over the existing panel link. The firmware
-  key still works from Off or AOD. Successful wake requests share 800 ms of
-  debounce. A failed send cannot consume debounce or request a boost.
-  Only iOS changes display power. Idle contacts keep the GPU floor unchanged,
-  and the physical side keys remain shared with One UI. The existing
-  `touch-wake-gesture=0` or `ONEIOS_TOUCH_WAKE_GESTURE=0` disables both paths.
-* **Host tests.** The [scanout test fix](https://github.com/akshaynexus/OneiOS/commit/8ed58f1deb9b042d9f4557dab5922c7b1fbcde9f)
-  waits for the fake backend to confirm framebuffer destruction after the
-  release packet. The receiver sends that packet before retiring the buffer.
-  The touch suite now checks the exact minimum distance for zero-distance
-  pen hover, removing a redundant comparison flagged by Clippy.
+- Forward all frames. Require two single taps of 15–220 ms each with
+  30–350 ms between first lift and second press. Normalized distance
+  with doubled vertical delta must stay within 0.05 per tap and 0.12
+  between taps. Reject extra fingers, slot replacement, dropped reports
+  and failed writes.
+- Recheck AOD on second lift, then send one Consumer/Power down-up pair.
+  Both paths share 800 ms debounce on success. Failure earns no boost
+  or debounce. Only iOS changes power. Side keys stay shared.
+- `touch-wake-gesture=0` or `ONEIOS_TOUCH_WAKE_GESTURE=0` disables both paths.
 
 ## Validation
 
-From `runtime/`, set `VIRGL` to the main checkout's `external/virglrenderer`.
+[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) passed host and Android link checks. The [scanout test fix](https://github.com/akshaynexus/OneiOS/commit/8ed58f1deb9b042d9f4557dab5922c7b1fbcde9f)
+waits for fake framebuffer destruction after the release packet, and
+pen-hover coverage checks the exact minimum distance. From `runtime/`,
+run `cargo test --locked -p xnuhost --lib ikernel_host::touch::`.
 
-```sh
-cargo test --locked -p xnuhost --lib
-cargo clippy --locked -p xnuhost --lib --tests --no-deps --message-format=short
-cargo check --locked -p xnuhost --target aarch64-linux-android --bin xnuhost
-CARGO_TARGET_DIR=target/android-static cargo build --locked --release --target aarch64-linux-android \
-  --config 'target.aarch64-linux-android.rustflags=["-C","target-feature=+crt-static"]' -p xnuhost --bin xnuhost
-cargo fmt --all --check
-```
-
-628 host tests passed and 3 were ignored. The Android check, static release
-link and formatting passed. Clippy completed with existing warnings, including
-two complex type signatures in the GPU boost code.
-
-**Not booted.** For this input fix stage the updated native runtime's
-`bin/xnuhost` with `oneios-tool phone stage runtime-asis DIR`. No guest or
-image changes are required for the reader. After `panel power aod (dimmed)`
-and `gpu boost: hold released`, try one tap, a drag and then a double tap.
-Look for one `native touchscreen wake gesture (AOD double tap)` or
-`(KEY_WAKEUP)` with `linked=true`, followed by iOS `panel power on, refresh
-120 Hz` and resumed flips. A linked write alone does not prove wake.
-Check that ordinary AOD contacts cause no new `ui uclamp: burst`, double
-tapping while active does not lock, and firmware wake from full Off, the
-side key and return to One UI still work. Compare `thermal: 30 s` and the
-restored GPU floor after idle.
+Physical thresholds remain unverified. For an authorized test, [update
+only xnuhost](../build/v54.md#choose-the-component). After `panel power aod (dimmed)`
+and `gpu boost: hold released`, try a tap, drag and double tap. Expect one
+`native touchscreen wake gesture` (AOD double tap or KEY_WAKEUP),
+`linked=true`, iOS `panel power on, refresh 120 Hz` and resumed flips.
+Ordinary contacts must leave `ui uclamp: burst` idle. Check the GPU
+floor and `thermal: 30 s`, no active-screen lock, firmware wake from Off,
+side key and [return to One UI](../build/phone.md#boot-an-installed-system).

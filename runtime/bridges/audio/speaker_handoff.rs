@@ -290,25 +290,44 @@ mod tests {
         let end = script.find("AUDIO_DEFERRED=0").unwrap();
         assert!(end < script.find("setprop ctl.start zygote").unwrap());
         let commands = &script[start..end];
+        // The script requests audio restart, waits for a new SurfaceFlinger and
+        // starts bootanim before checking the audio PID. Exercise that whole path
+        // in both cases so a display failure cannot pass the stuck-audio test.
+        let services = r#"
+            SF_OLD=303 seen_cmd=""
+            getprop() {
+                case "$1" in
+                    init.svc.audioserver) echo "$svc_state" ;;
+                    init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
+                esac
+            }
+            pidof() {
+                case "$1" in
+                    audioserver) echo "$svc_pid" ;;
+                    surfaceflinger) echo 404 ;;
+                esac
+            }
+            wait_found() { [ "$1" = SurfaceFlinger ] && [ -n "$seen_cmd" ]; }
+            sleep() { :; }
+            say() { :; }
+            setprop() {
+                case "$1:$2" in
+                    ctl.restart:audioserver|ctl.start:audioserver) seen_cmd="$1"; audio_action "$1" ;;
+                    service.bootanim.exit:0|ctl.start:bootanim) : ;;
+                    *) exit 1 ;;
+                esac
+            }
+        "#;
         for (initial_state, initial_pid, expected_cmd) in
             [("running", "101", "ctl.restart"), ("stopped", "", "ctl.start")]
         {
             let sim = format!(
                 r#"
+                {services}
                 saved=7 live=15
-                svc_state="{initial_state}" svc_pid="{initial_pid}" seen_cmd=""
-                getprop() {{
-                    case "$1" in
-                        init.svc.audioserver) echo "$svc_state" ;;
-                        init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
-                    esac
-                }}
-                pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
-                sleep() {{ :; }}
+                svc_state="{initial_state}" svc_pid="{initial_pid}"
                 failsafe() {{ exit 9; }}
-                setprop() {{
-                    [ "$2" = audioserver ] || exit 1
-                    seen_cmd="$1"
+                audio_action() {{
                     case "$1:$svc_state:$live" in
                         ctl.restart:running:15) svc_state=running; svc_pid=202; live=fresh ;;
                         ctl.start:stopped:15) svc_state=running; svc_pid=202; live=fresh ;;
@@ -327,17 +346,15 @@ mod tests {
         // If audioserver keeps its old PID instead of restarting, the script must failsafe before zygote.
         let stuck_sim = format!(
             r#"
+            {services}
             svc_state=running svc_pid=101
-            getprop() {{
+            audio_action() {{ :; }}
+            failsafe() {{
                 case "$1" in
-                    init.svc.audioserver) echo "$svc_state" ;;
-                    init.svc_debug_pid.audioserver) echo "$svc_pid" ;;
+                    *"audioserver did not restart"*) exit 42 ;;
+                    *) exit 9 ;;
                 esac
             }}
-            pidof() {{ [ "$1" = audioserver ] && echo "$svc_pid"; }}
-            sleep() {{ :; }}
-            failsafe() {{ exit 42; }}
-            setprop() {{ :; }}
             {commands}
             exit 0
         "#

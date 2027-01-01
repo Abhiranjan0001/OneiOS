@@ -1,59 +1,69 @@
 # Native iKernel interactive power controls
 
-## Evidence before the change
+[xnuhost](../../runtime/xnuhost/src/ikernel_host/kgsl_boost.rs) raises
+the KGSL minimum and selected UI threads’ `uclamp.min` during active
+interaction. The governor, kernel limits, CPU availability and return
+path remain independent. There is no new iOS Low Power Mode protocol.
+See [efficiency measurements](ikernel-thermal-efficiency.md).
 
-In [issue 314](https://github.com/akshaynexus/OneiOS/issues/314), the Galaxy S25 Ultra
-running 0.1.90 had CPU frequency ranges of 384–3532 MHz and 1017–4473 MHz after takeover.
-The first two 30-second windows put those policies at the top for 46% and 29% of the
-first window, then 99% and 95% of the second. The latter included 486% system CPU out
-of 800%. At 25135.241 the case reached 49.5 °C and the KGSL boost target returned to
-the saved floor at index 14. At 25136.017 the host still confirmed CPU minima of 768
-on 53 threads and 512 on 131. The CPU boost ignored the same critical state.
+## Boost and release
 
-In a separate Galaxy S24 Ultra session on 0.1.89, CPU policy 0 averaged 865 of 2265 MHz
-with zero time at the top at 85125.261. At 85185.453 it averaged 2263 MHz with 98% busy
-and 100% at the top. At 85229.139, 46.5 °C case temperature selected the Hot GPU floor
-at index 8. The measurements show substantial differences with load. They cannot
-isolate the cost of boosts from rendering or memory pressure, or explain the GPU exit.
+- Display input, accepted wake and animations can arm a hold. An
+  `IDPW` transition discards pending busy requests. Skip pre-first-frame
+  panel wake. [AOD contacts](boot38-pacing.md) still reach iOS without
+  arming holds. Isolated ticks over 250 ms apart cannot start one.
+- `gpu-anim-hold-ms=0` selects 2,500 ms. Account for scheduler time.
+  Aggregate KGSL load ≥10% (`BUSY_KEEP_PCT`) can extend a demanding scene once. Further
+  renewals require new input or frames. After two seconds of unattended
+  fast flips, require 20% to continue or 70% to reenter. A gap over
+  250 ms since the last fast flip ends steady state. GPU-only renewals
+  leave UI minima alone. Cool touch restores them.
+- Apply or release the thermally bounded floor before scanning threads.
+  Release the sysfs lock before `/proc` walks. Retry failed KGSL restoration
+  at the next watchdog event or shutdown.
+- Reevaluate active `SCHED_OTHER` threads on level changes and every 5 s.
+  Honor guest QoS demotion over names. Interactive poster work can qualify
+  at nice +4. Exclude shader compilers and GPU host housekeeping.
+  Bound requested minima by `util_max`. Restore only unchanged writes.
+- Unsupported UI clamps (EPERM, E2BIG, EOPNOTSUPP, ENOSYS) disable that
+  path. EINVAL can be a concurrent ceiling change. [Background backoff](../../runtime/xnuhost/src/ikernel_host/thermal_link.rs)
+  instead disables on EPERM, E2BIG, EOPNOTSUPP or EINVAL.
 
-## What the host changes
+## Thermal thresholds
 
-- iKernel maps Darwin thread QoS to Linux nice values. On each existing active refresh
-  (at most once per five seconds), `xnuhost` can now lower or remove its `uclamp.min`
-  as well as raise it. A thread name no longer overrides a guest background demotion.
-  Interactive poster work still qualifies at nice +4. The host saves each original minimum
-  and restores only unchanged values on normal `SCHED_OTHER` threads.
-- KGSL reports busy time for the entire GPU. A saturated poster can keep one extra
-  configured hold. Each further renewal needs new guest input or frames. A guest
-  `IDPW` mode transition discards pending busy requests. Isolated AOD updates more
-  than 250 ms apart cannot start a hold. Animations, accepted wake gestures and the
-  lock transition retain their boost paths. Scheduler work counts toward the deadline.
-- [Report 467](https://github.com/akshaynexus/OneiOS/issues/467) showed repeated bursts on the
-  S24 Ultra during continuous 120 Hz redraws. One late commit no longer clears the two-second
-  steady state. A gap of more than 250 ms since the most recent fast flip ends it. A busy GPU
-  can renew its own hold or re-enter during steady redraws without raising the UI thread
-  minima. Only measured load qualifies. Touch restores those minima immediately when cool.
-- The existing critical threshold of 49 °C case or 52 °C battery releases the host's
-  CPU boost along with KGSL's floor. The existing 2 °C hysteresis governs recovery.
-  A failed KGSL release remains pending for the next watchdog event or shutdown.
-  CPU-only boosting also checks enclosure temperatures with `gpu-level=governor`.
-- Follow-up thermal and efficiency pass ([ikernel-thermal-efficiency.md](ikernel-thermal-efficiency.md)):
-  eliminates 20 Hz PMIC thermal sysfs reads during continuous touch drags by consuming
-  `ThermalAlsLink`'s cached readings atomically, adds SoC-aware KGSL floor relaxation
-  at 78 / 85 / 90 °C (5 °C hysteresis, never capping `max_gpuclk`), raises idle slow-frame
-  `BUSY_KEEP_PCT` from 10% to 25%, excludes `rvg-compile-*` and `ikernel-gpuhost`
-  housekeeping workers from `UiClamp`, and disables `UiClamp` and `BgThermalBackoff`
-  permanently on `E2BIG`/`EOPNOTSUPP`/`EINVAL`. Host-tested only.
+Use the hottest applicable tier. Case and battery thresholds act immediately
+with 2 °C recovery hysteresis. SoC-only changes require 5 s dwell and 6 °C
+hysteresis. Respect kernel `thermal_pwrlevel`. The boost only changes the
+minimum, never `max_gpuclk`.
 
-These changes use the existing display, frame and scheduling signals. The iOS
-Low Power Mode switch has no new protocol here. Maximum frequency, available cores,
-background thermal protections and kernel thermal limits are unchanged.
-`gpu-level=governor` skips the KGSL boost and `IKERNEL_UI_UCLAMP=0` in the
-host environment skips the optional UI CPU boost.
+| Tier | Case °C | Battery °C | SoC °C | GPU target | UI / app minimum |
+|---|---:|---:|---:|---|---:|
+| Full | <43 | <46 | <86 | Interactive floor | 768 / 512 |
+| Warm | 43 | 46 | 86 | 84% | 640 / 448 |
+| Hot | 46 | 49 | 92 | 68% | 512 / 320 |
+| Critical | 49 | 52 | 97 | Saved floor | Restore both |
+
+`WARM_TARGET_PCT` and `HOT_TARGET_PCT` choose the nearest supported
+frequency to each target (about 834 MHz and 680 MHz on Adreno 750).
+Without clock data use one-third and two-thirds of the index span.
+
+`gpu-level=governor` skips KGSL boosting. CPU-only boosting still checks
+temperature. `IKERNEL_UI_UCLAMP=0` in the host environment skips UI boosting.
+Neither disables the [battery safeguard](../../runtime/scripts/oneios_switch.sh).
+At ≥55 °C battery, request One UI return and latch a 60% or stricter CPU
+ceiling until return.
+
+## Regression evidence
+
+| Device | Before the fixes |
+|---|---|
+| Galaxy S25 Ultra 0.1.90, [issue 314](https://github.com/akshaynexus/OneiOS/issues/314) | 384–3532 and 1017–4473 MHz policies spent 46%/29% then 99%/95% at top in two 30 s windows. System CPU reached 486% of 800%. At 49.5 °C case, GPU returned to index 14 but CPU minima remained 768 on 53 threads and 512 on 131. |
+| Galaxy S24 Ultra 0.1.89 | Policy 0 rose from 865/2265 MHz (0% at top) to 2263 MHz (98% busy, 100% at top). At 46.5 °C case the GPU chose Hot index 8. Load varied. This does not isolate boost cost or explain GPU exit. |
+| Galaxy S24 Ultra, [Report 467](https://github.com/akshaynexus/OneiOS/issues/467) | During 120 Hz redraws a 29.081 ms gap restarted boosts. Host replay now tolerates six recorded gaps, missing busy data and new animation after quiet ticks. |
 
 ## Validation
 
-From `runtime/` run
+From `runtime/`, use the [host checks](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/ikernel-power.md#validation).
 
 ```sh
 cargo test --locked --offline -p xnuhost --lib -- --test-threads=1
@@ -62,20 +72,13 @@ cargo clippy --locked --offline -p xnuhost --lib --tests --no-deps
 cargo fmt --all --check
 ```
 
-All three new regressions failed before the change. The repaired suite passed 640
-tests with three ignored, including the 22 KGSL and UI tests. The Android target
-check and host Clippy passed. Host-tested only. The separate graphics-library phone
-test did not exercise this change.
-
-The later report 467 replay failed on the previous host when the first 29.081 ms gap
-restarted the boost. It passes with six recorded gaps, a missing busy sample and a fresh
-animation after quiet ticks. Host-tested only. Compare several four-second intervals of
-untouched continuous redraws for recurring boosts, then check touch during GPU load.
-
-Stage only the updated `bin/xnuhost`. Compare `oneios-tool phone ikernel bench --seconds 30`
-at comparable case temperatures, followed by idle, lock, AOD clock updates and wake.
-Check `gpu boost: hold released`, `thermal: 30 s clocks`, `ui uclamp: burst` and
-scanout drops, release waits and late presents. On a naturally occurring critical
-transition, check the saved KGSL minimum and CPU thread minima against their pre-burst
-values. CPU summary logging is rate limited, so silence alone cannot prove release.
-Confirm that return to One UI restores the original clock settings.
+Three regressions failed before the fix. The repaired host run passed
+640 tests (three ignored), including 22 KGSL/UI cases. For authorized
+device comparison change only `bin/xnuhost`. At comparable case temperature,
+compare several untouched 4 s redraws, touch under load and
+`oneios-tool phone ikernel bench --seconds 30`, then idle, lock, AOD and
+wake. Check `gpu boost: hold released`, `thermal: 30 s clocks`,
+`ui uclamp: burst`, drops, release waits and late presents. On naturally
+occurring critical heat compare the actual minima with pre-burst values.
+Rate-limited log silence cannot prove release. Verify restored clocks
+after return.

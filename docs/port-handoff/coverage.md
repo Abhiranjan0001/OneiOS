@@ -1,6 +1,6 @@
 # iDroid kernel function coverage
 
-Run from the port worktree root to reproduce the report below.
+This historical survey counts same-module names at iDroid `2340844`. It does not establish behavioral parity. The original recipe requires the matching port snapshot and `out/ref/idroid` checkout.
 
 ```sh
 set -eu

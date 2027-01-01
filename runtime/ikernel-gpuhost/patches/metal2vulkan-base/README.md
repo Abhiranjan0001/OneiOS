@@ -1,53 +1,48 @@
 # Metal2Vulkan patch mapping
 
-The native GPU build uses [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a)
-with the 92 patches in [iDroid 1a7bdada manifest order](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/metal2vulkan/series).
-Every manifest entry applies in full. The builder then applies the individual
-[runtime overlays](../metal2vulkan) and [rendering overlays](../../../../userland/metal/ikernel-patches/metal2vulkan)
-in filename order within each directory. This directory records the migration only.
+The [native GPU builder](../../../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_gpu.rs)
+applies all 92 [iDroid 1a7bdada manifest entries](https://github.com/tiann/iDroid/blob/1a7bdada05131e92e64c99215f5cbeb6381c6528/gpu/patches/metal2vulkan/series)
+to [Metal2Vulkan 2d78d33a](https://github.com/steelbrain/metal2vulkan/commit/2d78d33a4aeacb7a25ba39c3d42dea265a008d6a),
+then the [runtime](../metal2vulkan/README.md) and [rendering](../../../../userland/metal/ikernel-patches/metal2vulkan/README.md)
+series in filename order, one commit per patch. This directory records replacements.
+See the [replay trees](../../../../docs/port-handoff/gpu-patches.md) for the exact set at each check.
 
 ## iDroid 1a7bdada update (December 26)
 
-The [upstream rebase](https://github.com/tiann/iDroid/commit/4c043594) moves several local changes into the base.
+[Upstream rebase](https://github.com/tiann/iDroid/commit/4c043594) · Numbers below identify local patches.
 
-| Overlay | Resolution |
+| Patch | Resolution |
 | --- | --- |
-| Runtime 0000-1 and 0029 | Select Qualcomm attachment and Mali ordering workarounds through the corresponding driver table entries. |
-| Runtime 0002 | Retired. The old identity swizzle functions and their callers are gone. |
-| Runtime 0004 | Retired. Pass ordering and empty barriers are handled in `Building::order_to` and `Unordered::barriers`. |
-| Runtime 0018 | Adapt render constant tables to the new linker. Bump shader semantics 2532 to 2533 and artifact format 648 to 649. |
-| Runtime 0041 | Retired. Per-colour writes now reach `in_place.reads_any(self.unflagged)` upstream. Keep 0042's ordering tests. |
-| Rendering 0007 | Retired. Upstream tests two-plane alpha via input, spare fetch elements and feedback fallback. |
-| Rendering 0009 | Keep the XR exchange regression. Removal of `InPlaceSwizzle::SwapRb` leaves a single exchange in `color_texel`. |
+| Runtime 0000-1, 0029 | Use driver rows for Qualcomm attachment reads and Mali ordering. |
+| Runtime 0002, 0004 | Retired identity swizzles and callers. `Building::order_to` and `Unordered::barriers` handle ordering and empty barriers. |
+| Runtime 0018 | Adapt render constants to the linker. Shader semantics 2532 → 2533, artifact format 648 → 649. |
+| Runtime 0041 | Upstream tracks per-color writes in `in_place.reads_any(self.unflagged)`. Keep 0042's ordering tests. |
+| Rendering 0007, 0009 | Upstream covers two-plane alpha, spare fetch elements and feedback fallback. Retire 0007. Keep 0009's XR test for the single `color_texel` exchange after `InPlaceSwizzle::SwapRb` removal. |
 
 ## iDroid 2ec513e1 update (December 21)
 
-The [rebase](https://github.com/tiann/iDroid/commit/41840062) moves part of the
-prior manifest into the base. The [inventory](../../../../docs/port-handoff/gpu-patches.md)
-records clean replay tree IDs. Numbers in the historical sections below belong to
-their respective older manifests.
+In the [December 21 rebase](https://github.com/tiann/iDroid/commit/41840062),
+manifest entries 88–90 replaced runtime 0030–0032 and 0036 (Maps scaled vertices
+and test, PowerVR DXT 6967606 multisample reads, XR10 feedback). Reims 56
+replaced 0026 for the alpha plane. Runtime 0034's epoch 2493 expired.
+0018 used 2510/642, above iDroid b39c8ec7's 2509.
 
-| OneiOS patch | Change at this pin |
+| Local series at this pin | Retained behavior |
 | --- | --- |
-| Runtime 0030, 0031, 0032, 0036 and Reims 0026 | Retired. Entries 88, 89 and 90 carry the scaled vertex fallback and test, PowerVR ordering and XR10 feedback. Reims 56 preserves the matching alpha plane. |
-| Runtime 0018, 0034 | Retire 0034. Upstream semantics have advanced past 2493. Keep 0018's render constant tables distinct at 2510 (iDroid b39c8ec7 takes 2509) and artifact format 642. |
-| Runtime 0000-1 through 0000-3, 0029 | Keep the Qualcomm, ARM, PanVK and Mali driver rows alongside the upstream PowerVR row. Cache the shader dump setting per device. |
-| Runtime 0004, 0015, 0033, 0035 | Preserve YCbCr alias ordering and two-plane fetch, input-capable targets and retry placement with the changed image usage rules. |
-| Runtime 0005, 0006, 0008, 0009 | Preserve post-submit scheduling, empty groups, device-loss checks, timestamp wrapping and queue priorities. |
-| Runtime 0012, 0017, 0019, 0021, 0026, 0028 | Adapt reflection ownership, cold compiles, pipeline bindings and tests, pointer phi inputs and typed storage images. |
-| Runtime 0037, 0040 | Entry 73 owns the subpass barrier flags. Keep the repeated indexed draw and the ordering checks. |
-| Runtime 0041, 0042 | Keep the S23 Ultra per-colour write masks. Check query splits with both initial feedback layouts and layouts selected by the first draw. |
-| Rendering 0001 through 0005 | Keep the dynamic blend flag, texture barrier, feedback setup, active pass protection and view rules with the new encoder state. |
-| Rendering 0006 | Keep aliasable and unified images in GENERAL through a clear. Entries 72 and 73 can change layout when a feedback draw arrives. Count direct and indirect reads separately. |
-| Rendering 0007, 0008 | Check XR10 alpha for both feedback and input attachments. Reset test submission history when the Vulkan loader reuses a device handle. |
+| Runtime 0000-1…3, 0029 | Qualcomm, ARM, PanVK and Mali rows beside PowerVR. Cache shader dump setting per device. |
+| 0004, 0015, 0033, 0035 | YCbCr alias ordering, two-plane fetch, input targets and linear retries. |
+| 0005, 0006, 0008, 0009 | Post-submit scheduling, empty groups, device loss, timestamp wrapping and priority. |
+| 0012, 0017, 0019, 0021, 0026, 0028 | Reflection ownership, cold compiles, pipeline bindings and tests, pointer phi inputs and typed storage images. |
+| 0037, 0040–0042 | Entry 73 sets subpass barrier flags. Retain repeated indexed draws, write masks and query splits for initial or first-draw feedback. |
+| Rendering 0001–0005 | Dynamic blend flag, texture barriers, feedback setup, active pass protection and view rules. |
+| 0006–0008 | Keep aliasable and unified images in GENERAL until feedback (72–73). Count direct and indirect reads separately, test both XR10 paths and reset history on device handle reuse. |
 
 ## Replaced Android patches at the original migration
 
-The old build adapted [iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
-to [Metal2Vulkan a8ff2532](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9)
-with 23 local patch files and a list of excluded paths. Each file now has a
-matching upstream patch with the same filename after removing the numeric
-prefix. The table pairs old file numbers with one-based manifest positions.
+The [iDroid 4bab8721](https://github.com/tiann/iDroid/tree/4bab87218827e9e350e56895a2470362c061c0e1/gpu/patches/metal2vulkan)
+adaptation for [a8ff2532](https://github.com/steelbrain/metal2vulkan/commit/a8ff253277bad736023ab2a0365fe148d4fb28c9)
+used path exclusions and 23 replacements. These one-based manifest entries
+have the same filenames after dropping numeric prefixes. Positions apply only to that migration.
 
 | Old file numbers | New positions | Area |
 | --- | --- | --- |
@@ -62,59 +57,42 @@ prefix. The table pairs old file numbers with one-based manifest positions.
 
 ## Retained OneiOS behavior at the original migration
 
-* Runtime 0000-1 and 0000-2 move the driver decisions from positions 21, 31, 34 and 47
-  into Metal2Vulkan's driver table. Only Qualcomm's proprietary driver takes the
-  two-subpass and array-rebinding workarounds. ARM's proprietary driver and
-  [Mesa PanVK](https://github.com/tiann/iDroid/pull/2483) have separate rows
-  for the non-coherent fallback on Android AArch64 with active coherence.
-* Runtime 0000-3 reads `M2V_DUMP_SPIRV` once at device creation for positions 2
-  and 27. Device diagnostics, pipeline descriptions and shader dumps share that
-  setting. A change to the environment takes effect on the next device.
-* Runtime 0006 keeps the 100 ms device-loss check on in-flight work, including
-  position 39's sync-file wait. A timeout checks the timeline without consuming
-  the fence. Idle queues retain their blocking wait.
-* Runtime 0017 retains the cold Turnip compile gate and upstream pipeline
-  descriptions. Runtime 0018 keeps the new texture-row symbols and gives
-  render constants distinct cache versions. With the two additional
-  upstream patches the cache version reaches 2478 before the local
-  changes. At iDroid 225b97ce, runtime 0018 sets the cache semantics version to 2492 and
-  the artifact format to 638 over the upstream values.
-* Rendering 0001 preserves the upstream ordered-subpass test for pipelines
-  reading inputs and handles dynamic colour fetch. Rendering 0003 tracks
-  cross-pixel barriers alongside position 38's split-fetch state.
+- Runtime 0000-1/2 moved 21, 31, 34 and 47 to driver rows. Only proprietary
+  Qualcomm needs two-subpass and array rebinding. Proprietary ARM and
+  [PanVK](https://github.com/tiann/iDroid/pull/2483) have separate non-coherent
+  import fallbacks on Android AArch64 with active coherence.
+- 0000-3 snapshots `M2V_DUMP_SPIRV` at device creation for 2 and 27.
+  Diagnostics, descriptions and dumps share it until the next device.
+- 0006 checks in-flight device loss every 100 ms including 39's sync-file wait.
+  Timeouts check the timeline without consuming the fence. Idle queues block.
+- 0017 retains the Turnip cold compile gate and pipeline descriptions.
+  0018 preserves texture-row symbols and distinct render constant cache versions
+  (upstream reached 2478 before local changes).
+- Rendering 0001 keeps the ordered-input test and dynamic fetch. 0003 tracks
+  cross-pixel barriers with 38's split-fetch state.
 
 ## iDroid 225b97ce update (December 20)
 
-The manifest grew from 98 to 114 entries. Every entry applies in full. Source preparation
-produced tree `c7048bb640fcabca3f34a6ae9140c3f862d37d89` after all 145 patches.
-
-| OneiOS patch | Change at this pin |
-| --- | --- |
-| Runtime 0000-1, 0000-2 | Upstream's driver table now also reads `driverInfo`, to leave out the verified `v1.r49p1-03bet0` Mali builds. Our rows and tests take it. Those builds keep only `NonCoherentHostImports`. Upstream's new PanVK row ([#3818](https://github.com/tiann/iDroid/pull/3818)) stands beside our `NonCoherentHostImports` row for that driver, and the tests expect both. |
-| Runtime 0000-3 | Context only. |
-| Runtime 0018 | Rebased onto the new cache versions (2492 and 638). |
-| Rendering 0001 | On Mali, upstream orders every pipeline of an ordered subpass. The dynamic-rendering blend flag follows the same rule. |
-| Rendering 0005 | Upstream now allows the single-slice 1D view of a 1D array too. `view_type_check` replaces that inline rule and keeps it. |
-
-The other patches applied unchanged.
+Manifest 98 → 114, all 145 patches → `c7048bb640fcabca3f34a6ae9140c3f862d37d89`.
+Runtime 0000-1/2 use `driverInfo`. Verified Mali `v1.r49p1-03bet0` retains only
+`NonCoherentHostImports`. Tests expect that row alongside
+[upstream PanVK](https://github.com/tiann/iDroid/pull/3818). 0000-3 changed context,
+0018 used 2492/638. Rendering 0001 follows Mali ordering for every pipeline
+in the subpass. 0005's `view_type_check` retains the upstream single-slice
+1D array view.
 
 ## iDroid ab9709aa update (December 18)
 
-The manifest grew from 47 to 98 entries. Every entry still applies in full.
-Source preparation produced tree `979e71830a4a2a0dbde3b228b7f18751665f3289` after the
-manifest and `89244936f8553e519bf6a01c3403b858cc84c2e2` after all 129 patches.
+Manifest 47 → 98, tree `979e71830a4a2a0dbde3b228b7f18751665f3289`.
+All 129 patches → `89244936f8553e519bf6a01c3403b858cc84c2e2`.
+[Original mapping](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md#idroid-ab9709aa-update-december-18) records context-only changes.
 
-| OneiOS patch | Change at this pin |
-| --- | --- |
-| Runtime 0025 | Removed. Upstream "A site calls the extended-range decode in a branch" skips the inactive XR filter arithmetic. |
-| Runtime 0000-1, 0000-2 | Kept beside the new upstream Mali rows. The Mali driver tests now expect `NonCoherentHostImports`. |
-| Runtime 0004 | Rebased onto the upstream render-pass barrier changes. |
-| Runtime 0005 | A command buffer with no GPU work that joins an open group defers its new upstream submitted handlers with its scheduled ones. |
-| Runtime 0008 | Kept beside upstream's check that rejects a GPU calibration older than command submission. Its floor still bounds every placement. |
-| Runtime 0009, 0015, 0019, 0021 | Rebased onto new imports, bindings and labels. |
-| Runtime 0018 | Rebased onto the new cache versions (2490 and 637). |
-| Rendering 0001 | Upstream now turns on rasterization order with the feedback loop. Only the dynamic-rendering blend flag remains. |
-| Rendering 0003 | The pre-move runs before `begin()` walks the attachments. Upstream no longer defers in `Recording`. |
-| Rendering 0005 | Upstream allows render-target usage with a swizzle. The swizzle check refuses shader writes only. |
-
-The other patches applied with new context only.
+- Upstream branched around inactive XR decode, replacing runtime 0025.
+  0000-1/2 kept `NonCoherentHostImports` beside new Mali rows.
+- 0004 followed render-pass barriers. 0005 deferred submitted and scheduled
+  handlers together when an empty buffer joined an open group. 0008 retained
+  the calibration floor and rejected pre-submit GPU calibration.
+- 0009, 0015, 0019 and 0021 followed imports, bindings and labels. 0018 used 2490/637.
+- Upstream ordered feedback. Rendering 0001 kept the dynamic blend flag,
+  0003 moved layout before `begin()` inspected attachments without `Recording`
+  deferral, and 0005 rejected swizzled shader writes while allowing render targets.

@@ -1,47 +1,19 @@
 # Turnip indirect shader loops
 
-[Issue #314](https://github.com/akshaynexus/OneiOS/issues/314) reports a Galaxy
-S25 Ultra session on 0.1.90. Guest memory shedding began before the GPU
-host received signal 9. A busy graphics thread was sampled in `mmap`. The
-return log also records an earlier GPU host reclaimed by the kernel. The
-session log contains neither the offending shader nor per-compile allocation
-counts. It cannot identify the allocation that prompted the kill.
+In [Issue #314](https://github.com/akshaynexus/OneiOS/issues/314), Galaxy S25 Ultra 0.1.90 began shedding processes before
+GPU host signal 9. An active graphics thread was in `mmap`.
+[Memory evidence](s26-compile.md) identifies no shader or allocation.
 
-## Compiler fix
-
-The [Mesa overlay](../../runtime/ikernel-gpuhost/patches/mesa/0008-bound-ir3-indirect-loop-expansion.patch)
-fixes a reproducible source of memory growth in the native Turnip build.
-In Mesa's NIR optimizer, indexing a local array with a loop counter can set
-`force_unroll`. The previous hint check in overlay 0006 rejected expensive
-expansions, but this second path still cloned the entire body up to 32
-times. An earlier pass may already have expanded an inner loop.
-
-Gen6 and newer IR3 targets now apply the existing 2,048 estimated instruction
-cost budget to this optimization too. The compiler can keep the loop and
-lower dynamically indexed locals to registers or scratch. Small loops still
-unroll. The default zero budget retains the earlier behavior for other
-targets, including those requiring indirect lowering. There is no change to
-compile worker counts, GPU clocks or thermal policy.
+[Mesa overlay](../../runtime/ikernel-gpuhost/patches/mesa/0008-bound-ir3-indirect-loop-expansion.patch) 0008 extends the Gen6+ IR3 estimated cost ceiling of
+2,048 to `force_unroll` from loop-indexed local arrays. This path bypassed
+0006's hint check and could clone an already expanded inner loop 32 times.
+Expensive loops retain dynamic register or scratch indexing. Other targets
+with a zero budget retain earlier behavior.
 
 ## Host verification
 
-Both 32-trip tests with 128 integer multiplies expanded to 4,096 multiplies
-before the fix, with or without a SPIR-V unroll hint. Both now retain 128.
-The smaller 32-multiply body still expands to 1,024 and the zero-budget
-control still expands 128 to 4,096. The pinned NIR suite passed 6,175 tests
-with 10 disabled.
-
-In a separate synthetic stress run, the unhinted fixture used 32,768
-multiplies. With the zero budget the pass emitted 1,048,576 multiplies.
-With the IR3 budget it kept 32,768. The respective Linux test processes
-peaked at 343,296 and 25,776 KiB (`getrusage`, `ru_maxrss`). This measures
-one compiler pass on the host. The memory cost of a particular phone
-shader still depends on its contents and earlier optimizations.
-
-The Android arm64 driver built successfully and exported the same symbol
-as 0.1.90. All ten GPU builder tests passed. To reproduce the four
-regressions using the prepared Mesa sources and Mesa's own host tests,
-run from the repository root with a fresh output directory.
+With the [native toolchain](../build/ikernel.md), Meson, Ninja and default
+source cache, run from the repository root.
 
 ```sh
 oneios-tool build ikernel gpu --gpu-parts driver
@@ -56,16 +28,22 @@ ninja -C "$scratch/native" src/compiler/nir/nir_tests
 "$scratch/native/src/compiler/nir/nir_tests" --gtest_filter='nir_loop_unroll_test.*indirect*'
 ```
 
+| 32-trip integer multiply fixture | Before / zero budget | IR3 budget |
+|---|---:|---:|
+| 128, hinted or unhinted | 4,096 | 128 |
+| 32, small control | 1,024 | 1,024 |
+| 32,768, unhinted | 1,048,576 | 32,768 |
+| Stress process `ru_maxrss` | 343,296 KiB | 25,776 KiB |
+
+Pinned NIR passed 6,175 tests (ten disabled) and ten builder tests passed.
+The Android driver retained its 0.1.90 export. These figures measure a
+synthetic host pass.
+
 ## Phone verification
 
-The combined driver and Reims changes were booted on a
-[Galaxy S24 Ultra](s26-compile.md). The reporting Galaxy S25 Ultra still
-needs a matching run. Stage the updated runtime
-with `lib/libvulkan_freedreno.so` from `out/ikernel/gpu/driver/`. A prebuilt
-`TURNIP` override must itself contain the fix. Repeat the same activity
-past 88 seconds and compare GPU host RSS, memory shedding, successful
-framebuffer presents and the return to One UI. Check for rendering changes
-in complex shaders. A session with fewer unrolled instructions could
-use more dynamic indexing at draw time. To isolate that trade-off,
-rebuild the driver with the overlay series ending at 0007 while keeping
-the rest of the runtime identical.
+The [S24 Ultra run](s26-compile.md) combined driver and Reims changes.
+S25 Ultra still needs the same workload beyond 88 s. Verify the matching
+driver at `lib/libvulkan_freedreno.so` includes 0008, even with `TURNIP`
+override. Compare GPU host RSS, shedding, presents, rendering of complex
+shaders and One UI return. To isolate dynamic indexing cost at the original
+pin compare with a driver through 0007 and otherwise identical runtime.

@@ -1073,12 +1073,14 @@ static HAVE_APPLEID: AtomicBool = AtomicBool::new(false);
 static HAVE_ACTIVATION: AtomicBool = AtomicBool::new(false);
 static HAVE_LOCATION: AtomicBool = AtomicBool::new(false);
 static HAVE_FAIRPLAY: AtomicBool = AtomicBool::new(false);
+static HAVE_MUSICBRIDGE: AtomicBool = AtomicBool::new(false);
 
 const kMescalDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/libhakios-mescal.dylib";
 const kAppleIdDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-appleid.dylib";
 const kActivationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-activation.dylib";
 const kLocationDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-location.dylib";
 const kFairPlayDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-fairplay.dylib";
+const kMusicBridgeDylibPath: &CStr = c"/private/var/oneios/native-sapd/lib/liboneios-musicbridge.dylib";
 const kStoreDownloadEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=1";
 const kStoreDownloadOffEnv: &CStr = c"ONEIOS_STORE_DOWNLOAD=0";
 
@@ -1095,6 +1097,10 @@ fn is_system_guest_binary(path: &[u8]) -> bool {
     p.starts_with(b"/System/") || p.starts_with(b"/Applications/") || p.starts_with(b"/usr/")
 }
 
+fn is_music_app(path: &[u8]) -> bool {
+    strip_cryptex_prefix(path) == b"/Applications/Music.app/Music"
+}
+
 fn mescal_client(path: &[u8], enabled: bool) -> bool {
     if !enabled {
         return false;
@@ -1108,7 +1114,6 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
-        | b"/Applications/Music.app/Music"
         // iOS 27.3 (24C69) has accountsd at the framework's root; App Store sign-in is signed inside it.
         | b"/System/Library/Frameworks/Accounts.framework/accountsd"
         | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
@@ -1138,6 +1143,7 @@ struct CompatAvail {
     activation: bool,
     location: bool,
     fairplay: bool,
+    musicbridge: bool,
     camera_zoom: bool,
     ultra_island: bool,
 }
@@ -1157,8 +1163,7 @@ fn guest_regular_file_exists(cpath: &CStr) -> bool {
 }
 
 /// Classifies `path` by its executable path FIRST (cheap byte comparisons), then selects only the shims whose
-/// availability `avail` already recorded. At most two shims (the Mescal catalog client plus one Apple ID family
-/// shim) are returned, into `out`. Pure (no I/O): all existence was resolved once at init.
+/// availability `avail` already recorded. Pure (no I/O): all existence was resolved once at init.
 fn classify_service_dylibs(
     path: &[u8],
     sapd_on: bool,
@@ -1169,8 +1174,17 @@ fn classify_service_dylibs(
     let mut n = 0usize;
     if sapd_on && is_system_guest_binary(path) {
         let leaf = program_base(path);
-        // fairplayd gets only the FairPlay shim; never the catalog or Apple ID client.
-        if matches!(leaf, b"fairplayd.H2" | b"fairplayd.A2") && avail.fairplay {
+        // Leave all URLSession requests and account data inside Music to iOS. The account
+        // daemons keep their own roles. The Radio observer only forwards and records results.
+        if is_music_app(path) {
+            if compat_on && avail.musicbridge {
+                out[0] = kMusicBridgeDylibPath.to_bytes();
+                return 1;
+            }
+            return 0;
+        }
+        // fairplayd and lskdP7d/lskdd get only the FairPlay shim; never the catalog or Apple ID client.
+        if matches!(leaf, b"fairplayd.H2" | b"fairplayd.A2" | b"lskdP7d" | b"lskdd") && avail.fairplay {
             out[0] = kFairPlayDylibPath.to_bytes();
             return 1;
         }
@@ -1219,7 +1233,6 @@ fn classify_service_dylibs(
                     | b"amsengagementd"
                     | b"storekitd"
                     | b"AppStore"
-                    | b"Music"
                     | b"Stocks"
                     | b"StocksWidget"
                     | b"installd"
@@ -1300,6 +1313,12 @@ fn is_core_compat_excluded(leaf: &[u8]) -> bool {
             | b"oneios-anisetted"
             | b"oneios-fairplayd"
     )
+}
+
+/// Music links iTunesCloud for playback. Rescanning it as a generic Store client would
+/// reintroduce the account and request hooks that the explicit policy excludes.
+fn should_probe_compat(path: &[u8]) -> bool {
+    is_system_guest_binary(path) && !is_music_app(path) && !is_core_compat_excluded(program_base(path))
 }
 
 /// Classifies a Mach-O `LC_LOAD_*DYLIB` path into `(needs_mescal, needs_appleid)` for on-demand
@@ -1475,6 +1494,7 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots])
         activation: sapd_on && compat_on && HAVE_ACTIVATION.load(Ordering::Relaxed),
         location: sapd_on && compat_on && HAVE_LOCATION.load(Ordering::Relaxed),
         fairplay: sapd_on && HAVE_FAIRPLAY.load(Ordering::Relaxed),
+        musicbridge: sapd_on && HAVE_MUSICBRIDGE.load(Ordering::Relaxed),
         // ultra-island / camera-zoom existence stays a per-path short-circuited stat: it is only evaluated when the
         // program is SpringBoard or Camera (so every other spawn stats nothing), unchanged from before.
         camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
@@ -1484,7 +1504,7 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kServiceDylibSlots])
     // On-demand Mach-O dependency scan for any Apple system app/daemon not already fully covered
     // by the fast path (e.g., Podcasts, AppleTV, Books, News, Fitness, Maps, Freeform, Mail, FindMy,
     // Notes, Reminders, Home, Health, and Store/Auth view services).
-    if sapd_on && is_system_guest_binary(path) && !is_core_compat_excluded(program_base(path)) {
+    if sapd_on && should_probe_compat(path) {
         let has_mescal = out[..n].contains(&kMescalDylibPath.to_bytes());
         let has_appleid = out[..n].contains(&kAppleIdDylibPath.to_bytes());
         let want_more_mescal = avail.mescal && !has_mescal;
@@ -1913,6 +1933,7 @@ pub fn init_first(pid: i32) {
         HAVE_ACTIVATION.store(guest_regular_file_exists(kActivationDylibPath), Ordering::Relaxed);
         HAVE_LOCATION.store(guest_regular_file_exists(kLocationDylibPath), Ordering::Relaxed);
         HAVE_FAIRPLAY.store(guest_regular_file_exists(kFairPlayDylibPath), Ordering::Relaxed);
+        HAVE_MUSICBRIDGE.store(guest_regular_file_exists(kMusicBridgeDylibPath), Ordering::Relaxed);
     }
     // The opt-in guest component is staged before launchd and uses the iPhone iOS 27 UI ABI.
     HAVE_PASSCODE.store(
@@ -6383,6 +6404,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn music_keeps_native_requests_with_or_without_the_radio_observer() {
+        let all = CompatAvail { mescal: true, appleid: true, musicbridge: true, ..CompatAvail::default() };
+        let mut slots = [b"".as_slice(); kServiceDylibSlots];
+        for path in [
+            b"/Applications/Music.app/Music".as_slice(),
+            b"/System/Cryptexes/OS/Applications/Music.app/Music",
+            b"/private/preboot/Cryptexes/OS/Applications/Music.app/Music",
+        ] {
+            assert!(!mescal_client(path, true));
+            assert!(!should_probe_compat(path));
+            assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 1);
+            assert_eq!(slots[0], kMusicBridgeDylibPath.to_bytes());
+            let no_observer = CompatAvail { musicbridge: false, ..all };
+            assert_eq!(classify_service_dylibs(path, true, true, no_observer, &mut slots), 0);
+            let observer = CompatAvail { appleid: false, ..all };
+            assert_eq!(classify_service_dylibs(path, true, true, observer, &mut slots), 1);
+            assert_eq!(slots[0], kMusicBridgeDylibPath.to_bytes());
+            assert_eq!(classify_service_dylibs(path, true, false, all, &mut slots), 0);
+            assert_eq!(classify_service_dylibs(path, false, true, all, &mut slots), 0);
+        }
+        assert!(should_probe_compat(b"/Applications/Podcasts.app/Podcasts"));
+        assert_eq!(classify_service_dylibs(b"/Applications/Other.app/Music", true, true, all, &mut slots), 0);
+    }
+
+    #[test]
     fn native_sapd_only_supplies_the_mescal_client_to_catalog_programs() {
         for target in [
             b"/Applications/AppStore.app/AppStore".as_slice(),
@@ -6426,6 +6472,7 @@ pub(crate) mod tests {
             activation: true,
             location: true,
             fairplay: true,
+            musicbridge: true,
             camera_zoom: false,
             ultra_island: false,
         };
@@ -6477,11 +6524,10 @@ pub(crate) mod tests {
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
             assert!(!wants_store_download_env(path, true, true, true));
         }
-        // storekitd, itunescloudd, Music, and Stocks get both Mescal and AppleID shims.
+        // storekitd, itunescloudd, and Stocks get both Mescal and AppleID shims.
         for path in [
             b"/System/Library/Frameworks/StoreKit.framework/Support/storekitd".as_slice(),
             b"/System/Library/PrivateFrameworks/iTunesCloud.framework/Support/itunescloudd",
-            b"/Applications/Music.app/Music",
             b"/Applications/Stocks.app/Stocks",
         ] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 2);

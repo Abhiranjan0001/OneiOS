@@ -1,183 +1,121 @@
-# OneiOS Companion App (`org.oneios.ControlCenter`)
+# OneiOS companion app
 
-Native Swift 6 / SwiftUI system companion application for iOS 26/27 hosted under OneiOS on Galaxy S24/S25/S26 Ultra (`arm64e`, installed at `/Applications/OneiOS.app`).
+<a id="oneios-companion-app-orgoneioscontrolcenter"></a>
 
-The Linux iKernel guest build uses the companion in `LinuxUIKit/main.m`. Its Island preview follows
-the sliders immediately and writes geometry to SpringBoard at most every 125 ms during a drag,
-then saves the final value on release. The preview uses a 480 pt reference screen and respects
-Expand for Live Activities in both Punch Dot and Off. The UIKit app signals the
-[SpringBoard tweak](../ultra-island/README.md) over a local datagram socket and via Darwin notification.
-Use the OneOS Android app to send a diagnostic bundle or share opted-in session history.
+The native V54 kit ships the arm64e [UIKit app](LinuxUIKit/main.m) as
+`/Applications/OneiOS.app` (`org.oneios.ControlCenter`). The [SwiftUI project](OneiOS/)
+is a separate Xcode build. Features and control paths differ.
 
-In the UIKit companion, open **Logs** during an active iOS session. **Runtime**
-shows the latest host lines and skips stale backlog during busy boots. **iOS errors**
-shows up to 256 recent errors and faults from the local log archive, in UTC.
-If iOS denies access to the archive, the runtime view remains available.
-Pause updates to inspect a line or search within the selected source.
-Copy and Share use only entries matching the current filters.
+<a id="project-layout"></a>
 
-The native release kit includes this UIKit build. The matching phone tool installs
-it during V54 preparation and restores the two icon filenames declared in the
-app's Info.plist. A first installation updates compatible saved Home Screen
-layouts. Later updates preserve the user's icon placement. The [runtime package
-checks](../../docs/releases.md) cover the executable, plist and both icons.
-The packaged runtime launches the companion from the release kit.
+## Build and check the packaged app
 
-The Linux build uses the UIScene lifecycle. `UIApplicationSceneManifest` declares
-`Default Configuration` for `UIWindowSceneSessionRoleApplication`. In `LinuxUIKit/main.m`,
-`OneiOSSceneDelegate` creates the window when the scene connects. This addresses the launch
-failure reported in `____UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`.
-The app built and signed on Linux with `oneios-tool build ikernel guest --guest-parts oneios-app`.
-The Linux UIKit companion runs on SM-S948B with iOS 27.2.1 and includes the S Pen side-button mapping UI and Privacy Display switches ([docs/s26.md](../../docs/s26.md)).
-
-Both guest app builds use the mint numeral mark on a dark background. The Linux build renders
-opaque 120 and 180 px icons in `build_ikernel_guest.rs`. The Xcode asset catalog holds the
-1024 px rendering of the same mark and lets iOS derive its appearance variants.
-
-## Apps on native iOS
-
-Build with `oneios-tool build ikernel guest --guest-parts oneios-app,installer`.
-The shipping UIKit app shows **Apps** only in an enabled [jailbreak session](../../docs/jailbreak.md)
-with the matching installer. Choose an IPA from Files or an HTTPS URL, confirm the import and
-open the registered user app from the searchable list. Delete it from the Home Screen.
-The list records successful imports from this tab. Existing standalone installer records are separate.
-The tab adapts [Elijah's work](https://github.com/akshaynexus/OneiOS/pull/632) and retains the
-[TrollStore license](LinuxUIKit/LICENSE.TrollStore). The private inbox and receipt protocol is
-documented in [userland](../../docs/userland.md#install-user-apps).
-
-Run the import tests from the project root after cross-compiling the companion.
+With the [native guest toolchain](../../docs/build/ikernel.md), run these commands from
+the repo root. Include `installer` only when building both parts of the Apps feature.
 
 ```sh
+oneios-tool build ikernel guest --guest-parts oneios-app,installer
 cc -std=c11 -Wall -Wextra -Werror userland/OneiOSApp/tests/import_test.c -lz -o out/oneios-import-test
 out/oneios-import-test out/ikernel/guest/Applications/OneiOS.app/OneiOS
 ```
 
+The host test checks ZIP, Mach-O, FIFO publication and receipts. The [package](../../docs/releases.md)
+also needs [Info.plist](LinuxUIKit/Info.plist) and opaque 120 and 180 px icons. V54 preparation
+restores both icon files. Only first install updates compatible saved Home Screen layouts.
+
+For `____UIApplicationEvaluateRuntimeIssueForNoSceneLifecycleAdoption`, check
+`UIApplicationSceneManifest`, `Default Configuration` for `UIWindowSceneSessionRoleApplication`
+and window creation in `OneiOSSceneDelegate`. See [icon checks](../../docs/build/diagnostics.md#native-companion-icon)
+for a missing Home Screen icon.
+
+## Apps on native iOS
+
+[Installation and receipt protocol](../../docs/guest-apps.md#install-user-apps) covers the
+session gate and import steps. The searchable list records only successful imports here.
+Standalone installer history remains separate. [Elijah's contribution](https://github.com/akshaynexus/OneiOS/pull/632)
+adapts [TrollStore](https://github.com/opa334/TrollStore/tree/88424f683b2a08f34a3f88985f790f97d84ce1df)
+by Lars Fröder. Retain the [MIT notice](LinuxUIKit/LICENSE.TrollStore) with copies.
+
 ## Features
 
-- **Liquid Glass UI**: Uses native Apple iOS 26/27 Liquid Glass APIs (`GlassEffectContainer`, `.glassEffect(...)`, `.glassEffectID(...)`) guarded by `#if compiler(>=6.2)` and `#available(iOS 26.0, *)`, with an adaptive `.ultraThinMaterial` fallback so the project compiles on both Xcode 26/27 SDKs and older SDKs.
-- **Overview Dashboard**:
-  - Live FPS ring, inline sparkline, and VRR (`1-120 Hz`) readout.
-  - SoC, Case, and Battery temperature cards with color-coded thermal state (`Nominal`, `Fair`, `Serious`, `Critical`).
-  - Per-cluster CPU utilization and clocks (`Little cpu0-1`, `Mid cpu2-4`, `Big cpu5-6`, `Prime cpu7`), GPU clock (MHz) and busy %, RAM usage, and swap-out rate (`0 KiB/s`).
-  - Hardware bridge status pills: Wi-Fi, Bluetooth, Camera, Audio, GNSS/GPS, Cellular, Brightness/ALS, Haptics, and DT2W/AOD.
-  - Subsystem Tools & Reporting card:
-    - The packaged UIKit app supports [Import Saved Wi-Fi](../../docs/userland.md#import-a-saved-wi-fi-network). Select a saved Android network, enter its password if protected and confirm the iOS save. The SwiftUI project uses the older request without a selection UI.
-    - **Send Attested Tracker Report** sheet launcher.
-  - Return to Android (One UI) action card with confirmation alert, communicating over `/private/var/run/oneios/control.sock` with atomic fallback to `/private/var/run/oneios/return.request`.
-  - **Privacy Display (Galaxy S26 Ultra)** switches in the Linux UIKit companion's Overview: **Privacy Display** controls the panel mode and **Maximum Privacy** selects level 1 (maximum) versus level 0 (normal), reading live state from `telemetry.json` and atomically writing `privacy_display.request`; the host writes `/sys/class/lcd/panel/screen_mode` and replies with `privacy_display.response.json`. Both switches remain disabled until the matching reply, a write error or a five-second timeout. The Display footer reports errors. A request still waiting on disk is preserved.
-  - **Touch Rotation** in the Linux UIKit companion's Overview ("Touch & S Pen"): pick 0, 90, 180 or 270 degrees for a phone whose touchscreen is turned against its panel (issue #520, Galaxy Z Fold report 92). The app reads `touch_rotate` from `telemetry.json` and writes `touch_rotate.request`; the host turns touch at once and saves `touch-rotate=N` for the next session (`touch_rotate.response.json`). Linux UIKit build only; the SwiftUI project has no such row yet.
-  - **S Pen side button** action in the Linux UIKit companion's Overview: choose Off, Action Button, Play/Pause, Next Track, Previous Track, Volume Up, Volume Down, or Mute/Unmute. The app reads `pen_button` from `telemetry.json` and writes `pen_button.request`; the host maps a side-button press (`BTN_STYLUS`) to the corresponding HID button event and confirms with `pen_button.response.json`. Action Button follows the physical press-and-hold (key down on press, key up on release); media and volume actions trigger on press, and Mute/Unmute toggles the host speaker gain. The mapping is session-scoped and starts at `none`; the row is unavailable until the host reports an active S Pen reader.
-- **Unified iOS + Android Tracker Report & Attestation (`ReportSheetView.swift` & `TrackerReportService.swift`)**:
-  - Accessible from both Overview and Logs & Debug.
-  - Wire parity with Android OneOS `OneiosTrackerReport.kt` (`https://hackios.appaiproxy.com`): `POST /api/reports/challenge`, host attestation exchange via `control.sock` (`{"action":"attest",...}`) or `/private/var/run/oneios/attest.request` -> `/private/var/run/oneios/attest.response.json`, `POST /api/reports` with exact JSON keys and field length clipping (`2000` / `120`), and `GET /api/reports/{id}` status tracking with up to 12 persisted Report IDs in `UserDefaults`.
-  - Interactive What Works / What's Broken subsystem chips (13 subsystems) auto-populated from live `TelemetryStore.snapshot.bridges`, live FPS/temperature/clock/swap/engine summary card, optional notes, and a **Copy Report JSON** standalone fallback.
-- **Thermals & Charts (Swift Charts)**:
-  - Rolling 120-sample `LineMark` / `AreaMark` charts for Temperature History (with `43 C`, `46 C`, and `49 C` `RuleMark` thresholds), Frame Rate vs KGSL GPU Clock, and CPU Cluster & Memory/Swap.
-  - Pause/Resume sampling, Copy Snapshot to clipboard, and `ShareLink` export.
-- **Dynamic Island & Display (Samsung Ultra)**:
-  - Live interactive punch-hole alignment preview directly above the geometry sliders, with a Live Activity expansion toggle.
-  - Mode selector (`Punch Dot`, `Off`, `Standard`), Top Offset (`-11.0 pt` to `-4.3 pt` from an 11 pt reference), Compact Scale (`0.30x` to `1.00x`), and Samsung Ultra default reset. Moving the pill up extends its height enough to keep the lens covered.
-  - Persists to `/private/var/mobile/Library/Preferences/com.oneios.island.plist` and posts Darwin notification `org.oneios.island.changed` for live SpringBoard reload.
-  - Status readouts for 120 Hz VRR (LTPO), Always-On Display (AOD), and Double-Tap to Wake (DT2W).
-- **Logs & Debug**:
-  - Live tail merging `/private/var/oneios/run/telemetry.json` (`recentLogs`) and `/private/var/oneios/run/recent.log`.
-  - Search bar, category filter chips (`All`, `Thermal`, `Display`, `Wi-Fi`, `BT`, `Camera`, `Cellular`, `GPS`), auto-scroll toggle, copy-to-clipboard, and quick **Report** sheet button.
-- **Tracker Reports**:
-  - Review the destination and shared fields before sending a report. AirDrop, Dynamic Island and Touch/S Pen start as Untested for manual verification.
-  - Sends notes, selected settings and a live snapshot. In OneOS, diagnostic bundles and opt-in performance history have separate sharing controls.
-- **Standalone Fallback**:
-  - When `/private/var/oneios/run/telemetry.json` is absent, automatically falls back to live Mach `host_statistics64` (CPU and RAM), `ProcessInfo.processInfo.thermalState`, `UIDevice.current.batteryLevel`, and `CADisplayLink` measured FPS.
-
-## Project Layout
-
-```
-userland/OneiOSApp/
-├── OneiOS.xcodeproj/
-│   ├── project.pbxproj
-│   └── xcshareddata/xcschemes/OneiOS.xcscheme
-└── OneiOS/
-    ├── Info.plist
-    ├── entitlements.plist
-    ├── Assets.xcassets/
-    ├── App/
-    │   ├── OneiOSApp.swift
-    │   └── ContentView.swift
-    ├── Models/
-    │   ├── TelemetryModel.swift
-    │   ├── IslandSettings.swift
-    │   └── ControlProtocol.swift
-    ├── Services/
-    │   ├── LocalDeviceSampler.swift
-    │   ├── TelemetryStore.swift
-    │   └── TrackerReportService.swift
-    ├── Theme/
-    │   └── LiquidGlassKit.swift
-    └── Views/
-        ├── OverviewView.swift
-        ├── ThermalsChartsView.swift
-        ├── DynamicIslandView.swift
-        ├── LogsDebugView.swift
-        └── ReportSheetView.swift
-```
-
-## Building on macOS (Xcode 26 / 27)
-
-```sh
-cd userland/OneiOSApp
-xcodebuild \
-  -project OneiOS.xcodeproj \
-  -scheme OneiOS \
-  -configuration Release \
-  -sdk iphoneos \
-  -destination 'generic/platform=iOS' \
-  ARCHS=arm64e \
-  CODE_SIGNING_ALLOWED=NO \
-  CODE_SIGNING_REQUIRED=NO \
-  CODE_SIGN_IDENTITY="" \
-  CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" \
-  clean build
-```
-
-Sign ad-hoc with the system-app entitlements before staging into `/Applications/OneiOS.app`:
-
-```sh
-# Using ldid (recommended for OneiOS system apps)
-ldid -SOneiOS/entitlements.plist build/Release-iphoneos/OneiOS.app/OneiOS
-
-# Or using Apple codesign on macOS
-codesign --force --sign - \
-  --entitlements OneiOS/entitlements.plist \
-  --identifier org.oneios.ControlCenter \
-  build/Release-iphoneos/OneiOS.app
-```
+- **Logs** shows recent runtime lines and up to 256 iOS errors and faults in UTC. Runtime
+  skips stale backlog and remains available if archive access fails. Pause or search
+  before copying or sharing. Only filtered entries are exported.
+- **Overview** includes [saved Wi-Fi import](../../docs/guest-platform.md#import-a-saved-wi-fi-network),
+  touch rotation, S Pen and model-specific display controls. [SM-S948B on 24B156](../../docs/s26.md)
+  ran the UIKit build with S Pen and Privacy Display.
+- [Island controls](../ultra-island/README.md#preferences) use a 480 pt reference preview.
+  Use the Android app for diagnostic bundles and opt-in session history.
 
 ## Shared IPC & Preference Paths
 
-| Path | Direction | Purpose |
-|---|---|---|
-| `/private/var/oneios/run/telemetry.json` | Host -> App | Version 1 JSON telemetry snapshot written atomically by `control_link.rs`. |
-| `/private/var/oneios/run/recent.log` | Host -> App | Recent UTF-8 host/guest diagnostic log tail. |
-| `/private/var/run/oneios/control.sock` | App -> Host | `AF_UNIX` `SOCK_STREAM` newline-delimited JSON control socket (`return_to_android`, `attest`, `import_wifi`). |
-| `/private/var/run/oneios/return.request` | App -> Host | Atomic plain-text fallback trigger watched by the One UI return watcher. |
-| `/private/var/run/oneios/attest.request` | App -> Host | Atomic JSON fallback request for `oneios-tool` tracker challenge PoW attestation. |
-| `/private/var/run/oneios/attest.response.json` | Host -> App | JSON attestation response (`{ metrics, attestation, fingerprint }`) paired with `attest.request`. |
-| `/private/var/oneios/run/import_wifi.request` | App -> Host | Atomic UIKit request with `action` set to `import_wifi` and a fresh `request_id`. |
-| `/private/var/oneios/run/import_wifi.response.json` | Host -> App | Matching ID, status and network choices. No passwords. |
-| `/private/var/oneios/run/privacy_display.request` | App -> Host | Atomic JSON request (`action: privacy_display`, optional `enable: true/false`, optional `level: 0/1`, optional `request_id` string) for the S26 Ultra panel privacy mode and level. |
-| `/private/var/oneios/run/privacy_display.response.json` | Host -> App | Result of the last privacy request (`ok`, `enabled`, `mode`, `level`, `message`). Echoes the supplied `request_id` on success or rejection. |
-| `/private/var/oneios/run/pen_button.request` | App -> Host | Atomic JSON request (`action: pen_button`, `mapping`: `none`, `action_button`, `media_play_pause`, `media_next`, `media_previous`, `volume_up`, `volume_down`, or `mute`, optional `request_id` string) for the S Pen side-button action. |
-| `/private/var/oneios/run/pen_button.response.json` | Host -> App | Result of the last S Pen button request (`ok`, `mapping`, `message`). Echoes the supplied `request_id` on success or rejection. |
-| `/private/var/oneios/run/touch_rotate.request` | App -> Host | Atomic JSON request (`action: touch_rotate`, `degrees`: 0, 90, 180 or 270, optional `request_id` string) for the iOS touch angle (issue #520). |
-| `/private/var/oneios/run/touch_rotate.response.json` | Host -> App | Result of the last touch rotation request (`ok`, `degrees`, `saved`, `message`). Echoes the supplied `request_id`. |
-| `/private/var/mobile/Library/Preferences/com.oneios.island.plist` | App -> SpringBoard | XML plist storing Dynamic Island mode and geometry; triggers `notify_post("org.oneios.island.changed")`. |
+[Native host control](../../runtime/xnuhost/src/ikernel_host/control_link.rs) uses
+`/private/var/oneios/run`. It publishes `telemetry.json` (version 1) and `recent.log`
+(128 lines, 512 bytes per line) atomically. UIKit also recognizes `/private/var/run/oneios`
+as a fallback. For each JSON action, write `ACTION.request` atomically and read
+`ACTION.response.json`. Match the echoed `request_id` and check `ok` and `message`.
 
-## Liquid Glass & SDK Compatibility
+| Action | Request | Result and limits |
+| --- | --- | --- |
+| `import_wifi` | Fresh `request_id`, 1–64 bytes | `networks` lists eligible networks without passwords. |
+| `privacy_display` | `enable` (boolean), `level` (0 normal, 1 maximum) or both | S26 Ultra only. Returns `enabled`, `mode` and `level` from `/sys/class/lcd/panel/screen_mode`. |
+| `touch_rotate` | `degrees` of 0, 90, 180 or 270 | Applies immediately. Check `saved` before assuming `touch-rotate=N` persists ([#520](https://github.com/akshaynexus/OneiOS/issues/520)). |
+| `pen_button` | `mapping` from the list below | Session only, starts at `none`. Requires an active S Pen reader. Returns `mapping`. |
 
-- `IPHONEOS_DEPLOYMENT_TARGET` is `26.0` (builds cleanly on Xcode 26 and Xcode 27 / iOS 27.1+ SDKs).
-- `Info.plist` intentionally omits `UIDesignRequiresCompatibility` so automatic system-wide Liquid Glass is enabled on iOS 26/27+.
+The last three actions accept optional IDs. Privacy switches wait for the matching response,
+a write failure or five seconds. A pending file survives timeout. For `BTN_STYLUS`,
+`action_button` follows press and release. `media_play_pause`, `media_next`, `media_previous`,
+`volume_up` and `volume_down` trigger on press. `mute` toggles host speaker gain.
 
-## Build status
+UIKit attempts `return_to_android` over `control.sock` and also writes the plain-text
+`return.request` marker. Verify the return to One UI independently. The native host watches
+files. The [Swift client](OneiOS/Models/ControlProtocol.swift) targets `/private/var/run/oneios`
+for newline-delimited JSON over an AF_UNIX stream with file fallbacks for return, `attest`
+and the older Wi-Fi request. It lacks UIKit's network selection flow.
 
-- Linux Swift 6 build (`swiftc 6.4.3`, `-swift-version 6`): all 14 Swift files parse cleanly; unit and structural coverage includes `OneiOSTrackerReport`, `OneiOSControlClient`, `project.pbxproj`, `Info.plist`, `entitlements.plist` and emoji-free source.
-- macOS Xcode 26/27 `xcodebuild` build configuration.
-- SM-S948B on iOS 27.2.1 (24B156): the Linux UIKit companion provides S Pen side-button mappings, hover behavior and Privacy Display switches ([docs/s26.md](../../docs/s26.md)).
+<a id="liquid-glass--sdk-compatibility"></a>
+<a id="build-status"></a>
+
+## Building on macOS (Xcode 26 / 27)
+
+For the SwiftUI variant, use Xcode with an iOS SDK, then sign the local bundle with
+[system-app entitlements](OneiOS/entitlements.plist).
+
+```sh
+cd userland/OneiOSApp
+xcodebuild -project OneiOS.xcodeproj -scheme OneiOS -configuration Release \
+  -sdk iphoneos -destination 'generic/platform=iOS' ARCHS=arm64e \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+  CONFIGURATION_BUILD_DIR="$PWD/build/Release-iphoneos" build
+codesign --force --sign - --entitlements OneiOS/entitlements.plist \
+  --identifier org.oneios.ControlCenter build/Release-iphoneos/OneiOS.app
+```
+
+The target is iOS 26.0. [Liquid Glass](OneiOS/Theme/LiquidGlassKit.swift) checks Swift 6.2
+and iOS 26 with an `ultraThinMaterial` fallback. The asset catalog supplies a 1024 px icon.
+[Earlier host checks and alternative signing](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/userland/OneiOSApp/README.md#building-on-macos-xcode-26--27)
+cover Swift parsing and project structure, not a device launch.
+
+### SwiftUI Island preferences
+
+The [preview sliders](OneiOS/Views/DynamicIslandView.swift) offer offsets from
+−11 to −4.3 pt in 0.1 pt steps and compact scales from 0.30 to 1.00 in 0.05 steps.
+The [settings writer](OneiOS/Models/IslandSettings.swift) preserves unknown keys and
+replaces `com.oneios.island.plist` atomically. Only a successful plist write triggers
+the SpringBoard socket and `org.oneios.island.changed` notification. A failed save
+outside preview can fall back to the `com.oneios.island` defaults suite. A local save
+alone does not confirm a [live layout change](../ultra-island/README.md#preferences).
+
+### SwiftUI telemetry and reports
+
+The dashboard shows FPS, VRR, temperatures, CPU clusters, GPU, RAM, swap and bridge state.
+Charts retain 120 samples with 43, 46 and 49 °C guides. Without telemetry the
+[local sampler](OneiOS/Services/LocalDeviceSampler.swift) uses Mach CPU/RAM statistics,
+ProcessInfo thermal state, battery level and CADisplayLink. Logs merge `recentLogs` and `recent.log`.
+
+Review the destination, notes, settings and live snapshot before sharing. AirDrop,
+Dynamic Island and Touch/S Pen start untested among 13 categories. The
+[tracker client](OneiOS/Services/TrackerReportService.swift) requests `POST /api/reports/challenge`
+from [iOSOnAnd](https://hackios.appaiproxy.com), obtains `metrics`, `attestation` and
+`fingerprint` from the host and submits `POST /api/reports` (text limit 2,000, field limit 120).
+It saves up to 12 IDs for `GET /api/reports/{id}`. Without host attestation, copy the draft JSON locally.

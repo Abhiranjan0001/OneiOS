@@ -1,0 +1,222 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Fri, 1 Jan 2027 14:17:00 +0530
+Subject: [PATCH] Android: trim excess idle allocations during continuous activity
+
+GPU allocations in the Android pool compete with the guest and the host
+return reserve. A busy display can prevent the quiet pass between
+workloads, while the ordinary 1,024-event deadline can leave large idle
+allocations in place for seconds after a pressure notification.
+
+Keep the existing quiet, memory-pressure, retirement and reuse checks.
+On Android, when a class has more than 64 MiB idle beyond its reserved
+unit, let the oldest non-reserved allocation become eligible after
+three seconds, including a single oversized long allocation. Preserve
+the earlier event deadline and recheck current occupancy after the wait.
+
+diff --git a/crates/metal2vulkan-runtime/README.md b/crates/metal2vulkan-runtime/README.md
+index 87bda7da2f0eed9528a864a737990e26849c8345..ff6b7b71c58391d4bbe6477ea3b90bf13320d73d 100644
+--- a/crates/metal2vulkan-runtime/README.md
++++ b/crates/metal2vulkan-runtime/README.md
+@@ -583,13 +583,16 @@ in its memory.
+   bytes are then a free range of its allocation at once, as written. A later take that lands
+   there has a new number.
+   An allocation that holds no block anyone holds is idle. Its idle time starts when its last block
+-  comes back, and only a take that lands in it again ends it. The idle rule is one on every
+-  device: the block-maker thread frees an allocation once it has been idle for both 250 ms and
++  comes back, and only a take that lands in it again ends it. By default, the block-maker
++  thread frees an allocation once it has been idle for both 250 ms and
+   1,024 of the device's events, the events being the program's takes of blocks, its copies' spans
+   of the staging regions and its command buffers committed (one per `commit`). Both bounds must
+   pass, so the rule frees nothing sooner than 250 ms alone would, and a program that takes a
+   length again within 1,024 events keeps its allocation however slowly the device runs each
+-  frame. Once the device is quiet, with no command buffer in flight and no event for a second,
++  frame. On Android each class can keep 64 MiB of idle allocations past its reserve under that
++  rule. While over budget, the oldest idle allocations outside the reserve also become eligible
++  after three seconds, even with fewer events. The same checks for outstanding work and reuse
++  still apply. Once the device is quiet, with no command buffer in flight and no event for a second,
+   the thread frees everything idle at once, the staging regions past the first, the ring's idle
+   blocks past the first, the idle preprocess regions and the idle recorders' command buffers over
+   their bound (above) included, and makes nothing ahead of need
+@@ -645,7 +648,8 @@ in its memory.
+   for itself, is never the reserve. Idle long allocations of a class hold at most 256 MiB while the
+   device is in use: past it the block-maker thread frees the oldest of them once the work
+   committed before it went idle retired, whatever its age, one a pass, and never the newest, so a
+-  program that takes one long length again each frame keeps it (`IdleFrees::over_bound`).
++  program that takes one long length again each frame keeps it within the above idle rule.
++  `IdleFrees::over_bound` counts both long-bound and Android spare-budget frees.
+   `Metrics::allocations_freed` counts the frees,
+   `Metrics::idle_frees_by_age` their idle times and `Metrics::idle_frees_by_cause` why each went
+   (passed over, quiet, short of memory, a spilled allocation that emptied, or over the long
+diff --git a/crates/metal2vulkan-runtime/src/counters.rs b/crates/metal2vulkan-runtime/src/counters.rs
+index 2bd3014358bcf96e270812a8cb2873a07baf0608..f7565d5af731c034350886b95c1181e209e42b7d 100644
+--- a/crates/metal2vulkan-runtime/src/counters.rs
++++ b/crates/metal2vulkan-runtime/src/counters.rs
+@@ -5719,7 +5719,8 @@ pub struct IdleFrees {
+     pub spilled: u64,
+     /// A long allocation, made for a take longer than 16 MiB, freed whatever its age, once the
+     /// work committed before it went idle retired, while its class's idle long allocations held
+-    /// more than 256 MiB: the oldest of them, never the newest.
++    /// more than 256 MiB: the oldest of them, never the newest. On Android this also counts
++    /// allocations idle for three seconds above a class's 64 MiB spare budget beyond its reserve.
+     pub over_bound: u64,
+ }
+
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 9320537e9c4ea2f56e0606defab1d6580b142dea..7056ce1da30b55a27e2493b264b68442dbd2a0e1 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -108,10 +108,19 @@ pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
+ /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
+ /// oldest of them but the newest, whatever its age, once the work committed before it went idle
+ /// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
+-/// program that takes one long length again each frame keeps it whatever its length. 256 MiB,
+-/// sixteen units.
++/// program that takes one long length again each frame keeps it whatever its length (subject to
++/// the Android idle budget below). 256 MiB, sixteen units.
+ pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
+
++/// On Android the GPU and the guest draw from the same physical RAM. A busy display can prevent
++/// a quiet pass while too few takes and commits arrive to age out a previous workload's pool.
++/// Give each class four spare units beyond its reserve. Only the excess can age out on time alone.
++const ANDROID_SPARE_BYTES: u64 = 4 * ALLOCATION_LEN;
++
++/// Preserve reuse across a rotation of eight slow frames (eight times 300 ms), while bounding
++/// how long even a single large, exact-length allocation can sit unused between workloads.
++const ANDROID_SPARE_NANOS: u64 = 3 * QUIET_NANOS;
++
+ /// How soon the block-maker thread reads again a sparse bind that an imported block given back
+ /// waits for ([`bound`]), or the submission that settles an import of host memory given back
+ /// ([`crate::settle`]): either completes with no retirement round to wake the thread where no
+@@ -1416,8 +1425,7 @@ pub(crate) enum Cause {
+     /// A spilled allocation emptied, freed at once so the next allocation tries device-local
+     /// memory again.
+     Spilled,
+-    /// The class's idle long allocations held more than [`IDLE_LONG_BYTES`]: the oldest of them
+-    /// but the newest, whatever its age.
++    /// The class exceeded its long allocation bound or, on Android, its aged idle budget.
+     OverBound,
+ }
+
+@@ -2712,7 +2720,7 @@ impl Pool {
+     /// For the instruction budget's tests: `count` idle unit allocations of `class`, of
+     /// [`ALLOCATION_LEN`] each, made up of handles no Vulkan call is given: a pool that holds them
+     /// is never given a device, and its takes land in them ([`land_for_test`](Self::land_for_test)).
+-    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
++    #[cfg(test)]
+     pub(crate) fn stock_for_test(&self, class: MemoryClass, count: u64) {
+         use ash::vk::Handle;
+         let mut state = self.lock();
+@@ -2914,11 +2922,23 @@ impl Pool {
+     /// ([`idle_due`]), whatever its age for a call short of memory, and with the class's reserve
+     /// weighed too once the device is quiet and the class holds no block.
+     fn rule(&self, state: &State, class: MemoryClass, pass: Pass) -> Rule {
++        let limit = if cfg!(target_os = "android") {
++            ANDROID_SPARE_BYTES
++        } else {
++            u64::MAX
++        };
++        Self::rule_with_limit(state, class, pass, limit)
++    }
++
++    /// Recheck the current idle bytes and reserve on both sides of the retirement wait. A take
++    /// can bring a class under its limit even if the allocation selected here was untouched.
++    fn rule_with_limit(state: &State, class: MemoryClass, pass: Pass, limit: u64) -> Rule {
+         let allocations = &state.allocations[class.index()];
+         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
+             return Rule::Free(retiring.memory, Cause::Spilled);
+         }
+-        let Some((since, memory)) = state.aging(class, pass).0 else {
++        let (oldest, reserve) = state.aging(class, pass);
++        let Some((since, memory)) = oldest else {
+             return Rule::Keep;
+         };
+         match pass {
+@@ -2927,6 +2947,17 @@ impl Pool {
+             Pass::At(now) => match (state.over_bound(class), idle_due(since, now)) {
+                 (Some(long), _) => Rule::Free(long, Cause::OverBound),
+                 (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
++                (None, due @ Due::After(_))
++                    if state.shares[class.index()].idle.saturating_sub(reserve) > limit =>
++                {
++                    let deadline = since.at.saturating_add(ANDROID_SPARE_NANOS);
++                    if now.at >= deadline {
++                        Rule::Free(memory, Cause::OverBound)
++                    } else {
++                        // The usual event deadline can still come first. No new timer thread.
++                        Rule::KeepUntil(Wake::of(due).min(Wake::of(Due::At(deadline))))
++                    }
++                }
+                 (None, due) => Rule::KeepUntil(Wake::of(due)),
+             },
+         }
+@@ -5762,6 +5793,69 @@ pub(crate) fn free_all(core: &mut Core) {
+ #[path = "tests/retirement.rs"]
+ mod retirement_tests;
+
++#[test]
++fn android_ages_only_excess_idle_bytes_and_rechecks_after_reuse() {
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    let class = MemoryClass::Private;
++    // One reserved unit, four spare, one excess. No Vulkan handles reach a driver.
++    pool.stock_for_test(class, 6);
++    let mut state = pool.lock();
++    let (since, first) = state.aging(class, Pass::Short).0.expect("oldest");
++    let deadline = since.at + ANDROID_SPARE_NANOS;
++    let at = |at, events| Pass::At(Stamp { at, events });
++    let check =
++        |state: &State, pass| Pool::rule_with_limit(state, class, pass, ANDROID_SPARE_BYTES);
++    assert!(matches!(
++        check(&state, at(deadline - 1, 0)),
++        Rule::KeepUntil(Wake { at: Some(t), events: Some(IDLE_EVENTS) }) if t == deadline
++    ));
++    assert!(matches!(
++        check(&state, at(deadline - 1, IDLE_EVENTS)),
++        Rule::Free(_, Cause::PassedOver)
++    ));
++    let now = at(deadline, 0);
++    assert!(matches!(check(&state, now), Rule::Free(m, Cause::OverBound) if m == first));
++    assert!(matches!(
++        Pool::rule_with_limit(&state, class, now, u64::MAX),
++        Rule::KeepUntil(Wake { at: None, .. })
++    ));
++    // A different allocation became live while idle_step checked the first one's wait.
++    let second = &state.allocations[class.index()][1];
++    let address = second.address;
++    assert!(state
++        .take_at(class, address, ALLOCATION_LEN, 0, ALLOCATION_LEN)
++        .is_some());
++    assert_eq!(state.aging(class, now).0, Some((since, first)));
++    assert!(matches!(
++        check(&state, now),
++        Rule::KeepUntil(Wake { at: None, .. })
++    ));
++    assert!(matches!(
++        check(&state, Pass::Short),
++        Rule::Free(_, Cause::Short)
++    ));
++}
++
++#[test]
++fn android_ages_a_single_oversized_idle_allocation() {
++    let pool = Pool::new(None, Counters::new(), 1, 16);
++    let class = MemoryClass::Shared;
++    pool.stock_for_test(class, 1);
++    let mut state = pool.lock();
++    let first = state.allocations[class.index()][0].memory;
++    let mut long = state.take_out(class, first).expect("one unit");
++    long.len = 548 << 20;
++    long.free = Ranges::new(long.len);
++    let at = long.idle_since.at + ANDROID_SPARE_NANOS;
++    state.push(long);
++    let now = Pass::At(Stamp { at, events: 0 });
++    assert_eq!(state.over_bound(class), None);
++    assert!(matches!(
++        Pool::rule_with_limit(&state, class, now, ANDROID_SPARE_BYTES),
++        Rule::Free(m, Cause::OverBound) if m == first
++    ));
++}
++
+ #[test]
+ fn pressure_requests_skip_busy_pending_and_stopped_pools() {
+     // No block-maker thread here. A request must return without an answer.

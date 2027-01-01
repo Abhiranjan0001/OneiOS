@@ -4557,9 +4557,24 @@ impl ThreadPort {
         self.ensure(false)
     }
 
-    fn ensure(self, copy: bool) -> Self {
+    /// Clear the completed work item's voucher and restore its local thread right
+    /// under one IPC hold. Never follow a recycled name to somebody else's object.
+    pub fn restore_after_work(self) -> Self {
         let _h = IpcHold::new();
         let id = self.owned_id();
+        if id != 0 {
+            adopt_voucher(id, 0);
+        }
+        self.ensure_locked(id, false)
+    }
+
+    fn ensure(self, copy: bool) -> Self {
+        let _h = IpcHold::new();
+        self.ensure_locked(self.owned_id(), copy)
+    }
+
+    // The caller holds IpcHold, and id came from owned_id under this same hold.
+    fn ensure_locked(self, id: u32, copy: bool) -> Self {
         if id == 0 {
             let fresh = new_kobject(Kobj::kThread, 0);
             let name = insert_new_kobject(fresh, Kobj::kThread);
@@ -7941,6 +7956,43 @@ mod tests {
         assert_eq!(port_deallocate(returned), 0);
         restored.terminate(restored.name);
         assert_eq!(port_get_refs(cur_task(), returned, 4, &mut refs), 15);
+    }
+
+    #[test]
+    fn work_return_clears_only_the_owner_voucher_even_after_name_reuse() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let worker = ThreadPort::create();
+        let old = kobject_port(Kobj::kVoucher, 1001);
+        let old_key = object_key(old);
+        assert_eq!(thread_set_voucher_by_key(worker.key, old), 0);
+        assert_eq!(port_deallocate(old), 0);
+        assert_eq!(port_deallocate(worker.name), 0);
+        {
+            let _h = IpcHold::new();
+            force_name_wrap(cur_task(), worker.name);
+        }
+        let other = ThreadPort::create();
+        assert_eq!(other.name, worker.name);
+        let fresh = kobject_port(Kobj::kVoucher, 1002);
+        assert_eq!(thread_set_voucher_by_key(other.key, fresh), 0);
+        assert_eq!(port_deallocate(fresh), 0);
+        let restored = worker.restore_after_work();
+        assert_eq!(restored.key, worker.key);
+        assert_ne!(restored.name, other.name);
+        assert_eq!(thread_get_voucher(restored.name), Ok(0));
+        assert_eq!(thread_voucher_persona_by_key(other.key), Some(1002));
+        {
+            let _h = IpcHold::new();
+            assert_eq!(port_for_key(old_key), 0);
+        }
+        assert_eq!(restored.restore_after_work(), restored);
+        let mut refs = 0;
+        assert_eq!(port_get_refs(current_task(), restored.name, 0, &mut refs), 0);
+        assert_eq!(refs, 1);
+        restored.terminate(restored.name);
+        other.terminate(other.name);
     }
 
     #[test]

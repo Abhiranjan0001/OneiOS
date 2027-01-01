@@ -1,198 +1,151 @@
 # Firmware preparation port
 
-## Wi-Fi service removal
+[oneios-fwprep](../../tools/oneios-tool/crates/oneios-fwprep/src/lib.rs)
+ports iDroid `tools/fwprep` at `1a7bdada` (GPL-3.0-or-later).
+`oneios-tool build ikernel fwprep` builds `host/fwprep` and Android
+`bin/fwprep`. `--fwprep-ref` selects the Go comparison build.
+The hidden `oneios-tool fwprep` command calls the Rust library directly.
 
-Following [iDroid #4702](https://github.com/tiann/iDroid/commit/ccd79e434c43a9056b8d097ca1eae6444a806856),
-`fwprep wifi -root DIR -remove` clears the global `dev.idroid.en0` entry, its links
-and all its IPv4 service order entries, including duplicates in inactive network
-locations. This also repairs dangling links after a previous removal. Registration
-still targets only the current location. An invalid current location leaves the
-file untouched. The command does not edit the guest's known networks.
+For offline edits, `DIR` means a stopped, backed-up guest root. Run only
+the operation required. Restore the matching backup if verification fails.
+Keep Apple files and private fixtures out of Git and release packages.
 
-Run `cargo test --locked -p oneios-fwprep --lib -- wifi::tests` in `tools/oneios-tool`
-to check removal, repeated runs, malformed locations and preservation of VPN and proxy settings.
+## Module map
+
+| Go source or API | Rust module and contract |
+|---|---|
+| `main.go`, flag and plist helpers | `lib.rs` exposes `USAGE`, `dispatch`, `run` and `main_args` (success 0, runtime error 1, usage 2). `flags.rs` provides `FlagSet`, `plistx.rs` handles binary/XML, `util.rs` supplies `Error`, `Result`, `TICK_INTERVAL` and atomic I/O. |
+| `io.ReaderAt`, local firmware | `readat.rs` exposes `ReadAt`, `Section` and `ReadAtStream`. `localfd::receive_firmware_fd` accepts one private SCM_RIGHTS fd, rejects invalid messages and closes extras. |
+| IPSW, image and install | `localipsw` exposes `open_local_ipsw`, `parse_local_ipsw`, `IpswMember` and `LocalIpsw::{section,tree}` with ZIP64 and CRC checks. `image.rs` handles APFS and `install.rs` prepares the root. |
+| AEA | `aea/` exposes `Metadata`, `read_metadata`, `info`, `fetch_fcs_key`, `FcsDial`, `DEFAULT_DIAL`, `decrypt`, `decrypt_file`, `Reader` and `Compression`. Parallel clusters verify padding and SHA-256/Murmur64 checksums. Concurrent readers share a single-flight LRU. |
+| `identity.go`, `registry.go`, `registry_migrate.go` | Same-named Rust modules implement `IDENTITY_FILE`, `PHONE_MODEL`, `panel_for_model`, `write_identity` via `DtNode::prop`, ordered OSSerializeBinary values, DeviceTree and service migration. |
+| Cache and root policy | `cache.rs` patches dyld. `camera.rs` and `camera_inventory.rs` handle V54 capabilities. `data`, `launchd`, `locale`, `wifi`, `macnet` and `macos` maintain platform state. |
 
 ## Image read boundaries
 
-[iDroid #3717](https://github.com/tiann/iDroid/commit/980edf9b) and
-[#3718](https://github.com/tiann/iDroid/commit/49169967) reject negative offsets in
-the Go sparse bundle and sparse image readers. Rust fwprep takes unsigned offsets
-and reads IPSW members and APFS directly. It checks the translated end of each
-section, local header, directory entry and data descriptor against the archive.
-Extraction rejects an extent crossing the image boundary before streaming the
-first byte of that extent. An empty transfer buffer returns an error immediately.
+Rust reads unsigned offsets directly from IPSW members and APFS
+([iDroid #3717](https://github.com/tiann/iDroid/commit/980edf9b), [#3718](https://github.com/tiann/iDroid/commit/49169967)). Check translated section ends, local headers,
+directory entries and descriptors against the archive even when the
+backing reader is larger. Reject an empty transfer buffer or out-of-bounds
+extent before streaming that extent. Bound [v5 slide chains](https://github.com/tiann/iDroid/commit/e3042914) to the
+source mapping and declared page table. Reject [truncated final property padding](https://github.com/tiann/iDroid/commit/ed5890e1)
+even for DeviceTree placeholders.
 
-Linux `cargo test --locked -p oneios-fwprep` passed 185 tests with one private
-fixture skipped. Coverage includes wrapped offsets, a backing reader larger than
-its archive, exact-end reads and a file ending one byte beyond the image. No boot.
+Support LZFSE, LZVN, LZBITMAP, LZMA and ZLIB. APFS decmpfs uses `lzvn-core`
+to accept Mac trailing chunk padding. The Mac watermark uses JPEG support
+in the image crate.
 
-## Mac Shortcuts
+## Registry refresh
 
-With the [profile vault check](../../runtime/ikernel/PORTING.md#mac-profile-vaults)
-in place, [iDroid #3992](https://github.com/tiann/iDroid/commit/eb82bd14) restores
-the Mac Control Center action listeners. The `mac-4` launchd pruning policy
-retains `com.apple.siriactionsd` and `com.apple.linkd` on demand. Run
-`out/ikernel/host/fwprep job -root DIR` with the guest stopped. From `mac-3`,
-the refresh restores missing entries from the retained `launchd.plist.orig`
-and `LaunchAgents.orig`. It preserves installed definitions and explicit
-disables. If the original launchd cache is missing, restore the matching
-backup before refreshing. The pruning stamp is independent of the registry
-stamp. Linux firmware tests passed 182 with one private test skipped. No boot.
+`oneios-tool fwprep registry -root DIR` validates the registry independently
+of its stamp. A successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db) clears stale MobileGestalt
+files under mobile and SystemGroup. Skip linked directories, links and
+non-files. For valid phone 8, tablet 2 and watch 3.2 inputs, preserve the
+customized registry byte-for-byte and advance to 9, 3 and 3.3 respectively.
+Older roots need a retained or supplied DeviceTree or supported legacy
+migration. Restore only mode and ownership metadata for HFS. There is no
+FinderInfo cleanup counterpart.
 
-## Mac desktop preferences
+## Wi-Fi service removal
 
-For a new darwin user, [Finder starts at home](https://github.com/tiann/iDroid/commit/e83dd30f)
-so a pruned Spotlight service cannot leave Recents spinning. The second
-[Dock tile opens Safari](https://github.com/tiann/iDroid/commit/67cf53fa)
-from the App Cryptex. Existing Dock and Finder files win. On a stopped Mac root,
-Data and job preparation also [keep a wallpaper tap from hiding windows](https://github.com/tiann/iDroid/commit/3c4d2ff8)
-unless the user has made a choice. The WindowManager update skips links and
-broken plists and preserves format, mode, guest ownership and unrelated keys.
-
-From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep` passed 181
-tests with one private fixture skipped. Host only, no guest boot.
-
-## Mac volume identifiers
-
-[The Mac UUID format](https://github.com/tiann/iDroid/commit/d554c754)
-retains the complete 32-bit device-name hash in a 36-character identifier.
-The former first field was four characters too long. Registry refresh
-migrates the exact generated values in mac-2 and mac-3 APFS volume nodes,
-retaining local UUIDs and unrelated properties. [Synthesized disks](https://github.com/tiann/iDroid/commit/943a307c)
-now give the System, Data and Preboot volumes `disk1s1` through `disk1s3` and the
-Hardware volume `disk2s3`. The `mac-5` upgrade preserves identifiers in mac-2 through
-mac-4 trees. Native mounts and IOKit agree on disk names and host capacity. [The Rust kernel](../../runtime/ikernel/PORTING.md#registry-backed-boot-uuid)
-returns that System identifier to Mac APFS clients. This does not change any phone identity.
-
-From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- macos:: registry::`
-passed 25 checks including an in-place migration without a retained DeviceTree.
-Host only, not booted.
+`oneios-tool fwprep wifi -root DIR -remove` clears `dev.idroid.en0`, links
+and duplicate IPv4 service-order entries across active and inactive
+locations. Repeat to repair dangling links. Omit `-remove` to register
+only in the current location. An invalid current location leaves the file
+unchanged. Preserve known networks, VPN and proxy settings ([iDroid #4702](https://github.com/tiann/iDroid/commit/ccd79e434c43a9056b8d097ca1eae6444a806856)).
 
 ## GB locale on the iPhone 14 profile
 
-[The legacy profile change](https://github.com/tiann/iDroid/commit/e59c2cf3)
-applies to the exact iPhone14,7 MPUX3 stock region and regulatory code
-`CH/A` and `A2649`. A GB locale switches those fields to `B/A` and
-`A2882`. Firmware preparation records ownership before invalidating
-MobileGestalt and atomically replacing the registry. Reapplying after a
-registry rebuild rechecks the pair. Only a change it owns is undone on
-leaving GB. A pre-existing UK identity, a custom model, a partial locale
-update and the OneiOS V54 profile keep their device settings.
-
-From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- locale:: identity:: registry::`
-passed 28 tests, including interruption and retry. Host only, not booted.
+[The legacy profile change](https://github.com/tiann/iDroid/commit/e59c2cf3) maps only iPhone14,7 MPUX3 `CH/A` and
+`A2649` to `B/A` and `A2882` for GB. Record ownership before invalidating
+MobileGestalt and atomically replacing the registry. Recheck after rebuild
+and undo only owned changes on leaving GB. Preserve existing UK and
+custom identities, partial locale changes and V54 settings.
 
 ## Retired boot directories
 
-[The boot cleanup](https://github.com/tiann/iDroid/commit/674774ac)
-removes the contents of `private/var/dirs_cleaner` and
-`private/var/mobile/dirs_cleaner` on the stopped root. Each contains
-trees already replaced at guest boot. The guest service that normally
-reclaims them may never run here. The two directories themselves and
-the live temporary trees stay in place. The Rust path checks each
-directory component and unlinks child links without traversing them.
-A cleanup error does not block boot or recovery.
+[The boot cleanup](https://github.com/tiann/iDroid/commit/674774ac) reclaims already replaced trees because the guest
+cleaner may never run. Data and job preparation on iOS and Mac leave
+`private/var/dirs_cleaner`, `private/var/mobile/dirs_cleaner` and live
+trees intact. Validate each component and unlink child links without
+following them. Cleanup failure never blocks boot or recovery.
 
-The offline Data and job paths cover iOS and macOS. Local V54 preparation
-also reclaims old entries when the existing default root is valid and
-the session check is clear, including when the payload is current.
-A check-only run skips cleanup. Host tests covered fresh and repeated
-cleanup, linked parents, links in old trees, preservation of live files
-and both Data paths. From `tools/oneios-tool`,
-`cargo test --locked -p oneios-fwprep -p oneios-phone` passed 464 checks
-with five ignored. Host only, not booted.
+Local V54 preparation also cleans a valid idle default root with current
+payload. Check-only skips cleanup.
 
 ## Screen service repair
 
-The v31 iPhone launchd refresh restores absent
-[mirroring](https://github.com/tiann/iDroid/commit/2ec513e1) and
-[recording](https://github.com/tiann/iDroid/commit/2b1227b2) jobs from
-`System/Library/xpc/launchd.plist.orig`. The stock `airplayd` discovery
-broker, `avconferenced` video conference service and `replayd` listeners
-start on demand. Existing jobs, an explicit disable and unrelated
-customizations survive. The watch and Mac policies are independent.
-
-From `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep -- launchd::tests`
-passed 35 checks. Set `ONEIOS_TEST_LAUNCHD` to a private stock plist
-and use the filter `-- stock_iphone_has_mirroring --ignored` to check
-two offline refreshes. This passed with the 24B156 cache, including
-the pairing and pass-library listeners. The local 24C69 SystemOS image
-contains the shared cache but no stock launchd plist. No phone boot.
-After updating the stopped root, confirm that Control Center lists
-nearby receivers and that starting a recording launches ReplayKit.
+`oneios-tool fwprep job -root DIR` refreshes launchd jobs. The iPhone v31
+repair for [mirroring](https://github.com/tiann/iDroid/commit/2ec513e1) and [recording](https://github.com/tiann/iDroid/commit/2b1227b2) remains in
+[the v35 policy](../../tools/oneios-tool/crates/oneios-fwprep/src/launchd.rs).
+Restore missing airplayd, avconferenced and replayd listeners on demand
+from `System/Library/xpc/launchd.plist.orig`. Keep existing jobs, explicit
+disables and unrelated customizations. Watch and Mac policies differ.
+On device, check receiver discovery and ReplayKit launch separately.
 
 ## ReplayKit recording on updated roots
 
-[ReplayKit's AVC default](https://github.com/tiann/iDroid/commit/2b1227b2)
-applies when `recordingHEVC` is absent. Rust `fwprep data`, `fwprep job`,
-the V54 runtime installer and the verified private copy in a firmware
-migration seed the same feature flag. The watch and macOS job paths skip it.
-The installer changes the domain atomically and retains its encoding,
-Unix mode and Darwin metadata. A broken or redirected domain is left alone.
-A manual `phone ikernel sync-v54` uses an on-device hash, reads privately and
-checks the original hash again before replacing a file. A new file cannot
-overwrite a choice created during sync.
+[ReplayKit's AVC default](https://github.com/tiann/iDroid/commit/2b1227b2) applies only when `recordingHEVC` is absent.
+Rust Data and job preparation, V54 installation and verified private
+migration copies seed it. Watch and Mac jobs skip it. Atomic writes retain
+format, mode and Darwin metadata. Skip broken or redirected domains.
+`oneios-tool phone ikernel sync-v54` checks the source hash again before
+replacement and never overwrites a concurrently created choice.
 
-Host only, not booted. In `tools/oneios-tool`, `cargo test --offline --locked
--p oneios-fwprep -p oneios-phone --lib` passed 175 firmware and 287 phone
-library tests with four ignored. These include the job refresh, binary
-and XML merges, stale snapshots, link handling and metadata preservation.
-After staging a matching guest and graphics bundle, verify an SDR recording
-plays in Photos, has populated luma and chroma and a decodable AVC key frame.
-Check that ReplayKit no longer stops at the first sample with `-11834`.
+With matching guest and GPU builds, verify SDR playback in Photos, both
+planes, a decodable AVC keyframe and no first-sample `-11834` failure.
 
-## December 21 cache and registry checks
+## Mac Shortcuts
 
-Rust now checks [v5 slide chains](https://github.com/tiann/iDroid/commit/e3042914)
-against the source mapping and bounds the page table by its declared length.
-It rejects [truncated final property padding](https://github.com/tiann/iDroid/commit/ed5890e1)
-in a DeviceTree, including placeholder properties.
+Pair the [profile vault check](../../runtime/ikernel/PORTING.md#mac-profile-vaults)
+with job refresh ([iDroid #3992](https://github.com/tiann/iDroid/commit/eb82bd14)). Since `mac-4`, retain
+`com.apple.siriactionsd` and `com.apple.linkd` on demand. From `mac-3`,
+restore missing entries from `launchd.plist.orig` and `LaunchAgents.orig`,
+preserving installed definitions and disables. Restore missing originals
+from backup first. The current `mac-16` pruning stamp is independent of
+registry version.
 
-After a successful [registry refresh](https://github.com/tiann/iDroid/commit/0800a4db),
-`fwprep registry -root DIR` removes stale MobileGestalt files from the mobile account
-and SystemGroup containers. It skips linked directories, linked files and non-files.
-The local stamps are phone 9, tablet 3, watch 3.3 and Mac mac-8.
-The [macOS installer update](https://github.com/tiann/iDroid/commit/ec4fc133) migrates
-mac-2 through mac-7 in place. System and Data share a volume group UUID derived from
-the installed System ID when absent. Refresh removes the generated, unmounted update
-snapshot. Existing volume IDs, custom UUIDs and unrelated properties survive.
-The [internal trackpad](https://github.com/tiann/iDroid/commit/de8ad7a6) gains relative axes,
-five buttons, vertical and horizontal scroll, and pointer and scroll acceleration types.
-Existing IDs and custom resolutions survive the upgrade. Mac refresh adds the FSKit LiveFS service and internal disk icon for DiskArbitration. On mobile
-platforms the previous generation keeps a valid customised registry byte for byte.
-Only its cache and stamp change. On Mac the refresh also migrates generated volume
-identifiers while retaining custom values.
-Older versions regenerate from a retained or supplied DeviceTree or migrate a legacy
-registry. A corrupt registry cannot pass on its stamp alone.
+## Mac desktop preferences
 
-Host only, not booted. In `tools/oneios-tool`, `cargo test --locked -p oneios-fwprep`
-passed 172 tests, including a jump into a neighbouring mapping, short padding, a
-corrupt registry with a current stamp, camera service preservation and linked caches.
+For new darwin users, [Finder starts at home](https://github.com/tiann/iDroid/commit/e83dd30f) to avoid a pruned
+Spotlight service blocking Recents. The second [Dock tile opens Safari](https://github.com/tiann/iDroid/commit/67cf53fa)
+from App Cryptex. Existing files win. Data and job refreshes
+[keep a wallpaper tap from hiding windows](https://github.com/tiann/iDroid/commit/3c4d2ff8) unless configured. Preserve
+WindowManager format, mode, guest ownership and unrelated keys. Skip
+links and broken plists.
 
-## A. AEA and small modules
+After patching `System/Library/dyld`, hard-link `dyld_shared_cache_arm64e*`
+into `System/Library/Caches/com.apple.dyld` in the same OS cryptex.
+iKernel checks there first. Android denies sealed-tree symlinks and hard
+links avoid copying cache shards.
 
-Slice A is complete.
-The macOS watermark uses the image crate with JPEG support.
-Done:
-- `flags.rs` (`FlagSet`), `plistx.rs` (binary/XML plist helpers), `util.rs` (`Error`, `Result`, `TICK_INTERVAL`, file/atomic helpers), `readat.rs` (`ReadAt`, `Section`, `ReadAtStream`).
-- `localfd.rs` (`receive_firmware_fd`: SCM_RIGHTS single-fd handoff over private Unix socket, rejecting invalid messages and closing extra descriptors).
-- `localipsw.rs` (`open_local_ipsw`, `parse_local_ipsw`, `IpswMember`, `LocalIpsw::section`, `LocalIpsw::tree`, ZIP64 and CRC verification).
-- `aea/` (`Metadata`, `read_metadata`, `info`, `fetch_fcs_key`, `FcsDial`, `DEFAULT_DIAL`, `decrypt`/`decrypt_file`, `Reader`, `Compression`; LZFSE/LZVN/LZBITMAP/LZMA/ZLIB codecs, SHA-256/Murmur64 checksums, multi-threaded cluster decrypt + padding verification, concurrent LRU single-flight `ReadAt` reader). APFS decmpfs LZVN uses `lzvn-core` so macOS's trailing chunk padding is accepted.
-- `identity.rs` (`IDENTITY_FILE`, `PHONE_MODEL`, `panel_for_model`, `write_identity` using `registry::DtNode::prop`).
-- `lib.rs` (`USAGE`, `dispatch`, `run`, `main_args` matching `main.go` subcommand dispatch and exit codes 0/1/2).
+## Mac volume identifiers
 
-Checks: `cd tools/oneios-tool && cargo test -p oneios-fwprep --offline` passes (58/58 tests, 0 warnings); `rustfmt --edition 2021 --check` passes on all slice A files. Not booted on phone (host-tested only).
+[The Mac UUID format](https://github.com/tiann/iDroid/commit/d554c754) retains the 32-bit device-name hash in 36 characters.
+Replace only generated mac-2/mac-3 values with overlong first fields.
+[Synthesized disks](https://github.com/tiann/iDroid/commit/943a307c) map System, Data and Preboot to `disk1s1`–`disk1s3`
+and Hardware to `disk2s3`. Match IOKit names and capacity to native mounts.
+[The Rust kernel](../../runtime/ikernel/PORTING.md#registry-backed-boot-uuid) returns the System ID.
 
-## B. Cache and registry
+The [macOS installer update](https://github.com/tiann/iDroid/commit/ec4fc133) migrates mac-2 through mac-7 to mac-8.
+Derive a missing System/Data group UUID from the installed System ID.
+Remove only the generated unmounted update snapshot. Keep volume IDs,
+custom properties and trackpad resolution. The [internal trackpad](https://github.com/tiann/iDroid/commit/de8ad7a6) gains
+relative axes, five buttons, two-axis scroll and acceleration types.
+Publish FSKit LiveFS and the internal disk icon for DiskArbitration.
 
-The ordered OSSerializeBinary values, DeviceTree and registry node types, and shared service helpers are available to the macOS port. The remaining registry, migration, and cache logic is in progress. The workspace check reached fwprep but was blocked by unfinished data, launchd, and macOS modules.
+## Host verification
 
-## C. macOS
+From `tools/oneios-tool`, run the second check only with
+`ONEIOS_TEST_LAUNCHD` set to a private stock plist.
 
-After patching the macOS OS cryptex's `System/Library/dyld` cache, fwprep hard-links its
-`dyld_shared_cache_arm64e*` files into `System/Library/Caches/com.apple.dyld` in the same cryptex.
-iKernel checks that cache path first; Android denies creating symlinks in the sealed guest tree, and
-hard links avoid a second copy of the large cache shards. This happens after cache patching so both
-paths name the final cache contents.
+```sh
+cargo test --locked -p oneios-fwprep -p oneios-phone --lib
+cargo test --locked -p oneios-fwprep -- stock_iphone_has_mirroring --ignored
+```
 
-## D. Launchd, image, install, data, and camera
+[Host regressions](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/fwprep.md) cover boundaries, repeated migrations,
+interruptions, linked components, stale hashes and metadata. Two refreshes
+passed with the 24B156 stock cache including pairing and pass-library
+listeners. The 24C69 SystemOS fixture lacked that plist. These checks
+establish no guest boot or capture result.

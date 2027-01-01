@@ -1,55 +1,41 @@
 # Metal wallpaper and shared IOSurface views
 
-## Galaxy S24 Ultra, Boot 38, 2026-12-14
+On S24 Ultra Boot 38, the wallpaper picker and unlock [captures](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/metal-wallpaper.md)
+showed six XB24 imports, BGRA scanout and 25,825/25,825 presents. Four
+Mercury clients held 35 blocks with 109 downloads. Both logs include the
+same nine MercuryPosterExtension guest faults at PC `0x2484380cc`.
+The counters cannot identify the view or explain the color change.
 
-The pre-fix captures in `out/session-logs/2026-12-14/boot38/` cover the wallpaper picker and unlock.
-In `metal-wallpaper.log`, lines 389–402 show six XB24 imports. At 326149.155 the framebuffer
-reported BGRA and 25,825 successful GPU presents out of 25,825 attempts. The final dump lists
-four MercuryPosterEx clients (6, 15, 25 and 27), 35 blocks in place and 109 downloads.
+## Reims surface cache
 
-Both captures include the same nine MercuryPosterExtension fault records at PC `0x2484380cc`
-between 326135.861 and 326149.343. These are guest faults. The logs do not identify the
-views used for each poster or establish why the live wallpaper changed color.
+[Overlay 0014](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0014-retain-iosurface-writers-across-image-moves.patch) in [PR 275](https://github.com/akshaynexus/OneiOS/pull/275) preserves writer identity across promotions.
 
-## Reims changes in [PR 275](https://github.com/akshaynexus/OneiOS/pull/275)
-
-[Overlay 0014](../../runtime/ikernel-gpuhost/patches/reims-vgpu/0014-retain-iosurface-writers-across-image-moves.patch)
-applies to the native Reims surface cache.
-
-- **Write tracking.** A deferred IOSurface can move onto its pages and later move to a private
-  GPU image when a reader needs another usage. The original writer still named the intermediate
-  cache entry after that second move. Reims now redirects every inherited reference on each move,
-  so writes through the original texture mark the current image dirty for the next CPU lock.
-- **Color views.** A read-only RGBA request could replace a BGRA writer's storage descriptor
-  with a plain RGBA descriptor. This could prevent the copy and send the reader to a separate
-  buffer. Reims now widens the image using the existing format and storage requirements, carries
-  forward the formats and usages of promoted views, and gives each reader its requested view.
-  The existing GPU copy preserves the bytes and guest resource indices. Queue priorities, poster
-  pacing, Metal capabilities and scanout formats are unchanged.
+- On each move, redirect **all** inherited references to the new cache entry.
+  Otherwise a deferred surface moved to its pages and then to a private image
+  leaves the original writer marking the intermediate image dirty. The next
+  CPU lock sees stale data.
+- Widen using the original format and storage needs. Carry forward promoted
+  views’ formats and usages. A read-only RGBA view used to replace a BGRA
+  writer’s descriptor, preventing the GPU copy and splitting the buffers.
+  Each reader now gets its view of the same bytes and guest resource indices.
 
 ## Validation
 
-Host-tested only, **not booted**. Two regression cases failed on the pinned stack before the
-fix. The tests cover a write and download after two moves, BGRA/RGBA views in both directions,
-a render target with a read-only view and the requirements carried through a promotion.
-The isolated Reims surface suite passed 383 tests. Four measurement tests were ignored.
-Reims tests that install a process-wide logger or check global counters need separate processes.
-
-Run the focused tests from a scratch copy of the patched `reims-vgpu` source with its patched
-`metal2vulkan` sibling using the pinned Rust nightly.
+Two regressions failed before the fix. The isolated surface suite passed
+383 cases covering download after two moves, both channel orders, read-only
+render-target views and promotion. Isolate global logger and counter tests
+in separate processes. From the patched `reims-vgpu` tree with the matching
+`metal2vulkan` sibling and pinned Rust toolchain, run
 
 ```sh
 cargo test --offline --no-default-features --features testkit -p reims-vgpu --lib -- \
   a_surface_writer_ a_promotion_keeps_the_views_needed_for_a_later_move_in_place
 ```
 
-For the next A/B boot, build `oneios-tool build ikernel gpu --gpu-parts lib` from the repository
-root. Stage the matching `gpu/lib/libreims_vgpu.so` and `gpu/bin/reims-vgpu-compile` in the
-native runtime under `lib/` and `bin/`. Keep the previous pair for rollback. No guest bundle or
-image change is required for this overlay.
-
-Repeat the same wallpaper edit, cancel, apply, lock and unlock. Verify visually that the preview
-stays selected, updates do not flash black and the blue wallpaper stays blue. Compare
-`guest fault` lines for MercuryPosterExtension, `gpu-host: surfaces:`, `framebuffer:` failed
-presents, `the scanout:` dropped frames, and `frame:`, `touch:` and `thermal:` across boots.
-Successful presents alone cannot establish correct poster content.
+[Boot 39](boot39-wallpaper.md) included the writer fix. To isolate it in
+an approved A/B test, build `oneios-tool build ikernel gpu --gpu-parts lib`.
+[Update and roll back](../build/v54.md#choose-the-component) the matching
+`gpu/lib/libreims_vgpu.so` and `gpu/bin/reims-vgpu-compile` as runtime
+`lib/` and `bin/` files together. The guest bundle and image stay unchanged.
+Use [the same picker sequence](boot39-wallpaper.md#phone-verification)
+and compare `gpu-host: surfaces:`, color and flashing as well as presents.

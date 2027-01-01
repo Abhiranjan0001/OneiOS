@@ -1,39 +1,44 @@
-# Screen-off power measurements on the S24 Ultra
+# Measure screen-off power on the Galaxy S24 Ultra
 
-Use the same phone, firmware, radio state, brightness, temperature and charge level. Lock the screen first and sample one One UI control and one OneiOS session, with no user activity. Repeat each with the same background audio on the phone speaker. Keep sensors, notifications and thermal protections enabled. AOD, when available, is a separate scenario.
+[Standby sampling](../tools/oneios-tool/crates/oneios-phone/src/standby.rs) reads
+case, battery, CPU and suspend counters. It leaves the lock and panel state unchanged.
 
-```sh
-oneios-tool phone --serial SERIAL standby oneui-locked 60 > /tmp/oneui.tsv
-oneios-tool phone --serial SERIAL standby ios-locked 60 > /tmp/oneios.tsv
-```
+1. Use wireless ADB with USB unplugged. Match firmware, radios, brightness, temperature
+   and charge. Keep sensors, notifications and thermal controls enabled.
+2. Lock each system before its run. Sample first without activity, then repeat both
+   with the same speaker audio. Measure Always-On Display (AOD) separately.
 
-Use wireless ADB and unplug USB for any battery comparison. Use discharge intervals only; the status, USB and raw current columns are retained so a charging result is not passed off as standby draw. Verify current sign/units on the device (the tool does not infer them). Compare charge-counter deltas over longer runs; a flat total or small delta can be sensor resolution, not zero consumption. Compare CPU busy share using differences in the same run, not absolute counters. ADB sampling itself wakes the device, so use the same cadence and an external measurement for final standby draw.
+   ```sh
+   oneios-tool phone --serial SERIAL standby oneui-locked 60 > oneui.tsv
+   oneios-tool phone --serial SERIAL standby ios-locked 60 > oneios.tsv
+   ```
 
-The command prints TSV with UTC Unix timestamps and waits five seconds between reads. It does not lock or wake the phone. Verify the panel was off and the guest state did not change before comparing. No AOD claim follows from a black frame, a reported connector mode or these samples alone. Start with a cool case; the sample run stops on a missing or above-40°C case readout, and also stops if session state changes.
+3. Compare only discharging intervals with the intended guest and panel state.
+   The tool waits five seconds between reads (2–120 samples). A guest-state change
+   or missing case reading stops the run, as does a case outside 15–40 °C.
+   Discard interrupted comparisons and cool the phone before repeating.
 
-## Always-On Display: OLED qualification
+Use UTC epoch times and within-run counter deltas. Verify raw current sign and units,
+USB status and battery state. Compare charge counters over long intervals to reduce
+quantization error. ADB wakes the device. Match cadence and confirm draw externally.
 
-Always-On Display is not enabled by this change. OneiOS's generated guest device tree omits the stock
-V54 `oled-display` and `supports-burnin-mitigation` properties (see [display identity](../kernel/patches/oneios-hosted/display/README.md)).
-They alone would not provide a low-power scanout. The guest's framebuffer power selector 12 is logged
-in raw form but returns unsupported on the current framebuffer subclass; the host protocol has only
-off and on, so every nonzero request means normal on. Do not set a guest OLED/AOD capability until
-the actual low-power path is qualified.
+## Qualify OLED low-power display
 
-Qualcomm's [SDE source](https://android.googlesource.com/kernel/msm-extra/display-drivers/+/e7ab2aa8bd2f6f27b311ccada3722d20dee4bcef/msm/sde/sde_connector.c)
-defines `ON`, `LP1`, and `LP2` in the `lp` enum. On the Treble DRM startup path, this runtime finds
-the connector's actual ON and LP1 values instead of treating a nonzero value as proof of support. It
-tests then commits **ON only** for a bound connector already in its advertised LP1 state. For other
-states or if discovery or atomic ON fails, it keeps the existing legacy ON path. The runtime does not
-add doze writes, panel brightness settings, or device defaults.
+[Hosted XNU](../kernel/patches/oneios-hosted/display/README.md#accepted-swaps-but-no-frames)
+lacks platform support for framebuffer selector 12. The hosted power path treats
+nonzero requests as on. [Native iKernel](native-supervision.md#always-on-display-on-existing-v54-and-v68-registries)
+can supply missing `oled-display` and `supports-burnin-mitigation` properties and
+request dimmed AOD. Neither a capability flag nor a black frame proves savings.
 
-To qualify a stock OLED device for a later AOD default:
+[Qualcomm SDE](https://android.googlesource.com/kernel/msm-extra/display-drivers/+/e7ab2aa8bd2f6f27b311ccada3722d20dee4bcef/msm/sde/sde_connector.c)
+defines `ON`, `LP1` and `LP2`. [DRM startup](../runtime/xnuhost/src/display.rs)
+discovers actual `lp` enum values. On a bound connector in LP1 it tests and commits
+atomic ON. Other states or rejection use legacy recovery. This wake path does not
+enter doze or set brightness.
 
-1. Compare the same internal DRM connector and mode during One UI awake, AOD and fully off. Record
-   the connector's active mode and `lp` value in each state; an enum or a successful TEST_ONLY request
-   does not establish scanout or power savings.
-2. On the exact guest build, record the selector, raw request and render activity when genuinely
-   entering dimmed AOD, waking, and fully turning off; do not infer guest state numbers from Qualcomm's enum.
-3. Verify real low-frequency frame updates, reliable wake/return, sensor and thermal behavior, and a
-   lower unplugged discharge rate versus the awake panel. LCD, bridges that cannot present in low
-   power, and unknown devices must not advertise AOD.
+1. Compare the same connector, mode and `lp` while One UI is awake, in AOD and off.
+2. Record guest requests, raw selectors and rendering through dim, wake and off.
+   Guest values and Qualcomm enums are independent. `TEST_ONLY` cannot prove scanout.
+3. Verify low-frequency updates, wake, return, sensors, thermal behavior and lower
+   unplugged draw than awake. Keep AOD off for LCD, unknown panels or unsupported
+   low-power presentation. See [measured behavior](hardware-power.md#oled-lock-fades-and-always-on-display).

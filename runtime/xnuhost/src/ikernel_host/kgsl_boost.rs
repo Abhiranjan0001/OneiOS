@@ -63,7 +63,9 @@ const SMOOTH_FRAME_GAP_NS: u64 = 25_000_000;
 const BUSY_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
 /// Thread list refresh while active (new app threads): at most this often, on an event, never on a timer. Boot #21:
 /// 1 s refreshes walked ~650 thread comms a second (4-6% of xnuhost's CPU while boosted).
-const UI_REFRESH_NS: u64 = 2_000_000_000;
+const UI_REFRESH_NS: u64 = 5_000_000_000;
+// A backlogged log pipe must never create a new boost after the app went idle.
+const COMPUTE_FRESH_NS: u64 = 500_000_000;
 /// Target interactive floor for Adreno 750 Liquid Glass / Control Center animations: pin to peak `idx 0`
 /// (~1000 MHz on S24 Ultra) while cool/nominal (`ThermalTier::Full`, always bounded by KGSL `thermal_pwrlevel`).
 /// Smooth thermal step-down targets (% of top GPU frequency) under real case/battery or sustained SoC pressure:
@@ -445,6 +447,10 @@ struct State {
     power: PowerMode,
     stop: bool,
     hold_until_ns: u64,
+    // Independently expiring app work. Never forge a touch or extend an animation.
+    compute_pid: Option<i32>,
+    compute_until_ns: u64,
+    last_compute_ns: u64,
     /// True once iOS has presented at least one scanout frame (suppresses pre-first-frame boot PanelWake boosts).
     seen_first_frame: bool,
     last_frame_ns: u64,
@@ -493,6 +499,10 @@ struct Inner {
 }
 
 impl State {
+    fn target(&self) -> bool {
+        (self.want_active && self.showing()) || (self.compute_pid.is_some() && self.power == PowerMode::On)
+    }
+
     fn showing(&self) -> bool {
         self.power != PowerMode::Off
     }
@@ -505,15 +515,16 @@ impl State {
 
     /// Returns true when the CPU side needs to be restored even though the GPU is already active.
     fn arm_burst(&mut self, now_ns: u64, duration_ns: u64) -> bool {
+        let was_compute_only = self.active && !self.want_active;
         self.hold_until_ns = self.hold_until_ns.max(now_ns.saturating_add(duration_ns));
         self.want_active = true;
         self.pending_busy_probe = false;
-        std::mem::take(&mut self.gpu_only)
+        std::mem::take(&mut self.gpu_only) || was_compute_only
     }
 
     fn arm_from_probe(&mut self, now_ns: u64, duration_ns: u64) -> bool {
         // Input, display power or stop may have changed while the sysfs read was in flight.
-        if self.stop || !self.showing() || !self.busy_demand || self.want_active {
+        if self.stop || !self.showing() || !self.busy_demand || self.target() {
             return false;
         }
         self.gpu_only = self.steady(now_ns);
@@ -558,7 +569,7 @@ impl Inner {
 
     fn apply_floor_now(&self, on: bool, force_restore: bool, now_ns: u64) {
         let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let boost_ui = if on {
+        let (boost_ui, compute_pid) = if on {
             let sample = self.sample_thermal(now_ns);
             let (prev_applied, needs_restore, prev_tier, new_tier, target_idx) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -609,10 +620,12 @@ impl Inner {
                 st.needs_restore = target_idx != self.floors.orig_idx;
                 st.applied_idx = st.needs_restore.then_some(target_idx);
             }
-            if st.gpu_only {
-                UiBoostLevel::Off
+            if st.want_active && !st.gpu_only {
+                (UiBoostLevel::for_tier(new_tier), None)
+            } else if let Some(pid) = st.compute_pid.filter(|_| st.power == PowerMode::On) {
+                (UiBoostLevel::for_tier(new_tier), Some(pid))
             } else {
-                UiBoostLevel::for_tier(new_tier)
+                (UiBoostLevel::Off, None)
             }
         } else {
             let (was_active, had_applied, needs_restore) = {
@@ -647,14 +660,14 @@ impl Inner {
             if restored_ok || force_restore {
                 st.needs_restore = false;
             }
-            UiBoostLevel::Off
+            (UiBoostLevel::Off, None)
         };
         // Release KGSL sysfs lock before the /proc walk so touch_wake never waits on UiClamp scans.
         drop(_io);
         // The /proc walk and hundreds of scheduler updates can take several frame periods.
         // Apply the thermally checked floor (or restore it) first, even if the CPU scan is slow.
         if let Some(ui) = &self.ui {
-            ui.set_level(boost_ui, xh_core::time::monotonic_ns());
+            ui.set_level(boost_ui, compute_pid, xh_core::time::monotonic_ns());
         }
     }
 
@@ -732,6 +745,25 @@ impl Inner {
             self.apply_floor_now(true, false, now_ns);
             self.wake.notify_one();
         }
+    }
+
+    fn compute_at(&self, pid: i32, at_ns: u64, now_ns: u64) {
+        if pid <= 0 || at_ns == 0 || at_ns > now_ns || now_ns - at_ns > COMPUTE_FRESH_NS {
+            return;
+        }
+        let until = at_ns.saturating_add(self.hold_ns.min(DEFAULT_HOLD_MS * 1_000_000));
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.stop || st.power != PowerMode::On || until <= now_ns || at_ns <= st.last_compute_ns {
+            return;
+        }
+        // One work signal per second at most. Time since submission, not pipe drain
+        // time, determines expiration. Neither a flip nor a touch wake is required.
+        st.compute_pid = Some(pid);
+        st.compute_until_ns = until;
+        st.last_compute_ns = at_ns;
+        st.pending_busy_probe = false;
+        st.refresh_pending = true;
+        self.wake.notify_one();
     }
 
     fn on_frame_at(&self, now_ns: u64) {
@@ -823,6 +855,12 @@ impl Inner {
             if previous != mode {
                 st.pending_busy_probe = false;
                 st.busy_demand = false;
+                st.last_compute_ns = st.last_compute_ns.max(now_ns);
+                if st.compute_pid.take().is_some() {
+                    st.compute_until_ns = 0;
+                    st.refresh_pending = true;
+                    self.wake.notify_one();
+                }
             }
             if mode == PowerMode::Off {
                 st.want_active = false;
@@ -844,7 +882,10 @@ impl Inner {
                 // AOD keeps scanout live and any existing lock animation hold intact.
                 // A guest-accepted tap may wake without a KEY_WAKEUP or side key.
                 // Suppress pre-first-frame boot IDPW(On) toggles: there is nothing on screen to animate yet.
-                (mode == PowerMode::On && previous != PowerMode::On && st.seen_first_frame, false)
+                (
+                    mode == PowerMode::On && previous != PowerMode::On && st.seen_first_frame,
+                    !self.async_sysfs && st.active && !st.target(),
+                )
             }
         };
         if drop_sync {
@@ -888,7 +929,7 @@ impl Inner {
         let do_busy_probe = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let probe = std::mem::take(&mut st.pending_busy_probe);
-            probe && !st.stop && st.showing() && !st.want_active && st.busy_demand
+            probe && !st.stop && st.showing() && !st.target() && st.busy_demand
         };
         if do_busy_probe && self.busy_enough(now_ns, false) {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -913,6 +954,7 @@ impl Inner {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.stop {
                 st.want_active = false;
+                st.compute_pid = None;
                 st.pending_touch_wake = false;
                 st.pending_busy_probe = false;
                 (true, false, false, true, None)
@@ -922,14 +964,26 @@ impl Inner {
                     st.gpu_only = false;
                     st.hold_until_ns = 0;
                 }
+                if st.compute_pid.is_some() && (now_ns >= st.compute_until_ns || st.power != PowerMode::On) {
+                    st.compute_pid = None;
+                    st.refresh_pending = true;
+                }
                 let refresh = std::mem::take(&mut st.refresh_pending);
                 let do_wake = st.showing() && std::mem::take(&mut st.pending_touch_wake);
-                let target = st.want_active && st.showing();
+                let target = st.target();
                 let pure_touch_wake = do_wake && target == st.active && !refresh && !expiring;
                 // Recheck the thermal tier at the original hold interval even across the two lock bursts,
                 // skipping apply_floor_now only when waking solely for a mid-burst touch_wake poke.
-                let wait =
-                    target.then(|| Duration::from_nanos(st.hold_until_ns.saturating_sub(now_ns).min(self.hold_ns)));
+                let wait = target.then(|| {
+                    let mut next = self.hold_ns;
+                    if st.want_active {
+                        next = next.min(st.hold_until_ns.saturating_sub(now_ns));
+                    }
+                    if st.compute_pid.is_some() {
+                        next = next.min(st.compute_until_ns.saturating_sub(now_ns));
+                    }
+                    Duration::from_nanos(next)
+                });
                 (false, do_wake, target, !pure_touch_wake, wait)
             }
         };
@@ -1050,6 +1104,9 @@ impl KgslBoost {
                 power: PowerMode::On,
                 stop: false,
                 hold_until_ns: 0,
+                compute_pid: None,
+                compute_until_ns: 0,
+                last_compute_ns: 0,
                 seen_first_frame: false,
                 last_frame_ns: 0,
                 fast_since_ns: 0,
@@ -1077,7 +1134,7 @@ impl KgslBoost {
                             || st.pending_touch_wake
                             || st.pending_busy_probe
                             || st.refresh_pending
-                            || (st.want_active && st.showing()) != st.active
+                            || st.target() != st.active
                         {
                             drop(st);
                             continue;
@@ -1121,6 +1178,10 @@ impl KgslBoost {
     /// Scanout frame flip: holds the interactive GPU floor during active animations (not isolated idle ticks).
     pub fn on_frame(&self) {
         self.inner.on_frame_at(xh_core::time::monotonic_ns());
+    }
+
+    pub fn on_compute(&self, pid: i32, at_ns: u64) {
+        self.inner.compute_at(pid, at_ns, xh_core::time::monotonic_ns());
     }
 
     /// Display power change (`IDPW`): immediately drops the floor when the panel turns off and notifies any
@@ -1241,6 +1302,7 @@ const UI_LOG_NS: u64 = 60_000_000_000;
 /// A thread's scheduling as `sched_getattr` reads it, plus its process and thread `comm` (15-byte Linux task name).
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ThreadSched {
+    pid: i32,
     tid: i32,
     policy: u32,
     nice: i32,
@@ -1253,6 +1315,7 @@ struct ThreadSched {
 impl Default for ThreadSched {
     fn default() -> Self {
         Self {
+            pid: 0,
             tid: 0,
             policy: 0,
             nice: 0,
@@ -1322,6 +1385,23 @@ fn is_active_gpuhost_thread(thread_comm: &str) -> bool {
         || thread_comm.starts_with("vk-")
         || thread_comm.starts_with("turnip")
         || thread_comm.starts_with("tu_")
+}
+
+/// A compute-only hold is narrower than a touch boost. The PID is compared against
+/// the existing descendant walk. No task is opened using a PID from the pipe.
+fn compute_uclamp(t: &ThreadSched, pid: i32) -> Option<u32> {
+    if t.policy != SCHED_OTHER || t.nice > 0 {
+        return None;
+    }
+    if t.proc_comm == "ikernel-gpuhost" {
+        let name = t.thread_comm.as_str();
+        return (!is_background_gpuhost_thread(name)
+            && ["rgfx-q-app", "rgfx-lane-app", "rgfx-ring", "m2v-submit", "m2v-complete", "gpu-service"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix)))
+        .then_some(APP_UCLAMP);
+    }
+    (t.pid == pid && !is_poster(&t.proc_comm) && !display_process(&t.proc_comm)).then_some(APP_UCLAMP)
 }
 
 fn is_poster(proc_comm: &str) -> bool {
@@ -1577,7 +1657,7 @@ impl SchedOps for KernelSched {
                 let Ok(tasks) = std::fs::read_dir(format!("/proc/{pid}/task")) else {
                     return ControlFlow::Continue(());
                 };
-                let mut t = ThreadSched { proc_comm: proc_comm.to_owned(), ..Default::default() };
+                let mut t = ThreadSched { pid, proc_comm: proc_comm.to_owned(), ..Default::default() };
                 for task in tasks.flatten() {
                     let Some(tid) = task.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else { continue };
                     let Some((policy, nice, util_min, util_max)) = self.read_sched_attr(tid) else { continue };
@@ -1598,6 +1678,7 @@ impl SchedOps for KernelSched {
     fn read(&self, tid: i32) -> Option<ThreadSched> {
         let (policy, nice, util_min, util_max) = self.read_sched_attr(tid)?;
         Some(ThreadSched {
+            pid: 0,
             tid,
             policy,
             nice,
@@ -1676,6 +1757,7 @@ impl UiBoostLevel {
 #[derive(Default)]
 struct UiState {
     level: UiBoostLevel,
+    compute_pid: Option<i32>,
     /// tid -> (Android's original minimum, our last write). Only restore clamps we still own.
     applied: HashMap<i32, (u32, u32)>,
     last_scan_ns: u64,
@@ -1724,6 +1806,7 @@ impl UiClamp {
 
     fn restore(&self, st: &mut UiState) {
         st.level = UiBoostLevel::Off;
+        st.compute_pid = None;
         for (tid, (original, written)) in st.applied.drain() {
             let target = if written == UI_UCLAMP { original.max(UI_IDLE_UCLAMP) } else { original };
             if self.ops.read(tid).is_some_and(|t| t.policy == SCHED_OTHER && t.util_min == written) {
@@ -1734,12 +1817,12 @@ impl UiClamp {
 
     #[cfg(test)]
     fn set(&self, on: bool, now_ns: u64) -> Option<UiScan> {
-        self.set_level(if on { UiBoostLevel::Full } else { UiBoostLevel::Off }, now_ns)
+        self.set_level(if on { UiBoostLevel::Full } else { UiBoostLevel::Off }, None, now_ns)
     }
 
     /// Applies `level` (`Full`/`Warm`/`Hot`), rescanning immediately on a level transition or every `UI_REFRESH_NS`.
     /// `UiBoostLevel::Off` restores previous minima.
-    fn set_level(&self, level: UiBoostLevel, now_ns: u64) -> Option<UiScan> {
+    fn set_level(&self, level: UiBoostLevel, compute_pid: Option<i32>, now_ns: u64) -> Option<UiScan> {
         let mut st = self.st.lock().unwrap_or_else(|e| e.into_inner());
         if st.disabled {
             return None;
@@ -1748,12 +1831,13 @@ impl UiClamp {
             self.restore(&mut st);
             return None;
         }
-        let level_changed = st.level != level;
+        let level_changed = st.level != level || st.compute_pid != compute_pid;
         if !level_changed && now_ns.saturating_sub(st.last_scan_ns) < UI_REFRESH_NS {
             return None;
         }
         let first = st.level == UiBoostLevel::Off;
         st.level = level;
+        st.compute_pid = compute_pid;
         st.last_scan_ns = now_ns;
         self.last_scan_ns.store(now_ns, Ordering::Relaxed);
         if first {
@@ -1776,7 +1860,10 @@ impl UiClamp {
             // QoS may decrease within a single long interaction. Reconcile both directions on the same
             // event-driven refresh rather than leaving a demoted thread boosted until display-off.
             // Never request uclamp.min > uclamp.max (Linux returns EINVAL when boot pace or bg backoff caps uclamp.max).
-            let hint = ui_uclamp_for_thread(t.policy, t.nice, &t.proc_comm, &t.thread_comm).map(|b| level.scale(b));
+            let hint = match compute_pid {
+                Some(pid) => compute_uclamp(t, pid),
+                None => ui_uclamp_for_thread(t.policy, t.nice, &t.proc_comm, &t.thread_comm),
+            }.map(|b| level.scale(b));
             let want = original.max(hint.unwrap_or(0)).min(t.util_max);
             if t.util_min == want {
                 return ControlFlow::Continue(());
@@ -2296,6 +2383,7 @@ mod tests {
 
     fn t(tid: i32, policy: u32, nice: i32, util_min: u32) -> ThreadSched {
         ThreadSched {
+            pid: tid,
             tid,
             policy,
             nice,
@@ -2308,6 +2396,7 @@ mod tests {
 
     fn tn(tid: i32, policy: u32, nice: i32, util_min: u32, proc_comm: &str, thread_comm: &str) -> ThreadSched {
         ThreadSched {
+            pid: tid,
             tid,
             policy,
             nice,
@@ -2687,6 +2776,97 @@ mod tests {
         boost.inner.power_key_at(1_000_000_000, false);
         assert_eq!(boost.inner.watchdog_step(2_200_000_000), Some(None));
         assert_eq!(*sets.lock().unwrap(), [(100, UI_UCLAMP), (100, UI_IDLE_UCLAMP)]);
+    }
+
+    #[test]
+    fn compute_holds_without_flips_are_scoped_and_expire_without_global_gpu_activity() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let mut worker = tn(52, SCHED_OTHER, 0, 44, "Renderer", "queue");
+        worker.pid = 51;
+        worker.util_max = 320;
+        let (ui, threads, _) = mock_ui(
+            vec![
+                tn(51, SCHED_OTHER, 0, 0, "Renderer", "main"),
+                worker,
+                tn(55, SCHED_OTHER, -4, 0, "AnotherApp", "main"),
+                tn(71, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rgfx-q-app"),
+                tn(72, SCHED_OTHER, 2, 0, "ikernel-gpuhost", "rgfx-lane-bg"),
+                tn(73, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rvg-compile-1"),
+                tn(74, SCHED_OTHER, -8, 0, "backboardd", "main"),
+            ],
+            None,
+        );
+        let boost = KgslBoost::with_sysfs(
+            13,
+            0,
+            2500,
+            Box::new(MockSysfs { writes: writes.clone(), wakes: wakes.clone() }),
+            false,
+            Some(ui),
+        );
+        let levels = || threads.lock().unwrap().iter().map(|t| t.util_min).collect::<Vec<_>>();
+        let k = &boost.inner;
+        let s = 1_000_000_000;
+        k.compute_at(51, s, s);
+        assert_eq!(k.watchdog_step(s), Some(Some(Duration::from_millis(2500))));
+        assert_eq!(levels(), [512, 320, 0, 512, 0, 0, 0]);
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        k.compute_at(51, 2 * s, 2 * s);
+        k.watchdog_step(3 * s);
+        assert_eq!(levels()[0], 512);
+        k.watchdog_step(4 * s + s / 2);
+        assert_eq!(levels(), [0, 44, 0, 0, 0, 0, 0]);
+        assert_eq!(*writes.lock().unwrap(), [0, 13]);
+    }
+
+    #[test]
+    fn compute_never_replays_and_yields_to_input_power_and_thermal_policy() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let sys = MockSysfs { writes: writes.clone(), wakes: Arc::new(AtomicU64::new(0)) };
+        let (ui, threads, _) = mock_ui(vec![t(31, SCHED_OTHER, 0, 0), t(32, SCHED_OTHER, -8, 0)], None);
+        let boost = KgslBoost::with_sysfs(13, 0, 2500, Box::new(sys), false, Some(ui));
+        let levels = || {
+            let t = threads.lock().unwrap();
+            (t[0].util_min, t[1].util_min)
+        };
+        let k = &boost.inner;
+        let s = 1_000_000_000;
+        k.compute_at(31, s, 2 * s);
+        k.compute_at(31, 3 * s, 2 * s);
+        k.compute_at(-1, 2 * s, 2 * s);
+        assert_eq!(k.watchdog_step(2 * s), Some(None));
+        assert!(writes.lock().unwrap().is_empty());
+        k.compute_at(31, 2 * s, 2 * s);
+        k.compute_at(32, 2 * s, 2 * s + 1);
+        k.watchdog_step(2 * s + 1);
+        assert_eq!(levels(), (512, 0));
+        k.touch_at(3 * s, false);
+        assert_eq!(levels(), (0, 768));
+        k.compute_at(31, 5 * s, 5 * s);
+        k.watchdog_step(5 * s);
+        assert_eq!(levels(), (0, 768));
+        k.watchdog_step(6 * s);
+        assert_eq!(levels(), (512, 0));
+        k.display_power_at(6 * s + 1, PowerMode::Aod);
+        k.compute_at(31, 7 * s, 7 * s);
+        k.watchdog_step(7 * s);
+        assert_eq!(levels(), (0, 0));
+        k.display_power_at(8 * s, PowerMode::On);
+        k.compute_at(31, 8 * s - 1, 8 * s + 1);
+        assert_eq!(k.watchdog_step(8 * s + 1), Some(None));
+        k.compute_at(31, 9 * s, 9 * s);
+        k.watchdog_step(9 * s);
+        assert_eq!(levels(), (512, 0));
+        boost.update_thermal_at(None, Some(500), Some(350), 10 * s);
+        k.watchdog_step(11 * s);
+        assert_eq!(levels(), (0, 0));
+        assert_eq!(writes.lock().unwrap().last(), Some(&13));
+        k.display_power_at(11 * s + 1, PowerMode::Off);
+        k.compute_at(31, 12 * s, 12 * s);
+        assert_eq!(k.watchdog_step(12 * s), Some(None));
+        boost.stop();
+        assert_eq!(k.watchdog_step(13 * s), None);
     }
 
     #[test]

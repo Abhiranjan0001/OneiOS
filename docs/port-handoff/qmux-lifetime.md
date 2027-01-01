@@ -1,64 +1,42 @@
 # Native QMUX lifetime on the S24 Ultra
 
-## Boot 37 on 24B156, December 14, 2026
+After the [PCI transport fix](https://github.com/akshaynexus/OneiOS/commit/22dd3c7f), the first [Boot 37 reset](baseband-transport.md#boot-37-and-the-first-reset)
+preceded closes of interfaces 5 and 4. Both reopened. Within 34 ms of
+link loss another private NAS exchange raised the link and delivered
+12 platform callbacks. The [power-on path](https://github.com/akshaynexus/OneiOS/commit/111ff45b) shared guest QMUX1, so
+closing it lost the [startup observation](https://github.com/akshaynexus/OneiOS/commit/7a08ffd5). Closing both dropped all
+NAS watchers.
 
-The [PCI transport fix](https://github.com/akshaynexus/OneiOS/commit/22dd3c7f)
-let CommCenter exchange guest frames. In the local
-`out/session-logs/2026-12-14/boot37/before-return.log`, lines 130–133
-show one guest connection and one online request. Line 297 records
-`guest QMUX iface 4 tx 256 rx 320` before the first reset request.
+The [24B156 capture](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/qmux-lifetime.md) had one guest connection and online
+request, 1,694 QMUX1 opens, 1,693 private NAS exchanges and 399 link
+drops. QMUX1 kept reopening with QMUX2 open. Resets persisted another
+62.08 s after the final drop. This explains amplification only.
 
-Lines 310–324 show how PCI closes amplified the retries. After
-`ResetModem unsupported`, CommCenter closed interfaces 5 and 4. The host
-reported link 0 at 324828.847. Reopening both triggered another private
-NAS exchange, link 1 and 12 platform callbacks at 324828.881. The
-[power-on path](https://github.com/akshaynexus/OneiOS/commit/111ff45b)
-shared the guest's QMUX1 pipe. Closing it discarded the
-[startup observation](https://github.com/akshaynexus/OneiOS/commit/7a08ffd5)
-and closing the last pipe removed every NAS watcher.
+## Power and channel ownership
 
-The same capture contains 1,694 QMUX1 opens, 1,693 successful private
-NAS exchanges and 399 link drops. After the final drop at 324871.721,
-QMUX1 kept reopening while QMUX2 remained open. Reset requests continued
-through 324933.798. The first reset and the later retries still need
-separate investigation.
+In [PR 275](https://github.com/akshaynexus/OneiOS/pull/275) the [worker](https://github.com/akshaynexus/OneiOS/commit/88397026) owns [private NAS discovery](../../runtime/bridges/baseband/README.md) for the powered
+session. Both OBB1 power directions use `try_set_native_power`. Queue
+rejection returns `-EAGAIN` and preserves the reported preference.
 
-## Host change in [PR 275](https://github.com/akshaynexus/OneiOS/pull/275)
+- Release the temporary QMI client after startup. Only a fresh physical
+  response establishes [host-managed firmware](../cellular.md#host-managed-modem-startup).
+- A guest close releases its channel’s clients. Reopen with a clean channel
+  and no new discovery. Explicit power off drops the watcher independently.
+- Last guest disconnect or server shutdown stops the backend. Real NAS
+  loss can still drop the link.
 
-Both directions of the OBB1 power request go to the native worker through
-`try_set_native_power`. Queue rejection returns `-EAGAIN` without changing
-the reported power preference. The [worker](https://github.com/akshaynexus/OneiOS/commit/88397026)
-owns [private NAS discovery](../../runtime/bridges/baseband/README.md) for
-the powered session and releases the temporary QMI client after startup.
-A guest close still releases that channel's clients. A later open starts
-with a clean channel and does not repeat the private NAS exchange.
+## Verification
 
-Explicit off releases the watcher independently of PCI ownership. The last
-guest disconnect and server shutdown still stop the whole backend. Real
-NAS loss can still take the link down. Only a fresh physical response can
-establish [host-managed firmware](../cellular.md#host-managed-modem-startup).
+From `runtime/` with the pinned virglrenderer checkout available, run
+`cargo test --locked --offline -p xnuhost -p onebridges --lib baseband -- --test-threads=1`.
+Regressions check link survival across both closes, DMS client 1 reuse
+on reopen and power rejection by a stopped worker.
 
-## Validation and next phone check
-
-From `runtime`, these checks passed with `VIRGL` pointing to the pinned
-virglrenderer checkout. The baseband filter ran 14 bridge and 12 host tests.
-
-```sh
-cargo test --locked --offline -p xnuhost -p onebridges --lib baseband -- --test-threads=1
-cargo check --locked --offline --target aarch64-linux-android -p xnuhost
-cargo fmt --all --check
-```
-
-The old code reported link-down after both PCI closes and accepted a
-power-off request after worker shutdown. The OBB1 regressions reproduced
-both failures. They now check for a live link while both channels are
-closed, reuse of DMS client 1 after reopen and rejection by a stopped worker.
-
-Host-tested only. Stage the rebuilt `bin/xnuhost` containing both the
-bridge and host changes, alongside `bin/ikernel` for the independent
-[PCI error callback fix](baseband-transport.md). During one uninterrupted online period, expect
-one `native QMUX1 startup NAS serving` and bidirectional `guest QMUX`
-traffic. A PCI close alone should no longer produce `host state: link 0`
-or another `platform startup callbacks=12 late=0`. Count reset requests
-separately and verify a clean return to One UI. Registration, calls and
-data service remain unverified.
+For an authorized [update](../build/v54.md#choose-the-component),
+`xnuhost` contains the host bridge and `ikernel` the [PCI error callback fix](baseband-transport.md).
+Within one online period expect one `native QMUX1 startup NAS serving`.
+After `opens qmux1` require interface 4 guest TX, RX and `rx iface=4`
+delivery. A close alone must cause neither `host state: link 0` nor
+another `platform startup callbacks=12 late=0`. Count resets separately
+and verify clean One UI return. [Bidirectional traffic](esim-settings.md)
+leaves registration, calls and data service unverified.

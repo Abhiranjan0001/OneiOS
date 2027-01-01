@@ -31,6 +31,9 @@ pub const COMPAT_DYLIBS: [&str; 3] =
 /// The in-tree FairPlay daemon companion, not Apple's FairPlay executable.
 pub const FAIRPLAY_COMPAT_DYLIB: &str = "liboneios-fairplay.dylib";
 
+/// The Music Radio observer retains the original MusicBridge add-on path.
+pub const MUSICBRIDGE_COMPAT_DYLIB: &str = "liboneios-musicbridge.dylib";
+
 /// The in-tree on-device Anisette/ADI provider (+ fpdec), clean-room C + mbedTLS (no Apple bytes).
 pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
 
@@ -358,7 +361,12 @@ fn kernel_dirs(stage: &Path) -> Result<Vec<(String, PathBuf)>> {
 pub fn check_release_kit(stage: &Path, kit: &Path) -> Result<()> {
     use std::fs;
     let mut expected = Vec::new();
-    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
+    for name in COMPAT_DYLIBS.into_iter().chain([
+        FAIRPLAY_COMPAT_DYLIB,
+        MUSICBRIDGE_COMPAT_DYLIB,
+        ANISETTE_DAEMON,
+        FAIRPLAYD_DAEMON,
+    ]) {
         let path = if is_daemon(name) { kit.join(name) } else { kit.join("lib").join(name) };
         let data = fs::read(&path).with_context(|| path.display().to_string())?;
         if data.is_empty() {
@@ -420,7 +428,12 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
             }
             Ok((read(&bytes)?, fs::read_to_string(dir.join("gpuaddon.cdhashes"))?))
         })();
-        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
+        for name in COMPAT_DYLIBS.into_iter().chain([
+            FAIRPLAY_COMPAT_DYLIB,
+            MUSICBRIDGE_COMPAT_DYLIB,
+            ANISETTE_DAEMON,
+            FAIRPLAYD_DAEMON,
+        ]) {
             let result = bundle
                 .as_ref()
                 .map_err(|e| anyhow!("invalid add-on pair: {e:#}"))
@@ -539,8 +552,13 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
 /// The FairPlay companion, Anisette provider and offline FairPlay daemon are required in every add-on
 /// built from a normal compat directory (they are built by `build guest all` / `build guest compat`).
 pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
-    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 3);
-    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
+    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 4);
+    for name in COMPAT_DYLIBS.into_iter().chain([
+        FAIRPLAY_COMPAT_DYLIB,
+        MUSICBRIDGE_COMPAT_DYLIB,
+        ANISETTE_DAEMON,
+        FAIRPLAYD_DAEMON,
+    ]) {
         let path = dir.join(name);
         let data = std::fs::read(&path).with_context(|| {
             format!("{}: cannot read compat dylib (run `oneios-tool build guest compat` first)", path.display())
@@ -648,7 +666,7 @@ mod tests {
         .collect();
         let files: Vec<_> = COMPAT_DYLIBS
             .into_iter()
-            .chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON])
+            .chain([FAIRPLAY_COMPAT_DYLIB, MUSICBRIDGE_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON])
             .map(|name| file(&format!("addons/{name}"), &signed_macho(true)))
             .collect();
         let bytes = pack(&files).unwrap();
@@ -903,7 +921,12 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dylib = signed_macho(true);
         let expected_cdhash = oneios_tweaks::macho::describe(&dylib).unwrap()[0].cdhash.clone();
-        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
+        for name in COMPAT_DYLIBS.into_iter().chain([
+            FAIRPLAY_COMPAT_DYLIB,
+            MUSICBRIDGE_COMPAT_DYLIB,
+            ANISETTE_DAEMON,
+            FAIRPLAYD_DAEMON,
+        ]) {
             std::fs::write(dir.join(name), &dylib).unwrap();
         }
         let files = compat_files(&dir).unwrap();
@@ -914,6 +937,7 @@ mod tests {
                 ("addons/liboneios-activation.dylib", 0o755),
                 ("addons/liboneios-location.dylib", 0o755),
                 ("addons/liboneios-fairplay.dylib", 0o755),
+                ("addons/liboneios-musicbridge.dylib", 0o755),
                 ("addons/oneios-anisetted", 0o755),
                 ("addons/oneios-fairplayd", 0o755),
             ]
@@ -926,6 +950,7 @@ mod tests {
                  {expected_cdhash} addons/liboneios-activation.dylib\n\
                  {expected_cdhash} addons/liboneios-location.dylib\n\
                  {expected_cdhash} addons/liboneios-fairplay.dylib\n\
+                 {expected_cdhash} addons/liboneios-musicbridge.dylib\n\
                  {expected_cdhash} addons/oneios-anisetted\n\
                  {expected_cdhash} addons/oneios-fairplayd\n"
             )

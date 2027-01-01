@@ -98,4 +98,30 @@ fn main() {
         .flag_if_supported("-std=c++17")
         .warnings(true)
         .compile("oneios_android_sap");
+
+    println!("cargo:rustc-check-cfg=cfg(has_corefp_helper)");
+    if target.contains("aarch64") && target.contains("apple") {
+        println!("cargo:rustc-cfg=has_corefp_helper");
+        for f in [
+            "corefp_helper/elf_loader.h",
+            "corefp_helper/elf_loader.c",
+            "corefp_helper/bionic_shim.h",
+            "corefp_helper/bionic_shim.c",
+            "corefp_helper/corefp_ipc.h",
+            "corefp_helper/corefp_ipc.c",
+            "corefp_helper/x18_trampoline.h",
+            "corefp_helper/x18_trampoline.S",
+        ] {
+            println!("cargo:rerun-if-changed={f}");
+        }
+        cc::Build::new()
+            .file("corefp_helper/elf_loader.c")
+            .file("corefp_helper/bionic_shim.c")
+            .file("corefp_helper/corefp_ipc.c")
+            .file("corefp_helper/x18_trampoline.S")
+            .include("corefp_helper")
+            .flag_if_supported("-std=c11")
+            .warnings(false)
+            .compile("oneios_corefp_helper");
+    }
 }

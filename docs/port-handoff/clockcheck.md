@@ -1,139 +1,94 @@
 # Native guest clock consistency
 
-[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) adds
-[clockcheck](../../runtime/ikernel/tests/clockcheck.c) to the existing
-[guest tests build](../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs).
-The pinned `timebase` test covers absolute time, continuous time and a
-kevent timer. This test also calls the stock Mach clock services, reads
-the boot session and checks the local IOKit clocks from a single iOS process.
-It also matches the port manager and exercises the daemon service directly
-by registering the current process, opening the clock manager, reading the
-base clock identifier through the forwarded method and closing both handles.
-It balances an acquisition and release of the port manager, checks both
-clocks map to one nonzero CoreAudio domain, and exercises notification
-registration and cancellation for types 42 and 24.
-The summary format is unchanged. This verifies the kernel interface
-independently of `clocksyncd` and its XPC listener.
-It starts no network protocol and requests no external clock reference.
+[clockcheck](../../runtime/ikernel/tests/clockcheck.c) extends the pinned `timebase` coverage of absolute and
+continuous time and kevent timers. It tests Mach clocks, boot identity
+and local TimeSync in one guest process, independent of clocksyncd,
+XPC, network synchronization and receiver compatibility.
 
 ## Build and verify
 
-From the checkout with the iOS SDK and 24B156 link stubs installed, run
+With the [iOS SDK and matching stubs](../build/ikernel.md), run
 
 ```sh
-(cd tools/oneios-tool && cargo fmt --all --check)
-(cd tools/oneios-tool && cargo test --locked --offline -p oneios-tool --bin oneios-tool build_ikernel_guest::tests)
-(cd tools/oneios-tool && cargo test --locked --offline -p oneios-phone --lib -- clockcheck::tests run_script_quotes_and_cleans_up stage_files_needs_an_ikernel_and_checks_names)
-(cd runtime/ikernel && cargo test --locked --offline -- clock time_sync:: sysctl_reads_the_shared_commpage_epoch_and_session_id --test-threads=1)
-(cd tools/oneios-tool && cargo build --locked --offline -p oneios-tool --bin oneios-tool)
-T=tools/oneios-tool/target/debug/oneios-tool
-O=out/boot43-clockcheck
-"$T" build ikernel guest --guest-parts tests --out "$O"
-"$T" ios codesign --verify "$O/guest/usr/local/bin/clockcheck"
-"$T" ios macho-check "$O/guest/usr/local/bin/clockcheck"
+oneios-tool build ikernel guest --guest-parts tests --out out/ikernel
+C=out/ikernel/guest/usr/local/bin/clockcheck
+oneios-tool ios codesign --verify "$C"
+oneios-tool ios macho-check "$C"
 ```
 
-The arm64e iOS 27.0 executable has the signing identifier `clockcheck`
-and no entitlements. The builder rejects a duplicate name upstream.
-On SDK 26.5 the pinned `bootfixes` test also needs declarations for
-`pipe2`, `dup3` and Darwin 27's `O_CLOFORK`. A generated header supplies
-them to that test alone. The calls still link against iOS 27 libSystem.
+The [builder](../../tools/oneios-tool/crates/oneios-tool/src/build_ikernel_guest.rs)
+rejects duplicate upstream names. The arm64e iOS 27 test signs as
+`clockcheck` without entitlements. On SDK 26.5 a generated header
+declares `pipe2`, `dup3` and Darwin 27 `O_CLOFORK` for `bootfixes`,
+`kqclear` and `openlock`. Calls link against iOS 27 libSystem.
 
 ## Run on the phone
 
-With One UI active, iOS stopped, the test phone selected and the matching
-native iKernel installed alongside a prepared `ikernel-root`, run
+For an authorized [stopped-root test](../build/v54.md#compare-stopped-root-tests)
+with One UI active and matching iKernel installed, run
+`oneios-tool phone ikernel clockcheck --from out/ikernel`.
+The [phone command](../../tools/oneios-tool/crates/oneios-phone/src/ikernel/clockcheck.rs) checks signing ID and SHA-256, runs just this
+program under `ikernel-root/private/var/tmp` with panel port zero
+and a 30 s timeout, then removes temporary files.
+
+The [standalone alternative](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/clockcheck.md#run-on-the-phone) requires separate
+authorization to change `ikernel/root` with `bin/fwprep` installed.
+Use a fresh output directory, back up the standalone installation first
+and check all previously staged guest files. The runner copies them
+and prepares registry and Data. Restore saved files on failure.
+This path has host coverage only. With the test built above, stage only
+the executable and signed fixture in a fresh directory.
 
 ```sh
-"$T" phone ikernel clockcheck --from "$O"
-```
-
-The [phone command](../../tools/oneios-tool/crates/oneios-phone/src/ikernel/clockcheck.rs)
-selects just `guest/usr/local/bin/clockcheck`, checks its signing identifier
-and verifies the copy by SHA-256. It runs the installed
-`runtime/bin/ikernel` with the test under the root's `/private/var/tmp`,
-panel port zero and a 30-second timeout. It removes the temporary copies.
-This path does not require the standalone `ikernel/root` or a guest overlay.
-
-For an existing **standalone** `ikernel/root` with `bin/fwprep` installed,
-the usual stage and run commands also work. Use a fresh staging directory
-to avoid staging the other test programs. The standalone runner copies all
-already staged guest files into its root and runs the registry and data
-preparation steps.
-
-```sh
-D="$O/standalone"
-"$T" build ikernel rust --out "$D"
+D=out/ikernel/standalone
+oneios-tool build ikernel rust --out "$D"
 mkdir -p "$D/guest/usr/local/bin"
-cp -p "$O/guest/usr/local/bin/clockcheck" "$D/guest/usr/local/bin/"
-"$T" phone ikernel stage "$D"
-"$T" phone ikernel run --timeout 30 /usr/local/bin/clockcheck
+cp -p "$C" "$D/guest/usr/local/bin/"
+oneios-tool phone ikernel stage "$D"
+oneios-tool phone ikernel run --timeout 30 /usr/local/bin/clockcheck
 ```
 
 ## Read the result
 
-A pass starts with `clockcheck ok tb=125/3` and ends with
-`uuid_stable=1 local_clocks=2`. The four intermediate fields are durations.
-The executable prints no wall times, session UUID or clock identifiers.
+A pass starts `clockcheck ok tb=125/3` and ends
+`uuid_stable=1 local_clocks=2`. No wall times or identifiers are printed.
 
-- `wait_us` measures one blocking 10 ms `mach_wait_until` using the 24 MHz
-  counter. Both clocks must advance. Early wakeup fails.
-- `system_span_ns` gives the wider of two `mach_absolute_time` brackets
-  around `SYSTEM_CLOCK`. The system read must lie inside each bracket after
-  truncating fractional nanoseconds.
-- `wall_span_us` gives the wider `gettimeofday` bracket. The corresponding
-  `CALENDAR_CLOCK` read must fall inside it at microsecond precision.
-- `boot_gap_us` gives the larger distance of calendar time minus
-  `kern.boottime` outside the measured Mach sampling window. It must be
-  below 100 ms, the fresh-session bound in the
-  [commpage tests](../../runtime/ikernel/src/commpage.rs). A wall-clock
-  correction can move that difference independently of the Mach counter.
+| Field | Requirement |
+| --- | --- |
+| `wait_us` | Both clocks advance. A 24 MHz `mach_wait_until` wait reaches at least 10,000 µs. |
+| `system_span_ns` | Wider of two `mach_absolute_time` brackets. Each SYSTEM_CLOCK read fits its bracket after truncating fractional nanoseconds. |
+| `wall_span_us` | Wider `gettimeofday` bracket. CALENDAR_CLOCK fits each at µs precision. |
+| `boot_gap_us` | Maximum distance of calendar minus `kern.boottime` outside Mach sampling, below 100 ms per [commpage tests](../../runtime/ikernel/src/commpage.rs). Wall corrections can change it independently. |
 
-The boot time and a valid, nonzero, NUL-terminated `kern.bootsessionuuid`
-must stay stable across the wait. The test reads the base clock ID and Mach
-domain from the [local TimeSync manager](../../runtime/ikernel/src/iokit/time_sync.rs)
-using client type 42. It matches both services by `ClockIdentifier`, checks
-each registry ID and timebase, then converts three adjacent ticks through
-scalar selectors 0 and 1. The three values cover every fractional phase at
-125/3 ns per tick. Each result must round-trip to its exact original tick.
+Boot time and a valid nonzero NUL-terminated `kern.bootsessionuuid`
+stay stable **within** the run. Type 42 returns base clock ID and Mach
+domain. Match both services by `ClockIdentifier`, registry ID and timebase.
+Selectors 0/1 round-trip three adjacent ticks exactly, covering all 125/3
+fractional phases. Through the daemon user client register, open, read
+and close handles. Balance port manager references, require one nonzero
+CoreAudio domain and subscribe/cancel for types 42 and 24.
 
-A failed check exits 1 with `clockcheck fail check=<name> code=<number>`.
-The code is the Mach or system error for failed calls, the selector for a
-scalar count mismatch, or zero for a failed comparison.
+Failure exits 1 with `clockcheck fail check=<name> code=<number>`.
+The code is a Mach/system error, selector for scalar-count mismatch,
+or zero for a comparison failure.
 
 ## Validation
 
-On Linux, 13 guest builder tests, four phone command tests and 11 selected
-iKernel clock, TimeSync and sysctl tests passed. All 67 generated programs
-passed signature and import checks with SDK 26.5 and iOS 27 stubs, including
-`clockcheck` (39 imports), `bootfixes` (82) and `timebase` (10).
-That build skipped four Metal tests. The [current Linux builder](../building.md#native-runtime-build-ikernel-and-phone-ikernel)
-uses the xtool SDK and embeds their shader source.
+On the [S24 Ultra stopped root](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/clockcheck.md#validation), the old iKernel
+failed `clock_ports code=0`. Updated runs all reported zero boot gap,
+stable UUID and two local clocks.
 
-On the S24 Ultra with One UI active, the previous native iKernel failed
-the distinct clock port check with `clockcheck fail check=clock_ports code=0`.
-Three runs against the updated iKernel and the same inactive takeover root
-passed. Each returned `tb=125/3`, `uuid_stable=1` and `local_clocks=2`.
-The session UUID check compares two reads **within** each run.
+| Check | Wait (µs) | System bracket (ns) | Calendar bracket (µs) |
+| --- | ---: | ---: | ---: |
+| Before Boot 43, run 1 | 10,091 | 3,583 | 2 |
+| Run 2 | 10,094 | 3,542 | 2 |
+| Run 3 | 10,089 | 2,875 | 2 |
+| Boots 44 and 45 | 10,102 and 10,081 | — | — |
+| 24C69 daemon handles | 10,086 | — | — |
+| 24C69 domains, subscriptions and references | 10,110 | — | — |
 
-| Run | Wait (µs) | System bracket (ns) | Calendar bracket (µs) | Boot gap (µs) |
-| --- | ---: | ---: | ---: | ---: |
-| 1 | 10,091 | 3,583 | 2 | 0 |
-| 2 | 10,094 | 3,542 | 2 | 0 |
-| 3 | 10,089 | 2,875 | 2 | 0 |
-
-The evidence is line 1 of each `clockcheck-prior.log`, `clockcheck-1.log`,
-`clockcheck-2.log` and `clockcheck-3.log` in the local
-`out/session-logs/2026-12-14/boot43/` directory. This directly exercises
-the guest executable without a full iOS boot. The standalone root path
-was host-tested only. External synchronization and receiver compatibility
-remain outside this test.
-
-On 2026-12-16 the extended fixture passed on the stopped S24 Ultra takeover
-root with the 24C69 runtime. It measured a 10,086 µs wait, two local clocks
-and zero boot gap. The new checks exercise the daemon user client and its
-local clock handles. The subsequent test with domain mapping, subscriptions
-and manager reference counting passed on the same phone with a 10,110 µs
-wait, two local clocks and zero boot gap.
-See [clock service registration](boot42-clock.md#native-24c69-clock-daemon)
-for the separate test with the live Apple daemon.
+The [PR 275](https://github.com/akshaynexus/OneiOS/pull/275) Linux build verified signatures and imports for
+67 programs including clockcheck (39 imports), bootfixes (82) and
+timebase (10). It skipped four
+Metal tests now built with embedded shader source. See [clock service registration](boot42-clock.md#native-24c69-clock-daemon)
+for live daemon results.

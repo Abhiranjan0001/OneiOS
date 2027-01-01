@@ -1,373 +1,269 @@
-# The scanout link: GPU host frames to xnuhost's panel, with no copy
+# Native scanout protocol
 
-This is the whole protocol between `ikernel-gpuhost` (the GPU host, GPL-3.0-or-later) and `xnuhost --mode ikernel`
-(the panel's owner, MIT). It is written so the receiving side can be implemented from this text alone: no code of
-the GPU host is needed or should be copied into xnuhost.
+<a id="the-scanout-link-gpu-host-frames-to-xnuhosts-panel-with-no-copy"></a>
 
-## What it replaces
+[GPU host](src/scanout.rs) (GPL-3.0-or-later) · [Panel receiver](../xnuhost/src/ikernel_host/scanout_link.rs) (MIT) · [Frame timing](../../docs/gpu-native.md)
 
-In iDroid the GPU host hands each presented frame to an Android app as an `AHardwareBuffer`, and the app puts it on
-a SurfaceFlinger layer (the "display link"). In OneiOS there is no app and no SurfaceFlinger while iOS runs: xnuhost
-owns the DRM device and flips the panel itself with atomic KMS. The scanout link gives xnuhost the same buffers as
-dma-buf file descriptors, each with its layout and an acquire fence, so xnuhost imports each buffer once as a DRM
-framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a pixel on the CPU on either side.
+<a id="what-it-replaces"></a>
+## Direct scanout and relay paths
+
+iDroid sends `AHardwareBuffer` images to an Android app and SurfaceFlinger. In takeover,
+`xnuhost --mode ikernel` owns DRM. `ikernel-gpuhost` passes gralloc dma-bufs and fences
+directly to it. Each buffer needs one KMS import per connection and no CPU pixel copy.
+Implement the receiver from this contract. Keep GPL GPU host code out of xnuhost.
 
 ### Automatic profile startup
 
-Before stopping Android, the [switch](../scripts/oneios_switch.sh) checks automatic
-profiles against the reported Mali models and codenames. For other automatic
-profiles it runs `ikernel-gpuhost --check-metal` without scanout or a socket.
-Success requires exit 0 and `gpu-host: hardware Metal ready`.
+Before stopping Android, the [switch](../scripts/oneios_switch.sh) checks
+[known incompatible devices](../../docs/gpu-paths.md#automatic-profile-graphics).
+For other automatic profiles it runs `ikernel-gpuhost --check-metal` without a socket
+or scanout. Require exit 0 and `gpu-host: hardware Metal ready`. Known refusals and
+specific missing Vulkan requirements start with `PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`.
+The switch selects the reason before OneOS's 400-character limit. Missing libraries,
+timeouts and generic creation errors stop startup with their own diagnostics.
 
-The switch starts its refusal with `PREFLIGHT REFUSED: ONEIOS_GPU_UNSUPPORTED`
-for a known device or a failed probe that names a missing Vulkan requirement.
-It selects the reason before applying OneOS's 400-character limit. Mali refusals
-refer to [OneiOS #549](https://github.com/akshaynexus/OneiOS/issues/549).
-Timeouts, missing libraries, and generic device creation failures still stop the
-switch and keep their own diagnostics. These paths are host-tested only.
+Automatic profiles require `ikernel-gpu-host=auto` and the bundled binary during
+[configuration](../xnuhost/src/config.rs). Supported NativeMetal sessions use
+[direct KGSL](../xnuhost/src/ikernel_host/run.rs) without starting this process or
+waiting for its readiness markers.
 
-With `ONEIOS_REQUIRE_METAL=1`, xnuhost waits for
-`gpu-host: hardware Metal ready on @oneios-ikernel-gpu` before it starts iKernel.
-The GPU host sends that line immediately before the ordinary listening line and
-only after it has a scanout window, Reims has opened a hardware Vulkan device
-for Metal, and the graphics device has completed its startup handshake.
-The selected Vulkan loader can be Turnip or Android's driver. Reims filters
-software and virtual devices before choosing a GPU. An older library without
-the hardware confirmation API fails this check. Install the GPU host and
-Reims library together from the same runtime.
-
-The readiness line proves device creation. To confirm on a phone, check for
-`reims-vgpu: hardware Metal via Vulkan on` with the GPU name, the readiness
-line and a presented frame, then verify the display and return to Android.
-Sessions without the requirement keep the ordinary listening handshake.
+For Reims with `ONEIOS_REQUIRE_METAL=1` the supervisor waits for
+`gpu-host: hardware Metal ready on @oneios-ikernel-gpu` before starting iKernel.
+This precedes `listening` and requires the scanout window, Reims hardware
+confirmation API, hardware Vulkan and device handshake. Match the host and library.
+Other Reims sessions use `listening`. These checks have host coverage. Verify
+[the first visible frame and recovery](../../docs/gpu.md#automatic-profile-graphics) separately.
 
 ### Reims and guest connections
 
-[Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)
-has an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
-The KMS link still uses the presented surfaces and fences described below.
+The following guest operations use a separate link. OneiOS leaves [Reims 3b899cbd](https://github.com/steelbrain/reims-vgpu/commit/3b899cbdf39314775630789ea9969b660c89e82a)'s
+optional `scanout_written` dirty callback unset.
 
-Reims batches 48-byte `RGFX_CMD_BUFFER_CREATE` records with other lifecycle commands.
-The host checks each record's type, size and context before posting any part of the batch.
-A rejected batch blocks the next synchronous pipeline creation while the guest flushes
-pending work. The [wire test](tests/wire.rs) compares each lifecycle command's accepted
-batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/3b899cbdf39314775630789ea9969b660c89e82a/guest/kext/src/RgfxSubmitGate.hpp),
-including the zero size for commands that must be sent separately.
+- Validate type, size and context of **all** lifecycle records before posting a batch.
+  `RGFX_CMD_BUFFER_CREATE` takes 48 bytes. Zero means standalone. Rejection blocks the
+  next synchronous pipeline creation while the guest flushes. The [wire test](tests/wire.rs)
+  compares sizes against the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/3b899cbdf39314775630789ea9969b660c89e82a/guest/kext/src/RgfxSubmitGate.hpp).
+- On guest exit the [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
+  wakes completion and shared-event waits. Watcher or epoll registration failure restores
+  peer checks every 200 ms or at the earlier guest deadline. Finish pending device
+  imports before reclaiming blocks.
+- On a texture size cache miss, try the [direct query](https://github.com/tiann/iDroid/pull/2124).
+  Missing symbols, API errors or malformed results use control ring 0.
 
-A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
-wakes blocked completion and shared-event waits when that guest exits. If epoll registration or the
-watcher fails, these waits resume 200 ms peer checks and honor any earlier guest deadline.
-The host still waits for the device to finish outstanding surface imports before reclaiming blocks.
-On a texture size cache miss the host uses [the direct Reims query](https://github.com/tiann/iDroid/pull/2124)
-when available. Missing symbols, API errors and malformed answers fall back to control ring 0.
-Neither change adds a packet to the scanout link.
+The host supplies a matching `RvgMemoryRangeFile` for the IOSurface range when it
+can seal the memfd against resizing. Reims duplicates the descriptor. Retired
+ranges stay eligible for hole punching. The address-only fallback keeps the same
+wire version.
 
-## The buffers
+The optional `rvg_android_reclaim_unused() -> uint32_t` export runs on the Android
+memory pressure worker. Bit 0 reports an idle pool trim request and bit 1 a
+successful jemalloc purge. Older libraries omit the export and keep the bionic
+purge. No guest wire change is required. Region blocks use the tightest free span
+that satisfies their alignment and retain both unused fragments.
 
-The GPU library (reims-vgpu) presents into a direct Android native window or its `AImageReader` fallback. The GPU
-host owns the gralloc buffers and reuses them as a ring of `IMAGES` buffers (4 by default,
-`--scanout-images N`, 2 to 8), never one per frame. For each buffer the GPU host takes the dma-buf file descriptor
-out of the buffer's native handle (its first fd) and sends it once.
+<a id="the-buffers"></a>
+## Buffer layout and modifiers
 
-| Field | Value on the S24 Ultra (1440x3120 @ 120 Hz) |
-|---|---|
-| width, height | the allocated scanout-window mode: rotated guest mode by default, or `--scanout-mode WxH` when supplied |
-| fourcc | `DRM_FORMAT_ABGR8888` (`"AB24"`) for gralloc RGBA8 or `DRM_FORMAT_XBGR8888` (`"XB24"`) for RGBX8, or `DRM_FORMAT_ABGR2101010` (`"AB30"`) for negotiated direct-window RGB10A2. The receiver prefers the opaque XB24 alias of AB24 on the primary plane. |
-| stride | bytes per row (gralloc's stride in pixels x 4) |
-| offset | byte offset of the first pixel in the dma-buf (0 for Qualcomm's gralloc) |
-| modifier | Direct window uses `DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`) only on a confirmed Qualcomm UBWC handle. The request bit and `--scanout-modifier HEX` cannot prove compression. |
+Use the first fd of each native handle. Reims presents through a [direct window](src/scanout_window.rs)
+or an SDR `AImageReader` ring. `--scanout-images N` accepts 2–8, default 4.
+The direct window advertises four minimum undequeued buffers and can negotiate five
+or six images with Vulkan. Outstanding frames cannot exceed the ring.
 
-For direct 8-bit RGBA slots without CPU access, a compression request adds
-`GRALLOC_USAGE_PRIVATE_ALLOC_UBWC` (bit 28). Allocation refusal or an unknown
-handle with this bit retries linear with CPU read access. A confirmed linear
-handle uses the linear modifier. The receiver tests non-linear KMS imports.
+| Field | Contract |
+| --- | --- |
+| Dimensions | Allocated mode, normally rotated guest size. `--scanout-mode WxH` overrides it. One layer, positive dimensions, stride at least width. |
+| Format | RGBA8 → `DRM_FORMAT_ABGR8888` (`AB24`, prefer opaque `XB24` on the primary plane), RGBX8 → `DRM_FORMAT_XBGR8888` (`XB24`), negotiated RGB10A2 → `DRM_FORMAT_ABGR2101010` (`AB30`). |
+| Pitch and offset | Actual gralloc stride in pixels × 4 bytes. First pixel offset is 0 on Qualcomm. Keep visible `SRC_W` even when importing a pitch-padded framebuffer on Exynos. |
+| Modifier | `DRM_FORMAT_MOD_LINEAR` (0) or confirmed layout. Test non-linear imports with KMS. |
 
-Scanout uses the format and pitch reported by the allocated buffer. The negotiated direct window
-can carry SDR and HDR in one AB30 ring. The renderer supplies the final RGB transfer per frame.
-The window still rejects Android PQ, HLG and extended-range dataspaces. AImageReader stays SDR.
-See [native HDR presentation](../../docs/hdr.md) for capability gates and validation.
+For 8-bit RGBA without CPU access a Qualcomm compression request sets
+`GRALLOC_USAGE_PRIVATE_ALLOC_UBWC` (bit 28). Only the private handle confirms
+`DRM_FORMAT_MOD_QCOM_COMPRESSED` (`0x0500000000000001`). A linear handle wins over
+a request. Refused or unverifiable UBWC retries linear with `CPU_READ_RARELY`
+without mapping pixels. Elsewhere use `GraphicBufferMapper::getPixelFormatModifier`
+when available, then linear. See [linear fallback](#xnuhost-to-gpu-host).
+
+A negotiated AB30 ring carries SDR and tagged HDR. The direct window rejects
+Android PQ, HLG and extended-range dataspaces. [HDR](../../docs/hdr.md) uses a
+per-frame transfer supplied by the renderer.
 
 ## One-shot screen snapshot
 
-On Android the GPU host listens on the abstract Unix stream socket `oneios-screen-snapshot`
-while direct scanout is in use. Access is restricted to root via `SO_PEERCRED`. Connecting requests
-one frame from the awake, upright SDR compositor. A dedicated worker uses the Reims display-frame
-readback and closes the connection after sending the result. The readback includes compositor color
-processing and precedes calibration, tint and brightness applied by the physical display.
+Use `oneios-tool phone screenshot --out PATH`. On Android direct scanout, a root
+connection (`SO_PEERCRED`) to the abstract Unix **stream** `oneios-screen-snapshot`
+requests one awake, upright SDR frame. A [worker](src/snapshot.rs) reads the
+compositor output after color processing and before panel calibration, tint and
+brightness. It closes after one result or without a header on failure. Socket write
+timeout is five seconds.
 
-When NativeAdreno draws the compositor (`ikernel-native-adreno-compositor=1`, the NativeMetal V2 plug-in, as on
-the Tab S9), its frames reach the panel through the panel copy ring, past Reims, and Reims has no frame to read.
-The host then reads the ring's buffer on the glass instead (`panel_copy::snapshot`): it waits for that copy's
-fence, keeps the buffer from the copies while it maps the dma-buf, and swaps its RGBA8 into BGRA8 in row strips
-on all cores. That picture is in the panel's own orientation (2560x1600 on the Tab S9), after the quarter turn.
+The 24-byte header contains `OSSP` and five little-endian `u32` values in order.
+Width and height are each at most 8192, format is 2 (BGRA8), transfer is 0
+(full-range sRGB) and payload length is at most 64 MiB. Rows run top to bottom
+with four bytes per pixel and no padding. The CLI saves an opaque sRGB PNG.
 
-The 24-byte header begins with `OSSP`, followed by five little-endian `u32` fields for width,
-height, pixel format `2` (BGRA8), color transfer `0` (full-range sRGB), and payload length.
-The top-to-bottom payload has four bytes per pixel with no row padding. It is limited to 64 MiB
-and each dimension is limited to 8192 pixels. If the compositor cannot provide the frame, the
-connection closes without a header. A held request has a five-second socket write timeout.
+<a id="the-socket"></a>
+## Socket type and descriptor transfer
 
-## The socket
+Use `AF_UNIX`, `SOCK_SEQPACKET`, one 64-byte message and at most one `SCM_RIGHTS` fd
+per packet. xnuhost accepts one GPU host and immediately closes extra connections.
+`--scanout SOCKET` takes a filesystem path, an abstract address (default
+`@oneios-scanout`) or `fd:N`, a connected socketpair end inherited across `exec`.
+The last needs no listener and cannot reconnect.
 
-- `AF_UNIX`, `SOCK_SEQPACKET`. One message per packet. Every packet is exactly 64 bytes (below), carrying at most
-  one file descriptor as `SCM_RIGHTS`.
-- xnuhost listens; the GPU host connects. The address is given to the GPU host as `--scanout SOCKET`: a filesystem
-  path, `@name` for the abstract namespace, or `fd:N` for a connected socket xnuhost made with `socketpair` and left
-  open across the GPU host's `exec` (then xnuhost does not listen at all). The default abstract name is
-  `oneios-scanout`.
-- One GPU host connection at a time. A second connection while one is open is refused (closed at once).
-- Either side may close the socket at any time. Everything one connection established (the buffers, the frames)
-  ends with it: the receiver removes every framebuffer it made from this connection's buffers once they are off the
-  screen and closes their dma-buf fds; the GPU host takes every frame it sent back as released.
-- After the link ends the GPU host connects again at its next presented frame, at most once every 500 ms (no retry
-  loop runs while no frame is presented). With `fd:N` there is no reconnection: the link is over for good.
+Either peer can close. The GPU host reclaims outstanding frames and retries on a
+subsequent present at most once per 500 ms. xnuhost removes imported framebuffers
+once offscreen and closes their dma-bufs. Reset registration and HDR validation
+on every connection.
 
-## The packet
+<a id="the-packet"></a>
+## Packet layout
 
-All fields little-endian, no padding beyond what is listed. 64 bytes.
+Version 1 uses packed little-endian fields. Zero unused fields and ignore them on
+receipt. Close the link and received descriptors on wrong size, version, message
+kind, ordering or fd count.
 
 | Offset | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 4 | `magic` | the message kind (below) |
 | 4 | 4 | `version` | `1` |
 | 8 | 8 | `buffer` | the buffer's id (gralloc's 64-bit buffer id), unique for the life of the GPU host |
-| 16 | 4 | `seq` | the frame's sequence number (1, 2, 3, ... per GPU host; never 0) |
+| 16 | 4 | `seq` | the frame's sequence number (1, 2, 3, ... per GPU host, skipping 0) |
 | 20 | 4 | `flags` | as the message kind says |
 | 24 | 4 | `width` | pixels |
 | 28 | 4 | `height` | pixels |
 | 32 | 4 | `stride` | bytes per row |
 | 36 | 4 | `offset` | bytes |
 | 40 | 4 | `fourcc` | DRM format |
-| 44 | 4 | `refresh_mhz` | the refresh the GPU host paces to, in millihertz (120000); 0 unknown |
+| 44 | 4 | `refresh_mhz` | the refresh the GPU host paces to, in millihertz (120000), 0 unknown |
 | 48 | 8 | `modifier` | DRM format modifier |
-| 56 | 8 | `time_ns` | `CLOCK_MONOTONIC` nanoseconds, as the message kind says; 0 unknown |
-
-A field a message kind does not use is 0 and is ignored by the receiver. A packet of another size, an unknown
-`magic`, a `version` other than 1, or a file descriptor where none is allowed (or none where one is required) is a
-protocol error: the side that sees it closes the link (closing any descriptor it received).
+| 56 | 8 | `time_ns` | `CLOCK_MONOTONIC` nanoseconds, as the message kind says, 0 unknown |
 
 ## GPU host to xnuhost
 
 ### `HELLO`: `magic = 0x4c48534f` ("OSHL")
 
-The first packet of a connection. `width`, `height`, `fourcc`, `refresh_mhz` are the mode the GPU host draws.
-No descriptor.
+First packet only. Send `width`, `height`, `fourcc` and `refresh_mhz`. No fd.
+[HELLO](src/scanout.rs) always advertises AB24 (`DRM_FORMAT_ABGR8888`).
+Use `BUFFER.fourcc` for the actual layout.
 
 ### `BUFFER`: `magic = 0x4642534f` ("OSBF")
 
-A buffer of the ring, sent once per connection before its first `FRAME`. `buffer`, `width`, `height`, `stride`,
-`offset`, `fourcc`, `modifier` are set. Exactly one descriptor: the buffer's dma-buf, a duplicate the receiver owns.
+Before the first `FRAME` for each id send `buffer`, dimensions, `stride`, `offset`,
+`fourcc` and `modifier` with one owned dma-buf duplicate. Ordinarily `flags=0`.
 
-With nonzero HDR bits in `READY`, the GPU host can send a disposable AB30 `BUFFER` with
-`flags=2` and a nonzero id before registering any buffers. The receiver imports it, tests SDR
-and candidate HDR states with atomic `TEST_ONLY`, destroys the framebuffer, and replies with a
-`READY` echoing the id in `buffer` and only the passing HDR bits. The sender waits at most 250 ms
-at startup. The test creates no ring entry and receives no `RELEASED`. A new socket requires a
-new test. Ordinary `BUFFER` packets keep flags zero.
+1. Import with `DRM_IOCTL_PRIME_FD_TO_HANDLE` and `DRM_IOCTL_MODE_ADDFB2`.
+   Set `handles[0]`, `pitches[0]=stride`, `offsets[0]=offset` and fourcc. For
+   non-linear layouts add `DRM_MODE_FB_MODIFIERS` and `modifier[0]`.
+2. Cache by id. Log failed imports once per id and release their frames without flipping.
 
-The receiver imports it once: `DRM_IOCTL_PRIME_FD_TO_HANDLE` on the dma-buf, then `DRM_IOCTL_MODE_ADDFB2` with
-`handles[0]`, `pitches[0] = stride`, `offsets[0] = offset`, the fourcc, and (with `DRM_MODE_FB_MODIFIERS` and
-`modifier[0] = modifier`) the modifier where it is not `DRM_FORMAT_MOD_LINEAR`. It keeps the framebuffer by `buffer`
-for the connection's life. A buffer it cannot import is answered by `RELEASED` for each of its frames without a
-flip, and the receiver logs why once.
+**HDR preflight** precedes registration when `READY` advertises transfers. Send
+a disposable AB30 `BUFFER` with nonzero id and `flags=2`. Import, run atomic
+`TEST_ONLY` for SDR and candidate transfers, destroy and reply `READY` with the
+id and passing bits. Wait at most 250 ms. No ring entry or `RELEASED` results.
+A retained swapchain may retest the first real AB30 buffer on reconnect.
+HDR requires an AB30 buffer and a transfer that passed [the KMS test](../xnuhost/src/ikernel_host/scanout_link.rs).
+An advertised transfer alone is insufficient.
 
 ### `FRAME`: `magic = 0x5246534f` ("OSFR")
 
-A presented frame in buffer `buffer`, sequence `seq`. `time_ns` is when iOS's compositor gave the swap (its
-SwapEnd), 0 unknown. `flags` bit 0 (`ACQUIRE_FENCE`): exactly one descriptor is attached, a sync_file that signals
-when the GPU has finished drawing the frame; without it the frame is ready now. Bits 1 and 2 select mutually exclusive full-range BT.2020 RGB
-PQ and HLG respectively. Both clear means SDR, including in AB30. Other bits are zero. HDR needs
-a successful test for that transfer and an AB30 buffer. Unqualified frames are released without display.
-The receiver changes connector color in the same atomic request as the frame. A failed HDR commit
-other than `EBUSY` withdraws that transfer with another `READY`.
+Send `buffer`, nonzero `seq` and compositor SwapEnd `time_ns`. Bit 0
+(`ACQUIRE_FENCE`) requires one sync_file. Otherwise the frame is ready.
+Bits 1 and 2 are mutually exclusive full-range BT.2020 RGB PQ and HLG.
+Neither means SDR. Reject other bits. Release unqualified HDR without display.
 
-The receiver flips it: an atomic commit of the primary plane's `FB_ID` with the plane's `IN_FENCE_FD` set to the
-acquire fence (or -1), and the CRTC's `OUT_FENCE_PTR`. It never waits for the acquire fence on the CPU: the display
-engine waits. It closes the acquire fence after the commit.
-
-Frames come no faster than the GPU host's ring allows (at most `IMAGES` frames are unreleased at once). When a newer
-`FRAME` arrives before an older one has been committed, the receiver may skip the older one (mailbox): it then
-releases the skipped frame at once, with the skipped frame's own acquire fence attached as the release fence when
-it had one (so the GPU host does not draw into it before the GPU finished it), or with no fence.
+Commit primary `FB_ID`, plane `IN_FENCE_FD` (or −1), the output fence request and
+any connector color change atomically. Let KMS wait on the GPU. Close the
+acquire fd after success. On `EBUSY` keep the pending frame, transfer and fence.
+A newer frame can replace it. Any other HDR commit failure withdraws that
+transfer via `READY`.
 
 ### `FORGET`: `magic = 0x4746534f` ("OSFG")
 
-`buffer` will not be presented again on this connection (the GPU host replaced its queue). No descriptor. The
-receiver removes its framebuffer once no commit shows or queues it, and closes its dma-buf.
+Retire `buffer` permanently on this connection, without an fd. Destroy the
+framebuffer and close its dma-buf only once pending and displayed uses finish.
 
 ## xnuhost to GPU host
 
 ### `READY`: `magic = 0x4452534f` ("OSRD")
 
-Sent at connection (after the receiver has read `HELLO`) and whenever it changes. `flags` bit 0 (`SHOWING`): xnuhost
-owns the panel and flips the frames it is sent. With bit 0 clear (One UI is in front, the panel is off, a mode set
-is in progress) the GPU host sends no `FRAME`: it hands each presented image back to its queue at once and counts it
-as dropped. `refresh_mhz` is the panel's current refresh (120000 at 120 Hz). No descriptor.
+Reply to `HELLO` and report changes with panel `refresh_mhz` and no fd.
 
-Bits 1 (PQ) and 2 (HLG) advertise candidate transfers, refined by the disposable buffer test above.
-Peers without this extension leave these bits clear and continue to exchange SDR buffers.
-The GPU host sends no `FRAME` before the first `READY` with `SHOWING`.
+| Bit | Action |
+| --- | --- |
+| 0, `SHOWING` | Send frames only while set. Otherwise immediately return images to the queue and count drops (One UI, screen off or modeset). |
+| 1, 2 | Advertise PQ and HLG, narrowed by AB30 preflight. Legacy peers leave both clear for SDR. |
+| 3, `REQUIRE_LINEAR` | On unsupported non-linear KMS import, request linear buffers. The direct window recreates slots once and forgets old ids. |
 
 ### `RELEASED`: `magic = 0x4c52534f` ("OSRL")
 
-The frame `seq` (and its `buffer`) is off the screen and may be drawn into again. Every `FRAME` gets exactly one
-`RELEASED`, shown or skipped. `flags` bit 0 (`RELEASE_FENCE`): exactly one descriptor is attached, a sync_file that
-signals when the display engine has stopped reading the buffer; the GPU host's next draw into the buffer waits for
-it on the GPU. `time_ns` is the host's monotonic timestamp just after the frame's atomic KMS commit succeeded,
-or zero for a skipped frame. This measures software commit timing. Optical latency and GPU completion require
-separate measurements.
+Return each `seq` and `buffer` exactly once on a live link. Bit 0 (`RELEASE_FENCE`)
+requires one sync_file. Pass it to the GPU queue before reuse. `time_ns` records
+the original successful software commit, zero for a skipped frame.
 
-The GPU host logs compact batches of successful commits while the panel is showing. In
-`the scanout: KMS us 1000000 +8333,8334` the first stamp is absolute in monotonic microseconds.
-Adding the deltas gives 1008333 and 1016667. A single stamp has no suffix. Batches are disjoint,
-so include the gap between consecutive batches. The link reader flushes after a second of commit
-time, at 128 stamps, on a panel transition or when the link closes. Allow for the replacing frame
-and one batch of continued activity after a measured transition. A partial final batch may still
-be pending if the display stops updating. Group by the embedded times, since a log line arrives
-after the individual commits.
+| Case | Fence returned |
+| --- | --- |
+| Replaced frame, standard DRM | Replacing commit's `OUT_FENCE_PTR` or no fd after completed flip. |
+| Replaced frame, Qualcomm SDE self-release | Previous frame's own `output_fence` when available. Keep the new fence for busy retries and blanking. |
+| Skipped, failed or blanked before commit | Frame's own acquire fence if present. |
+| Last displayed frame on blank or stop | Restoration fence when available. |
 
-When a frame is released: a frame on the screen is released by the commit that replaces it. The receiver sends its
-`RELEASED` either with that replacing commit's `OUT_FENCE_PTR` fence attached, as soon as the replacing commit is
-made, or with no fence once the replacing commit's flip has completed. Releasing earlier (as soon as a newer frame
-is committed, with the newer commit's out fence) keeps the ring short at 120 Hz: with `IMAGES = 4`, one buffer is
-on the glass, one is queued in KMS, one is drawn by the GPU and one is free.
+<a id="order-and-ownership-in-short"></a>
+## Link lifecycle and descriptor ownership
 
-## Order and ownership, in short
+`HELLO` → `READY(SHOWING)` → optional HDR test → `BUFFER` → `FRAME`.
+The replacing commit releases the previous frame. A four-image ring can hold
+one displayed, one queued, one drawing and one free. Before return send
+`READY` without `SHOWING`, restore the framebuffer and release all holds.
+Resume with a fresh `SHOWING` indication. The recipient owns each received fd
+until it closes or transfers it.
 
-1. GPU host connects, sends `HELLO`. xnuhost answers `READY` (`SHOWING` set once it owns the panel).
-2. For each presented image: `BUFFER` (first time on this connection, dma-buf attached), then `FRAME` (acquire
-   fence attached when there is one).
-3. xnuhost commits the frame, and sends `RELEASED` for the frame it replaced (release fence attached when there is
-   one).
-4. On switch-back to One UI: `READY` without `SHOWING`; xnuhost releases every frame it still holds. On return:
-   `READY` with `SHOWING`; the next presented image is flipped.
-5. On close: each side drops all state of the connection; the receiver removes its framebuffers once they are off
-   the screen.
+<a id="the-gpu-hosts-switches-for-it"></a>
+## GPU host arguments and frame timing
 
-Every received descriptor is owned by the receiver of the packet and must be closed by it (after the import for a
-dma-buf only when the framebuffer is removed, after the commit for an acquire fence, after the GPU queue took it for
-a release fence).
+[The host argument parser](src/main.rs) accepts the following scanout options.
 
-## The GPU host's switches for it
-
-```
-ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-mode WxH] [--scanout-images N] [--scanout-modifier HEX] GPU-SOCKET
+```text
+ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-mode WxH]
+                [--scanout-turn 0|90|270] [--scanout-images N]
+                [--scanout-modifier HEX] GPU-SOCKET
 ```
 
-`--mode WxH` sets the guest's virtual display. `--scanout-mode WxH` independently sets the GPU window and DMA-BUF
-dimensions sent to xnuhost; it is used on macOS iKernel boots to render directly at the panel's KMS size and avoid
-requiring scaling support from the physical display pipes.
+`--mode` sets the guest display. `--scanout-turn` rotates clockwise. With no
+`--scanout-mode`, 90° and 270° exchange width and height. See the [Fold5 measurement](../../docs/foldables.md).
+Independent scanout size avoids physical pipe
+scaling on macOS. `--display RELAY` selects the mutually exclusive iDroid app link.
 
-`--display RELAY` (iDroid's Android app link) stays available; `--scanout` and `--display` are exclusive. The
-GPU host's log lines for the link start with `the scanout:`; once a second while frames flow:
-`the scanout: N frames to the panel in T s (P presents asked, R released, D dropped, W waits for release, H held)`.
+[Scanout counters](src/scanout.rs) report on the first successful send
+after at least one second of activity. Interpret the two parts separately.
 
-The wire header check covers the optional present wait record, including
-its offset, the no-generation flag, event ID, value, timeout and flags.
-Run it from the GPU host crate with
-`REIMS_VGPU_SRC=/path/to/patched/reims-vgpu cargo test --test wire -- --ignored`.
+- `the scanout: N frames to the panel in T s` counts frames sent to xnuhost.
+  The parentheses give presents asked, released, dropped, waits for release
+  and frames still held.
+- `commits:` uses `RELEASED.time_ns` while `SHOWING`. A zero timestamp
+  increments `unshown`. Increasing timestamps supply intervals, elapsed ns,
+  counts above 12.5 and 20 ms and the longest gap rounded up to µs. Carry
+  the last timestamp across reports and reset it on a `SHOWING` transition.
+
+In `the scanout: KMS us 1000000 +8333,8334`, monotonic commit times
+are 1000000, 1008333 and 1016667 µs. A single timestamp has no suffix. Keep gaps
+between batches. Flush after one second of commits, 128 stamps, a backward
+timestamp, a panel transition or disconnect. Allow a replacement frame and another batch after the
+sample. Idle can leave a partial batch pending. Use embedded times, separate
+from log delivery, GPU completion and optical latency.
+
+[Verify the wire](../../docs/port-handoff/gpu-patches.md#replay-and-verify)
+against the exact patched Reims headers. The test also checks the optional
+present-wait offset, no-generation flag, event id, value, timeout and flags.
 
 ### Optional surface retirement
 
-SURFACE_RAM returns the size in out[0] and optionally advertises polling
-as bit 0 of out[1]. SURFACE_POLL (18) accepts up to 16 IOSurface IDs
-after their last release. Bit i in out[0] is set only when input i has no
-host block, including blocks being made, released or quarantined.
-SURFACE_CLIENT_GONE (19) takes one previously issued client ID and echoes
-it in out[0] after disconnect and context cleanup, returning zero while
-live. A missing capability keeps SURFACE_GONE synchronous. An unsuccessful
-or malformed query never allows page reuse.
-## NativeAdreno ABI bring-up
+On the [guest link](src/gpulink.rs), `SURFACE_RAM` returns size in `out[0]` and
+may set polling bit 0 of `out[1]`. Otherwise `SURFACE_GONE` stays synchronous.
 
-`ikernel-gpuhost --check-native-adreno-submit FILE` validates the raw
-NativeAdreno ABI v2 Method 21 request body against the pinned Adreno740
-header (`0bd6c5e4528833401bd635224862c3f111587866`). Supply the body without
-the IOKit envelope. The command checks the header, counts and record lengths
-without opening a GPU device. `gpuhost::native_adreno` also provides full
-decoders (`decode_submit` for Method 5 / scoped imports and
-`decode_manifest_flex` for Method 21 IBs, accesses, and `cpu_tag` flags) plus
-compile-time size checks for the ABI v2 control structs.
-`gpuhost::native_adreno_backend` provides the stateful `NativeAdrenoSession`
-and `KgslBackend` trait enforcing per-client BO ownership, aperture bounds,
-queue lifetimes, fence ordering, and `SharedStatus` seqlock updates.
-`gpuhost::native_adreno_kgsl::RealKgslBackend` implements `KgslBackend` over
-`/dev/kgsl-3d0` (context create/destroy, BO alloc/map/free, IB command
-submission, timestamp fence waits). `ikernel-gpuhost --probe-native-adreno`
-opens `/dev/kgsl-3d0` and prints the queried `AbiDeviceInfo` without starting
-a session.
+- `SURFACE_POLL` (18) takes up to 16 IOSurface ids after final release.
+  Bit *i* of `out[0]` requires no host block for input *i*, including blocks
+  under creation, release or quarantine.
+- `SURFACE_CLIENT_GONE` (19) echoes one issued client id in `out[0]` after
+  disconnect and context cleanup, zero while live.
 
-Run the live check from One UI with temporary root.
-
-```sh
-su -c '/data/local/tmp/oneios/runtime/bin/ikernel-gpuhost --selftest-native-adreno'
-```
-
-The check allocates two GPU buffers at the ends of the probed SVM aperture.
-It submits a Method 21 IB that writes to the second buffer and reads back
-`0x13572468` after KGSL retires the fence. It also imports and frees a
-`/dev/dma_heap/system` dma-buf. This passed on SM-X710 with a 192 GiB
-GPU virtual address range. The test consumes two small buffers plus the
-import and checks GPU execution independently of guest Metal and scanout.
-
-The standalone `--native-adreno-socket PATH` listener accepts peers with
-the same Linux UID. It runs up to 16 concurrent worker processes, each with
-its own address space and KGSL session. Clients may choose the same GPU
-virtual address without colliding in the host's CPU mappings. Disconnect
-destroys that client's context and buffers. The listener reaps each worker,
-and workers terminate if the listener exits.
-
-Each worker logs one summary line every 10 s while its client submits or
-waits, and once at disconnect. An idle client logs nothing:
-
-    gpu-host: native-adreno client ID: 10.0 s: S submits (I IBs, E failed); submit dependencies D waited, B over 1 ms, T timed out, X ms total, Y ms max; fence waits W (T timed out), X ms total, Y ms max
-
-A worker logs each refused request with the reason the client only sees as an
-IOReturn code (the first 64, then every 1024th; selectors 19 and 20, the
-client's fallback probe, are not logged):
-
-    gpu-host: native-adreno refused #N: <reason> (<IOReturn>)
-    gpu-host: native-adreno refused #N: method M -> <IOReturn>
-
-`BO_CPU_MAP` serves any owned buffer, mapped on the GPU or not yet: UniXNU's
-driver takes the CPU view right after `BO_ALLOC` and calls `BO_MAP` last. Both
-views share the backing made at `BO_ALLOC`, and the CPU lease keeps `BO_FREE`
-away until `BO_CPU_UNMAP`. The backing is padded to a 16 KiB guest page for the
-CPU view, but only the allocated bytes are mapped at the GPU address, so buffers
-placed 4 KiB apart do not overlap.
-
-Submit dependencies are the host's CPU waits on a submit's `wait_fence`
-before the work reaches KGSL. Fence waits are the guest's Method 6 waits.
-The iKernel trial connects Calculator to this listener. After OPEN, METHOD
-requests carry NativeAdreno ABI v2 structure bodies and the returned client
-ID and key. The guest strips the NTNL envelope before sending the request.
-
-Method 13 returns the CPU mapping token and byte length for an owned BO.
-Operation 15 takes the token in `selector` and returns the sealed-size
-shared backing with SCM_RIGHTS, offset zero, and the mapping length.
-Method 14 releases the token, which lets Method 4 free the BO. Guest
-CPU mappings use the same pages that KGSL maps into the GPU address
-space. A fence wait returns success once retired or `kIOReturnTimeout`.
-
-Operation 16 imports a pinned, linear IOSurface range from the Reims
-arena. The body carries its byte offset and length as two little-endian
-`u64` values. The arena fd travels via SCM_RIGHTS, and the reply carries
-the BO handle. Method 3 maps it at the address chosen by Turnip.
-The same operation imports guest memory that is no IOSurface (Metal's
-`newBufferWithBytesNoCopy`): a sealed memory file iKernel moved private
-memory into, or a Mach memory entry's file in iKernel's `.ikernel-shm/`
-at the range's offset. The host takes a writable regular file covering
-the range that is sealed against shrinking, or, unsealed, only such an
-entry file (`/proc/self/fd` names `.ikernel-shm/mem-<id>`; iKernel only
-grows them, and KGSL pins the pages it maps).
-Operation 17 closes the session and acknowledges successful KGSL
-context teardown so the guest can release its surface references.
-
-Operation 18 (`WAIT_CHANNEL`, 2026-12-22) carries, with SCM_RIGHTS, the far
-end of a second socket pair the guest made after OPEN. The worker serves only
-Method 6 on it, from its own thread, with the same client ID and key; any
-other request ends the channel. Both channels wait through
-`NativeAdrenoSession::wait_fence_shared`: the KGSL timestamp wait runs without
-the session's lock, so one guest thread waits for the GPU while another
-submits, allocates or maps. Only one channel per session; operation 17 or the
-main socket's end stops it. A host without it answers `kIOReturnUnsupported`
-and the guest keeps waiting on the main socket.
+Never reuse pages on failed or malformed queries.

@@ -1,55 +1,36 @@
-# fairplay-pager/ — in-kernel FairPlay apple_protect_pager driver (hosted XNU)
+# Hosted XNU FairPlay pager
 
-Vendored from **UniXNU/AppleAuthStore@`ceacc01`** (`kernel-pager/FairPlayPager.c` +
-`FairPlayPagerCore.h`), **MIT** (SPDX headers kept intact). The only OneiOS adaptation is the
-`unixnu` -> `oneios` rename and the OneiOS default (**ON**); the decryption engine, the 32-byte
-per-page record ABI, and the hard invariants are unchanged.
+[Patch 0138](../0138-fairplay-pager.patch) supplies a weak initializer and calls it
+from `oneios_board_late_start`. The [hosted generator](../../../../tools/oneios-tool/crates/oneios-kernel/src/build_oneios_fairplay.rs)
+compiles [FairPlayPager.c](FairPlayPager.c) into `liboneiosfairplay.a` alongside
+the [IOKit service](../fairplay/README.md) and requires the strong
+`_oneios_fairplay_pager_init` symbol. The two components have independent gates.
 
-Wired by [`../0138-fairplay-pager.patch`](../0138-fairplay-pager.patch) and paired with
-[`../0139-vm-apple-protect-decrypt-err.patch`](../0139-vm-apple-protect-decrypt-err.patch).
+`oneios-fp-pager=1` is the default. Setting 0 disables the `text_crypter_create`
+hook while keeping the control device and read-only statistics available.
+Registration then returns `ENXIO` so `RW_FPDEC_BACKEND_AUTO` can detect an inactive
+pager. Require an S24 Ultra A/B boot before shipping a default change.
 
-## What it does
+## Invariants
 
-Hooks `text_crypter_create` so XNU's `apple_protect_pager` decrypts registered `cryptid=1` pages
-**per page, on page-in**, letting unmodified Apple App Store Mach-O executables and Frameworks execute
-directly from RAM while the on-disk ciphertext, `LC_ENCRYPTION_INFO_64.cryptid=1`, the Apple CMS
-certificate chain, the CodeDirectory, entitlements and TeamIdentifier all stay 100% intact.
+- For registered `cryptid=1` Mach-O pages, `apple_protect_pager` operates on page-in.
+  On-disk ciphertext, `LC_ENCRYPTION_INFO_64`, CMS chain, CodeDirectory, entitlements
+  and TeamIdentifier stay intact.
+- `/dev/oneios_fp` is root-only (0600, UID 0). Require readiness for all ioctls
+  and `FWRITE` for `REGISTER`, `UNREGISTER` and `FLUSH_ALL`. `GET_STATS` and
+  `kern.oneios_fp_stats` expose only non-secret counters. Keep `copyin` of the
+  variable 32-byte-per-page record array outside the registry lock. Wipe temporary
+  buffers and `work16` keys before release.
+- Attach uses `vnode_lookup`, `vnode_getattr` and immediate `vnode_put`.
+  `ci->crypt_ops` holds an opaque generation-stamped handle. Retain no vnode.
+- Each 4 KiB page uses a 224-byte stack snapshot under a short shared lock.
+  After unlocking, the integer-only path (`FP_ARITH=0`) performs no allocation
+  or logging and wipes stack key material. [Patch 0139](../0139-vm-apple-protect-decrypt-err.patch)
+  propagates fatal `KERN_MEMORY_ERROR` as SIGBUS to avoid endless `KERN_ABORTED` retries.
 
-- **Hot path** (`oneios_fp_page_decrypt`): a brief shared rwlock copies a 224-byte stack snapshot, then
-  a completely lock-free, zero-allocation, zero-`printf`, pure-integer (`FP_ARITH=0`) AES-128 + MD5 +
-  AES-128-CBC 4 KiB page decrypt, wiping stack key material. Returns `KERN_MEMORY_ERROR` on a fatal
-  mismatch (0139 turns that into a clean SIGBUS instead of an infinite `KERN_ABORTED` retry).
-- **Attach path** (`oneios_fp_text_crypter_create`): resolves `cd->filename` via a short-lived
-  `vnode_lookup` -> `vnode_getattr` -> immediate `vnode_put` (no `vnode_t` retained), and returns an
-  opaque generation-stamped handle in `ci->crypt_ops`.
-- **Control plane**: root-only (`0600`, `uid==0`) character device **`/dev/oneios_fp`** accepting
-  `ONEIOS_FP_IOC_{REGISTER,UNREGISTER,FLUSH_ALL,GET_STATS}`. `copyin()` of the variable-length 32-byte
-  per-page records happens strictly **outside** the registry rwlock; temporary buffers and `work16`
-  keys are securely wiped before release.
-- **Telemetry**: read-only `sysctl kern.oneios_fp_stats` (non-secret counters only).
+## Provenance
 
-## Switch and default (owner decision: on by default, off switch kept)
-
-`oneios-fp-pager` boot-arg, **default `1` (ON)**. `oneios-fp-pager=0` disables the
-`text_crypter_create` hook; the control device and the sysctl stay available either way (so
-`RW_FPDEC_BACKEND_AUTO` can detect the inactive pager via `ENXIO` on `REGISTER` and fall back to the
-offline `fpdec` path instead of leaving an unlaunchable `cryptid=1` binary). Changing this default is
-an S24 Ultra hardware default, so no tagged release before an A/B phone boot.
-
-The gate (`oneios_fp_pager`) is read, and every device/ioctl privilege check (`uid==0`, `FWRITE`,
-`g_fp_ready`) is evaluated, **before** any registry or crypto work — see
-`oneios_fairplay_pager_init()` and `oneios_fp_dev_ioctl()`.
-
-## Build wiring (orchestrator, outside kernel/patches/oneios-hosted/)
-
-This directory is a kernel source archive like `fairplay/`. 0138 only provides the weak
-`oneios_fairplay_pager_init()` stub and the `oneios_board_late_start` call; the strong symbol comes
-from compiling `FairPlayPager.c` here into the kernel link. The one-line registration the orchestrator
-must add (new `fairplay-pager` archive: Rust builder, `board.toml` archive entry, hosted defconfig
-force-load, and the `kernel/build-hosted.sh` / `kernel/tests/host.sh` archive-list + count) is
-recorded in [`../../../docs/research/stream-D-notes.md`](../../../docs/research/stream-D-notes.md).
-
-## Licensing
-
-MIT (file-level SPDX headers preserved). Credit `UniXNU/AppleAuthStore@ceacc01` in `CREDITS.md` and the
-release NOTICE (orchestrator-merged).
+[UniXNU/AppleAuthStore](https://github.com/UniXNU/AppleAuthStore) `ceacc01`,
+`kernel-pager/FairPlayPager.c` and `FairPlayPagerCore.h`, with follow-ups
+`6721554` and `5f35c8e`. OneiOS adapts naming and the default. Preserve the MIT
+SPDX headers, [credits](../../../../CREDITS.md) and release NOTICE.

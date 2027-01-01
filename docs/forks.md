@@ -1,271 +1,380 @@
-# Devices and forks (2026-12-08)
+# Device fork surveys
 
-One project, many phones. This file maps every known OneiOS device fork: what runs where,
-what already flowed back into `main`, and what is still fork-only. Status as of 2026-12-07;
-fork contents move fast and this file will go stale — the dates say when it was true.
+This index covers OneiOS and OneOS branches, independent copies and related
+ports reviewed in November and December 2026. Revisions identify snapshots.
+A result belongs to the reported phone, engine, build and settings. The
+[device table](../README.md#devices) and linked device guides describe later
+evidence. The [public tracker](https://hackios.appaiproxy.com) records device
+reports separately.
 
-Our own target stays the rooted Galaxy S24 Ultra (the owner's SM-S928B, SM8650; every SM-S928 model, the Canadian
-SM-S928W too, takes the same path: `docs/hardware.md` 7h, "The S24 Ultra's models"); everything below is
-judged by what it teaches `main` or what runs on more phones without breaking the S24 Ultra.
-
-## S25 Ultra / S26 Ultra fork review (2026-12-08, `port/s25u-s26u-fork-review`)
-
-No S24 Ultra default changed. Details: [s25.md](s25.md) "Fork review of 2026-12-08",
-[s26.md](s26.md) "S26 Ultra row: hz=60 and One UI's CPU ceilings". The S26 Ultra row enables `hz=60` and
-`clocks-top=oneui` through the OneOS app switch and iKernel session ([s26.md](s26.md)).
-
-| Repository | Head | What it adds since 2026-12-07 | This pass |
-|---|---|---|---|
-| [`emiliauh/OneiOS`](https://github.com/emiliauh/OneiOS) `feat/s25u-gaps-and-bridges` | `01b5b4ea` | `7eb03446` (cell, IPv6, `XHDB`, keystore passcode), `285f0cde` (clang-21 build), `df01af70` (SM-S938U Boot 1 fixes), `01b5b4ea` (hunk counts) | **Taken:** Android 17 array overload of `setDesiredDisplayModeSpecs` (`df01af70`). **Deferred:** `biomed`/`modelcatalogd` disables with `0125`'s `.` shorthand (kernel rebuild; the S25 Ultra's command line is ~1000/1023 bytes, now guarded by `host_rows_leave_boot_args_room`). **Not taken:** idle `uclamp` hold, lock-free map releases, `virtio_gpu` lock split (all phones: owner A/B), `TorchWorker`/`setCallback`, `corner-radius=19`, cell/`XHDB`/passcode, build fixes |
-| [`YMGPwcca/OneiOS`](https://github.com/YMGPwcca/OneiOS) `integration/sm8850-upstream` | `769c2d8d` | physical SM-S948B sessions of upstream's runtime (2026-12-07): guest ready, Metal, in-place return; 91.1 C CPU with stock ceilings | **Taken:** `galaxy-s26-ultra` row `hz=60`, `clocks-top=oneui`. **Not taken:** 80 % CPU ceiling (no key), 180 s deadline + thermal guard, `display.rs` KMS completion counting, `perf/sm8850-stable60` and `r7/candidate-readiness` (C-runtime and qualification tooling) |
-| `DriftCore647/OneiOS-S25-Ultra`, `denis0001-dev/OneiOS-S25-Ultra` | `30364869`, `2214cf14` | nothing new | already ported |
-
-## Fork census & S25 Ultra backport pass (2026-12-07)
-
-Method: GitHub fork/repo census of every fork and non-fork OneiOS repository active since `2026-12-02`, focused on S25
-Ultra root-cause fixes (Issues #121, #119, #109) and safe cross-device bridge backports. All changes backported today
-are **host-tested only; not booted on a phone**, with zero S24 Ultra default flips.
-
-| Repository | Active branch(es) & head | Pushed | Device & summary | Status vs `main` (2026-12-07) |
-|---|---|---|---|---|
-| [`crisazas/OneOS`](https://github.com/crisazas/OneOS/tree/ios) (OneOS fork, `ios` branch) | `ios` (`3ee9ab2`) | 2026-12-13 | **Base Galaxy S25 (`SM-S931B`, `pa1q`, Android 17 `S931BXXUCDZIF`, GKI `6.6.127`, locked bootloader + Diabl0w RAM temp-root)**: first phone-verified **native-EL1 Gunyah** boot of iOS 27.0.1 (`24A446`) via `Droid-VM/crosvm` to Home Screen & stock apps (`owner-staged-apps=1`) at `120..120 Hz` zero-copy SDE KMS (`udmabuf msm_prime` with kCFI checks, Samsung `1080x2340x120xcmdHS`), Adreno 830 Metal 3D (`2.5–4.5 ms/frame`), 8 Oryon cores + `--virt-cpufreq-upstream` CLPC, `6,528 MiB` CMA-preserved hugepages (`DROIDVM_SHIM_PARCEL_MB=1024`), direct `evdev` touch, and clean in-place return to One UI. | **Recorded in this PR:** live `SM-S931B` `[F]` hardware readings (`profiles/host-galaxy-s25-sm8750.toml`, `docs/s25.md`), Gunyah phone-boot status (`docs/gunyah.md`, `kernel/README.md`), and SM8750 Gunyah/Samsung SSRM findings (zero S24 Ultra default changes). **Fork-only:** OneOS `ios/` Gunyah launcher (`oneos-ios-kms.sh`), `oneos-ios-drm --kms-sentinel`, `crosvm` `cmdHS`/`SYS_pidfd_open` patches, and GKI 6.6 GPL-2.0 `.ko` build scripts. |
-| [`emiliauh/OneiOS`](https://github.com/emiliauh/OneiOS) (fork of this repo) | `feat/s25u-gaps-and-bridges` (`10fc36d8d9`; `main` mirrors `8972632f`) | 2026-12-07 | **US Galaxy S25 Ultra (`SM-S938U`, `pa3q`, Android 17 `S938USQUDDZJB`)**: live read-only HAL audit + multi-subsystem work (cellular `IRadio*` v3 + `drivers/cell/`, `ISensors` v2 FMQ + `onegnss` `IGnss` v1..v4, concurrent torch + `pb_is_in_use()`, `libaudiobase.so` volume fallback, KeyMint v6 `OB_KS_SEAL_MASTER`/`oneios-aks-passcode=1`, opt-in `0127-container-map-and-dataprotect.patch`, AIDL BT `VNDR` header preservation, Wonder 1.6+ AWDL, opt-in zero-copy display Step 2 `XHDB`). Not iOS-booted yet. | **Backported today (host-tested, not phone-booted):** live `SM-S938U` `[F]` facts (`profiles/host-galaxy-s25-ultra-sm8750.toml`, `docs/s25.md`: 15 GPU pwrlevels `160..1200 MHz`, `PA3_S6E3HAF`/`SDC_015846`, evdev index shifts, AIDL BT v1 hash, Wonder 1.6+, memory/zram), concurrent camera torch + `pb_is_in_use()` `IOSurfaceGetUseCount > 1` (combined with Issue #121 4-layer torch fix), Android 17 `libaudiobase.so` volume fallback, AIDL BT `VNDR` ownership header preservation, Wonder 1.6+ AWDL (`SET_CHANNEL_SCHEDULE_REQ`, `GET_MAC_TSF`, silent `set 293`), and opt-in `0129-container-map-and-dataprotect.patch` (`oneios-container-fix=1`, fork's `0127`, default `0`). **Fork-only:** cellular `IRadio*` v3 / `drivers/cell/`, `ISensors` v2 FMQ + `onegnss`, `OB_KS_SEAL_MASTER`/`oneios-aks-passcode=1`, `tele3`/`tele5` sub-cameras, `oneios-motion-demand=1`, `oneios_bl_aab=1`, zero-copy display Step 2 `XHDB` (large new subsystems needing dedicated reviews & live phone boots). |
-| [`Lifeboy-star/OneiOS`](https://github.com/Lifeboy-star/OneiOS) (fork of this repo) | `port/s26-sm-s942b-exynos` (`dcaca25`; `main` mirrors `a172c30`) | 2026-12-07 | **Galaxy S26 Exynos (`SM-S942B`)**: 1 commit ahead of upstream (`docs: prepare Galaxy S26 Exynos port`). | **Fork-only:** early docs preparation only; no runtime/kernel code or phone boot yet. |
-| [`Vadinyt/OneiOS`](https://github.com/Vadinyt/OneiOS) (fork of this repo) | `port/s23-plus` (`b3a78bf`; `main` mirrors `0fd47d4`) | 2026-12-05 | **Galaxy S23+ (`SM-S916`)**: incomplete thermal sensor coverage reporting, fail-closed thermal fault detection, Cortex-A710 reporting, single-use display diagnostic cleanup, and signed S23+ validation APK with switch lock. | **Fork-only:** experimental S23+ thermal fault-gating and fork validation APK; candidate for a dedicated S23-family pass once phone-booted. |
-| [`elecbrsh/OneiOS`](https://github.com/elecbrsh/OneiOS) (fork of this repo) | `main` (`e356e67`), `fix/a57-radeonsi` (`7f26a55`), `feat/galaxy-a57` (`53fd150`) | 2026-12-04 | **Galaxy A57 (Exynos / RadeonSI)**: synced to upstream `main` retaining the A57 port, OneOS A57 display handoff/updater pins (`86990cf`), and a RadeonSI screen startup fix in sandboxed iOS clients (`7f26a55`). | **Fork-only:** A57/Exynos RadeonSI port; `7f26a55` is a candidate for a dedicated A56/A57 RadeonSI pass. |
-| [`gemsmp8/OneiPadOS-SM-X110`](https://github.com/gemsmp8/OneiPadOS-SM-X110) (fork of this repo) | `port/mt6789-sm-x110` (`bf83032`), `main` (`992815c`) | 2026-12-01 | **Galaxy Tab A9 (`SM-X110`, MediaTek `MT8781`/`MT6789`)**: adaptive low-memory host profile, live-fit default guest memory bounding, `PACGA` translation through guest execution path (`bf83032`), manual Tab A9 CI workflow. | **Fork-only:** MediaTek / low-memory tablet target (`SM-X110`), unbooted in this tree; `PACGA` guest-path translation needs host-ISA review before upstreaming. |
-| [`i72882055-beep/OneiOS`](https://github.com/i72882055-beep/OneiOS) (fork of this repo) | `main` ([`d18be2a`](https://github.com/i72882055-beep/OneiOS/commit/d18be2a604deb58c7916a94f7c1e4de6a6b168fa)) | 2026-12-05 | **Galaxy S25 FE (`SM-S731`, `r13s`, Exynos 2400 / `s5e9945`)** with 3 commits over `0fd47d4` adding `profiles/host-galaxy-s25-fe-s5e9945.toml`, `host_device.rs`, and `devices.json` (`1080x2340@120`, `gpu=2d`, `takeover=false`). | Unbooted in this fork. See the [S25 FE assessment](port-handoff/s25-fe.md) for a separate fork's Lock Screen result and the mainline gaps. |
-| [`cool11cameron-beep/OneiOS`](https://github.com/cool11cameron-beep/OneiOS) (fork of this repo) | `main` (`4acd2d9`) | 2026-12-05 | Pure upstream mirror at `4acd2d9` (0 unique commits). | Nothing (mirror). |
-| [`stoicanicoleta344-blip/OneiOS-S25-Smooth`](https://github.com/stoicanicoleta344-blip/OneiOS-S25-Smooth) (not a fork) | `main` (`1886b19`) | 2026-12-06 | Experimental S25 runtime repository (`smooth/`, `.github/workflows/build-s25-smooth.yml`). | **Fork-only:** standalone experimental S25 CI/tuning bundle, not a patch series against `main`. |
-| [`Clysmic590/OneIOS-s25plus`](https://github.com/Clysmic590/OneIOS-s25plus) (not a fork) | `main` (`93149e5`), `codex/rust-drm2kgsl-s25` (`09bc68c`), `codex/display-ack-s25` (`63cf87c`), `codex/oneios-app-redesign` (`4934c45`) | 2026-12-06 | **Galaxy S25+ (`SM-S936B`)**: 6.2 GiB thermal profile packaging, Rust `drm2kgsl-sys` + hosted-kernel CI bundling, display-ack workflow experiments, and iOS 27 light/dark OneiOS manager UI redesign. | **Fork-only:** fork-specific 6.2 GiB S25+ tuning/packaging and standalone manager UI redesign (core S25+ host row, `0013`, touch coalescing, and `udmabuf` fixes were already backported 2026-11-29). |
-| [`YumikoHayamato/OneiOS`](https://github.com/YumikoHayamato/OneiOS) (fork of `YMGPwcca/OneiOS`) | `ci/metal-upgrade` (`d548ab1`; `take24` unchanged) | 2026-12-05 | **Galaxy S25 Ultra native Gunyah/crosvm VM**: new `ci/metal-upgrade` commits add NativeMetal `0017` memoryless multisampled GL textures (`b117540`), `0019` arm64/cocos2d-x frame-rate constructor cap (`d548ab1`/`dd1b2d5`), and native `vm-boot` video pool sizing (`fb1c266`). | **Fork-only:** targets native Gunyah/crosvm VM and the non-rt Metal stack (`main` runs hosted `xnuhost` + `metal2vulkan-rt`). |
-| [`YMGPwcca/OneiOS`](https://github.com/YMGPwcca/OneiOS) (fork of this repo) | `integration/sm8850-upstream` (`aa31643`), `r7/candidate-readiness` (`cd1d9c8`), `perf/sm8850-stable60` (`fed98c2`) | 2026-12-07 | **Galaxy S26 Ultra (`SM-S948`, `SM8850`)**: upstream-rebased integration, AHB2 child-layer selection/receipts, session lifecycle & generation-bound startup/resume qualification, `mksh`-safe admission. | **Fork-only:** SM8850 takeover/lifecycle/receipt qualification harness specific to S26 Ultra (general `xnuhost` CPU/display/audio/GPU perf wins were already ported in 2026-11-27..29). |
-| [`MRDinar/OneiOS-A56x`](https://github.com/MRDinar/OneiOS-A56x) (fork of this repo) | `main` (`1cd3e92`) | 2026-12-06 | **Galaxy A56 (`SM-A566`, iOS 16.5)**: adds `0124-radeon-cs-platform-exempt.patch` (`30caf15`), `0125-radeon-page-check-exempt.patch` (`1cd3e92`), and CI `continue-on-error` (`358aaa0`). | **Fork-only:** broad codesigning/page-check exemptions for RadeonSI on iOS 16.5 and CI error suppression — not safe for upstream default kernels. |
-| [`Musicalista/OneiOS-A56`](https://github.com/Musicalista/OneiOS-A56) (fork of this repo) | `main` (`a4612a1`) | 2026-12-03 | **Galaxy A56 (`SM-A566E`, iOS 16.5)**: adds guest RADV over virtio-GPU Darwin `vdrm` (`8a166b6`) and arm64 iOS 16 stub docs (`a4612a1`). | **Fork-only:** A56 iOS 16.5 RADV/vdrm bring-up; candidate for a dedicated A56 GPU pass once phone-proven. |
-| [`orumanayurpanjayat-ux/OneiOS`](https://github.com/orumanayurpanjayat-ux/OneiOS) (fork of this repo) | `main` (`a7ef30f`) | 2026-12-04 | **Galaxy S24 Ultra CI/toolchain fork**: CI NDK/rustup cache recovery and pinned APK guard workflow fixes (`dc50aab`..`a7ef30f`). | **Fork-only:** fork CI workflow customization. |
-| [`alghiffaryfa19/OneiOS`](https://github.com/alghiffaryfa19/OneiOS) (fork of this repo) | `main` (`8972632`) | 2026-12-07 | Pure upstream mirror at `v0.1.61` (`8972632`, 0 unique commits). | Nothing (mirror). |
-| [`minhmc2007/OneiOS`](https://github.com/minhmc2007/OneiOS) (fork of this repo) | `main` (`e65e547`) | 2026-12-07 | 6 Rust `clippy` cleanup and bridge unit-test isolation commits (`c28981d`..`e65e547`: `as_chunks`/`is_multiple_of` lints, `ACTIVE` mutex serialization in bridge tests, net device test sync). | **Fork-only:** lint/test-isolation hygiene candidates; not part of today's S25 Ultra pass. |
-| [`gdlukee/OneiOS`](https://github.com/gdlukee/OneiOS) (fork of this repo) | `main` (`a172c30`) | 2026-12-06 | Pure upstream mirror at `a172c30` (0 unique commits). | Nothing (mirror). |
-
-Also landed today on `main` (host-tested only, not phone-booted; details in [docs/s25.md](s25.md)): S25 Ultra Issue #121
-GPU `L3_PWR_CONSTRAINT` `ENODEV` one-shot disable (`drm2kgsl` `0015`), 4-layer flashlight/Control Center hang fix
-(`drivers/camera`, `userland/camera`, `runtime/bridges/camera`, `runtime/scripts/oneios_return.sh`), `OneiOSDisplay.java`
-Android 17 `setDesiredDisplayModeSpecs` reflection fallback (Issues #119/#121), and `oneios-fault-around=8` on the
-`galaxy-s25-ultra` row (from `DriftCore647/OneiOS-S25-Ultra@2c07baaf`).
-
-## New forks & branches tracked on 2026-12-02
-
-| Repository | Default / active branch | Pushed | Device & summary | Status vs `main` |
-|---|---|---|---|---|
-| [`jinkun1998/OneiOS`](https://github.com/jinkun1998/OneiOS) (fork of this repo) | `feat/fold4-iphone-duo-27.2.1` (`main` is upstream mirror `293a8faf`) | 2026-12-02 | **Galaxy Z Fold4** + iOS 27.2.1 (`24B91034`, `iPhone19,4` Duo), 5 commits ahead of `293a8faf`: `0fd7724d` (Fold4 host support, KGSL SVM floor probe, `24B91034` iPhone Duo profiles), `dee7b472` (`24B91034` wiring, HIDL Wi-Fi, dual-touch/hinge), `922084ce` (`dyld_shared_cache_arm64e_x1` TBDs + `24B91034` Metal bundle doc), `9f32db49` (stub system LLVM fallback when NDK absent), `a3349337` (`0116-arm64e-grade-hosted.patch`: allow `arm64e` binaries in `ml_grade_binary`/`grade_arm64e_binary` on 39-bit VA non-PAC hosts when `hosted_arm64e_slices_on()` is true; fixes `EBADARCH` on `/sbin/newfs_apfs`, marked not booted yet) | Fork-only (not yet audited for backport; `a3349337` only affects 39-bit VA non-PAC hosts, not the 48-bit/PAC S24 Ultra) |
-| [`DriftCore647/OneiOS-S25-Ultra`](https://github.com/DriftCore647/OneiOS-S25-Ultra) (fork of this repo) | `s25-ultra` (default branch; `main` is upstream mirror `293a8faf`) | 2026-12-02 | **Galaxy S25 Ultra** (`SM-S938B`, SM8750, Adreno 830) port on `v0.1.55`, 2 commits ahead of `293a8faf`: `2c07baaf` (runtime `0.1.55-s25u.1`, sessions 1–19 on device: `880x1912 @2x` scaled to `1080x2340` @60 Hz, `ahb` child `SurfaceControl` for Android 17, `ONEIOS_CPU_FAST_FIRST=1`/`ONEIOS_CPU_PIN_CORE_CTL=1`/`ONEIOS_CPU_ALL_P=1`, stub 32-bit `x16` mach timebase fast-path, hosted patches `0115-malloc-deferred-reclaim`, `0116-disable-jobs-add`, `0117-service-manager-boot-addon`, `0118-reusable-keep-mapped`, `oneios-fault-around=8` [not booted], `sensors-hz=25` [not booted], Turnip A8XX `double-pvtmem` + `descriptor-set-align` on `624bab3`, Wi-Fi/DNS tap relay, `userland/appinst/` C/ObjC installer) and `30364869` (iOSOnAnd tracker setup) | **Backported (2026-12-06, `port/s25-ultra-driftcore`, plus 2026-12-07 `oneios-fault-around=8`, host-tested, not phone-booted here, keeping `metal2vulkan-rt`):** Turnip `turnip-a830-double-pvtmem.patch` (QCTDD10982019, `a8xx_gen1` only), Android 17 `ahb` child `SurfaceControl` fallback (`xhd::child`, `ASurfaceControl_fromJava`, keeping `main`'s newer `present.rs` and `buffers.rs`), `display::init` SHM helper wait when pinned, opt-in CPU placement knobs (`ONEIOS_CPU_FAST_FIRST`, `ONEIOS_CPU_PIN_CORE_CTL`, `ONEIOS_CPU_ALL_P` — enabled on `galaxy-s25-ultra` row only), hosted `0125-disable-jobs-add.patch`, `OneiOSWifi.cpp` frame counters, tap/cell `DnsRelay` + checksum repair + `oneios-net.sh follow` + opt-in `ONEIOS_WIFI_CELL_IF_NO_WIFI`, device-row `wifi`/`gpu-level` support, and `galaxy-s25-ultra` row updates (`oneios-malloc-reclaim`, `oneios-disable-jobs-add`, `oneios-fault-around=8` added 2026-12-07 for Issue #121's 129,245 table fills/30 s, Oryon CPU knobs; keeping `metal2vulkan-rt`, camera, S Pen, encoder, native 120 Hz fallback). **Already in `main` / superseded:** stub 32-bit `x16`, `turnip-descriptor-set-align.patch` + A8XX bindless/prefetch patches, hosted `0116-madvise-reusable-skip` (supersedes `0118`), `0117-malloc-deferred-reclaim` (fork's `0115`), `0121-oneios-service-boot-addon` (supersedes `0117`), Rust `original_corecrypto_symbols`. **Not taken:** legacy `624bab3` Metal downgrade + `ONEIOS_CAMERA=0`, unbooted `880x1912@60`/`sensors-hz=25` defaults, `present.rs`/`buffers.rs` rollbacks, `userland/appinst/` + `trustinbox` IPA installer, tracker commit `30364869`. |
-
-## The follow-up audit of 2026-11-29 (PRs #99, #101–#104, OneOS PR #15)
-
-Follow-up 3-shard audit against `main` after `v0.1.51`/`v0.1.52`, covering `YMGPwcca/OneiOS@feat/sm8850-cpu-hotpath`
-(26 new commits pushed 2026-11-29), `brunostjohn/ios-on-switch-lmao` AirDrop/AWDL/NECP fixes, and OneiOS issue #100.
-All changes are host-tested on the build laptop; **not booted on a phone**, with zero S24 Ultra default flips:
-
-- **PR #99 (AirDrop / AWDL / BT coex, `brunostjohn/ios-on-switch-lmao` through `e3f17fb2a9`):** `0113-necp-signing-identifier-retry.patch`,
-  `OW_AWDL_TX_DONE = 24`, 1600 B jumbo `0x88b5` AWDL frames (1484 MTU), `oneios_bt_coex.h` LE scan shaping & `0x0c03` reset,
-  and lifecycle/self-echo hardening (shipped in `v0.1.52` hosted kernels).
-- **PR #101 (`YMGPwcca/OneiOS` `5b764230` + `YumikoHayamato/OneiOS` `6b1b1976`):** bit-scan `cpu_set_of(mask)` in
-  `runtime/bridges/cpu/topology.rs` and opt-in `ONEIOS_HAPTIC_MIN_INTENSITY` floor (default `0`, off) in `runtime/bridges/haptics/haptic.rs`.
-- **PR #102 (`YMGPwcca/OneiOS` `5d5ed36b`, `a00b7af7`, `9d0aa6ed`, `3b2406bf`, `81617086`, `43676bb5`, `964c36af` + `YumikoHayamato/OneiOS` `0432e7df`):**
-  clean-checkout Linux UniXNU bootstrap order & input validation (`kernel/build-hosted.sh`, `kernel/linux/unixnu-layout.sh`),
-  opt-in `0080` sparse protect runs (`oneios-protect-runs=0` default + 20,000-case C test), `0101` defensive hardening
-  (`hosted_upgrade_only`, exec/foreign-pmap guard, thread-tagged `hosted_flush_why`), opt-in gate-first diagnostics
-  `oneios-errno-summary=0` (`0034`) and `oneios-cpu-diag=0` (`0114-cpu-madvise-mach-diag.patch`), and lasting 10 s `oneios-disk:` telemetry.
-  Rebuilt and pinned both `ONEIOS_CRYPTO=original` hosted kernels (`24A446` `1202892b058e`, `24B156` `c5d176b4f492`, 198 patches).
-- **PR #103 (`YMGPwcca/OneiOS` `7a239ff7`, `e6457490`, `5b764230`):** scalar ARM64 `ldp`/`stp` trap register copy in
-  `runtime/abi/src/stub.rs` + `stub/src/main.rs` (`PROT_NONE` guard-page tests, `llvm-objdump` verified), prompt
-  `XS_HOST_OPS_ACK` refresh, symmetric `self ⊆ op` map dedup, deferred `tp->tid` Acquire load, skipped redundant `SeqCst`
-  `npending` store, `u32` `epoch`, `cpu.rs` same-thread `SIG_TIMER` exclusion + return check, and contiguous multi-row `rows_into` GPU flush.
-- **PR #104 (Switches UI catalog & docs):** wired opt-in `memory-class`, `brightness-hold-off`, and `haptic-min-intensity`
-  in `xnuhost.conf` (all default off/`0`), added all 16 new runtime switches & kernel/Metal boot-args to `runtime/switches/src/lib.rs`
-  (auto-rendered in OneOS's **Switches** screen via `lib/switches.json`), and documented them in `docs/switches.md` and `docs/booter.md`.
-- **OneOS PR #15 (fixes OneiOS #100):** added `s-ultra-8750` (S25 Ultra), `s-plus-8750` (S25+), `s-8750` (S25), and
-  `s-ultra-8850` (S26 Ultra) to `OneiosSystem.PROFILE_IDS` so the iOS card/page appears on those phones (with non-S24U warnings).
-
-## The network audit of 2026-11-29 (PRs #91–#97, OneOS PR #14)
-
-Method: full depth-1 and depth-2 fork census of `akshaynexus/OneiOS` (13 forks/subforks) and `akshaynexus/OneOS`
-(4 forks/subforks), plus GitHub search for non-fork public OneiOS repositories (`gh api`). Split into 8 parallel
-worktree PRs (`#91`–`#97` in OneiOS, `#14` in OneOS), all merged and host-tested on the build laptop; **not booted on a
-phone**, and zero S24 Ultra defaults were flipped (all new behavioral switches default off until phone A/B tested).
-The reusable multi-agent runbook for future backport passes is [fork-backport.md](fork-backport.md), and
-`scripts/tracker/sync-readme.sh` syncs `README.md` from the live [iOSOnAnd tracker](https://hackios.appaiproxy.com).
-
-| Repository | Pushed | What it is | This pass (2026-11-29) |
-|---|---|---|---|
-| `Clysmic590/OneIOS-s25plus` (not a fork) | 2026-11-25 | **new**: a Galaxy S25+ (SM-S936, pa2q, SM8750) port carried as patches over our releases (`build/runtime-0.1.27`..`0.1.45`, `patches/s25-plus-metal-runtime.patch`, `diagnostics/s25-plus-probe.sh`) | **Ported**: **PR #96** touch backlog motion coalescing + swipe-start preservation (`virtio_input.rs` + `; merged N`), persistent `/dev/udmabuf` fd + single-chunk blob fd move (`gpu3d.rs`, `gpu3d_kgsl.rs`), `virtio::raise` `isr == 0` guard, power-key autorepeat drop (`input.rs`), `gpuctl` response bounds; **PR #94** `galaxy-s25-plus` host row (`SM-S936`/`pa2q`, 1440×3120@120, SM8750 thermal trips, built-in side keys, `profiles/host-galaxy-s25-plus-sm8750.toml`, `verify-host.sh`), `drm2kgsl` patch `0013` (Adreno 830 sync-file `virgl_fence_set_fd` removal + `FD_CLOEXEC` reuse), brightness failed-write logging + opt-in `ONEIOS_BRIGHTNESS_HOLD_OFF=1`, speaker `guest PCM peak` telemetry; **PR #91** `ONEIOS_FETCH_RANGE_MIB` (`transfer.rs`) & `s25-probe.sh` `s25\|s25-plus` + crash/tombstone capture. **Not taken**: wrong `1080x2340` S25+ fallback, `vm_compressor=4` (violates no-swap rule), S25+ RAM/reaper/2D defaults |
-| `SuperManzDev/OneiOS` (not a fork) | 2026-11-28 | **new**: Galaxy S25 Ultra native Gunyah integration (`port/native-hardware-integration`, `take23.1`) | **Ported**: **PR #92** AIDL Bluetooth HCI stale-client pre-close (`'SYST'`/`'VNDR'`) + single `ALREADY_INITIALIZED` retry (`hci_hidl.rs` + stand-in test); **PR #93** kernelgen weak `l_*.ptrauth` alias filter (`build_oneios_display.rs`, `build_oneios_hid.rs`, `build_oneios_gpu.rs`). **Not taken**: Gunyah/crosvm native VM path, incomplete `runtime/guard/` (reference only) |
-| `SuperManzDev/oneios-s25u-bringup` (not a fork) | 2026-11-21 | **new**: SM-S938U hosted bringup patches & docs (`thermalsafe4`, `stability1`) | **Ported**: **OneOS PR #14** `--usb-watch` offline suppression + 2-sample `cable=1` debounce (`oneios_switch.sh` + test). **Not taken**: prebuilt binaries & Python scripts |
-| `YumikoHayamato/OneiOS` (`YMGPwcca/OneiOS`) | 2026-11-28 | S25 Ultra native Gunyah/crosvm (`take24`), Metal frontend (`ci/metal-upgrade`), guest apps (`ci/apps`) | **Ported**: **PR #92** Wi-Fi `VIRTIO_NET_HDR_GSO_UDP_L4` IPv4/IPv6 segmentation + RX drop-kind counters (`frames.rs`, `wlan.rs`); **PR #93** `oneios-audio-zero-step` (default `0`, opt-in) + Mic `'dsrc'`/`'ssrc'` controls (`staged/audio.rs`), haptics 255-byte console split (`oneios_haptic.c`), opt-in guarded `0111-iogpu-role-client.patch` & `0112-display-trim-layers.patch` (boot-arg checked before any pointer cast/deref); **PR #94** opt-in CoreUI `device-perf-memory-class` table (`ONEIOS_MEMORY_CLASS`, `loader/src/machine.rs`); **PR #95** `metal2vulkan-rt`-compatible opt-in `ScreenRecord.inc` (`oneios-screenrec=1`, `64cf85c3` arm64 `dispatch_once` fix, `24A446` & `24B156` `ScalerUtil` hooks), opt-in `NativeMetal` pipeline prewarm (`oneios-prewarm=1`, `SOURCE@SPECIALIZED`) + async CA binary-archive compile (`oneios-prewarm-archive=1`), once-per-boot shader-cache proof line + client cache fallback; **PR #91** `phone stage image` first-import support (`phone.rs`) & `com.apple.email.maild` moved to `[keep]` (`daemons.toml`). **Not taken**: Gunyah/crosvm native VM path, Python `appsaddon.py`/`appinst` |
-| `YMGPwcca/OneiOS` | 2026-11-28 | Galaxy S26 Ultra (`SM-S948`, SM8850) stock-session takeover & perf | **Ported**: **PR #96** `XsOp::queue_join` descending-adjacent + contained-subset map dedup (`runtime/abi/src/stub.rs` + 3,072-case exhaustive test), exact `ticks_to_ns` 19.2 MHz fast path (`cpu.rs`), reused flush timestamps + lasting `display-damage:` telemetry (`virtio_gpu.rs`). **Not taken**: Framework-takeover/CFS/PerfLock/park stacks & Python tooling |
-| `NoNameBuilder/OneiOS` | 2026-11-27 | Base Galaxy S25 (`SM-S931B`), iOS 16.5 Adreno Metal (`ios16-s25`) | **Ported**: **PR #91** `QEMU=1` leak fix (`host-tests.sh` + both `check-arm64.sh`) & `ramfix::the_return` Shmem bound fix (`ramfix.rs`); **PR #95** non-arm64e `_MTLDevice` 528-vs-536 size fix (`6f875ea6`, `oneios-ios/src/metal.rs`). **Not taken**: `00ac07a7` (global S24 thermal default flip), legacy `624bab3` 20F66 Metal build |
-| `orumanayurpanjayat-ux/OneiOS` | 2026-11-28 | S24 Ultra iOS 16.5 Metal CI & backports | **Ported**: **PR #91** `release.yml` CI skip on app/docs-only PRs (`538c1174`), `config/tests.rs` `the_switches` assertions (`0f57b388`, `config.rs` untouched), PR #68 Ubuntu 26.04 `setup-toolchain.sh` Swift/libdispatch fix; **OneOS PR #14** `OneiosScriptTest.kt` atomic battery-temp write (`1e126b5a`). **Not taken**: `0f043550`+`1e126b5a` `config.rs` S24 default flips, fork app-patch overlay |
-| `burugou05-wq/OneOS` (`akshaynexus/OneOS`) | 2026-11-25 | Base Galaxy S26 (`SC-51G`/`SM-S942`/`m1q`/`m1s`) app support & `--ro-bind` | **Ported**: **OneOS PR #14** profile-gated base Galaxy S26 (`ID_S_8850`, `ID_S_8850_JP`, `ID_S_9965`) + S26 switch warning + `xnuhost --ro-bind` fallback layered after `85322d8`'s two-path remount. **Not taken**: unprofiled `isGalaxyS26Variant()` name-only card bypass |
-| `Ooioi655/OneiOS-A15` (fork of this repo) | 2026-11-28 | **new**: Galaxy A15 (SM-A155F) hosted port; 1 commit ahead (`91231da6`, tracker files only) | None yet: no device code beyond tracker setup |
-| `NoNameBuilder/oneios-metal-build` (not a fork) | 2026-11-27 | **new**: orphan CI snapshot of `NoNameBuilder/OneiOS@7ee605b` | None: 0 unique commits |
-
-Also: **PR #91** updated `metal-plugin.yml` to direct `iPhone10,3`/`20F66` builds toward `userland/metal-amd/build.sh`
-(`OneiOSRadeonMetal`, Galaxy A56) for issue #90, and **PR #97** added [docs/fork-backport.md](fork-backport.md) and
-`scripts/tracker/sync-readme.sh` (plus `devices.tsv` and offline tests).
-
-## The survey of 2026-11-28 (`port/fork-backports-2026-11-28`)
-
-Method: `gh api repos/akshaynexus/OneiOS/forks --paginate` (9 forks), `gh api repos/akshaynexus/OneOS/forks --paginate`,
-and the forks of every fork (only `YMGPwcca/OneiOS` has any: `YumikoHayamato/OneiOS`, `jonrazta89/OneiOS`; and
-`Musicalista/OneiOS-A56`: `winterballs/Easy-OneiOS-A56B-A56E`). Every fork fetched; a branch's new commits are
-`git log --since=2026-11-26T12:00 BRANCH --not --remotes=origin`. Also re-read: every candidate this file deferred on
-2026-11-27 and 2026-11-23. Host-tested on the build laptop; **not booted on a phone**.
-
-| Fork | Pushed | New since 2026-11-27 | This pass (2026-11-28) |
-|---|---|---|---|
-| `YMGPwcca/OneiOS` | 2026-11-28 | `feat/sm8850-stock-session-integration`: 63, `feat/sm8850-xnuhost-perf-p0`: 48 (of which `bb950679`, `257f7ee7` already ported 2026-11-27) | **Ported (into Rust)**: `8be9ec18` virtio-gpu fast lane reads the slow lane's watermark only on a retry (`virtio_gpu.rs` `worker`: a `lanes` lock and unlock fewer per fast command; only that thread queues slow jobs, so the count is the same) and a same-layout scanout is copied byte for byte per segment (`rows_into`: no `convert_to` call or split-pixel carry for B,G,R,X/A onto B,G,R,X and half floats onto half floats); from the deferred audio chain, `c4d9e318` (one target raise per 5 ms guest period for xruns and underruns together: one MMAP starvation gave 18 xrun increments in 0.3 ms and drove the level to its 80 ms ceiling; every phone, `aaudio_helper.rs` `Ring::raise_target`) and `7cf70ce7` + `4dd7242c` (the probe's speaker stream prefilled with silence before `requestStart`, its frames counted; opt-in `ONEIOS_AUDIO_PROBE_PREFILL=1`, set by the `galaxy-s26-ultra` row only, so the S24 Ultra's probe is unchanged). **Already here**: `72517d38` (the encoder's binder pool: the Rust helper starts libbinder_ndk's and libhidlbase's pools on every phone). **Not taken**: `9abed4b5` (partial-lock late-damage drain in the C display helper: our Rust helper has a reader thread and a poster that locks the buffer whole, no post-lock drain to extend), `f2570647` (helper errors instead of a timed-out EOS: our device side has no `ENC_MSG_ERROR` path, and it changes what the S24 Ultra's drain has run with; a phone A/B first), `0082` own-pmap (the fork closed it itself on 2026-11-26, `7bded0d3`: no useful gain measured, default off), and everything else: the ticketed quiescence/park/supervisor stack, PerfLock/thermal admission, the stock-session thermal runner and boot-animation suppression (Framework-takeover experiments, phone-gated to the S26 Ultra, against the way back), docs |
-| `YMGPwcca/OneOS` (OneOS fork) | 2026-11-28 | more SM8850 takeover/thermal pins | None (app repo; the same experiments) |
-| `YumikoHayamato/OneiOS` | 2026-11-28 | `take22`-`take24`: 22-29, `ci/metal-upgrade`: 9, `ci/apps`: 8, `ci/metal-plugin`: 1 | **Ported**: `phone hw` (`9ff6bbd9`, deferred since 2026-11-22: a read-only hardware map, named files only, refused in a session; `crates/oneios-phone/src/hw.rs` with its 3 tests; references to the fork's native-path docs dropped). **Not taken**: the take19-24 native VM path (Gunyah/crosvm: hosted patches `0084`-`0091` are `native-*` or for its own apps' view, the audio driver's microphone work is the native transport's, `vm-boot`, `hugepool`, `droidvm`, `vmperf`), the Metal stack upgrade (`5da0d970`, NativeMetal `0009`-`0018`, `ScreenRecord.inc` dispatch-once fix `64cf85c3`, prewarm by source name `6b8d8b4d`, `0011`/`0012`: the non-rt `metal2vulkan` stack; `main` ships `--metal-rt`, which has none of those files: a dedicated Metal pass), the guest apps (2048, OneiOS Bench, the registrar: `ci/apps`), Italian guide and recipes |
-| `orumanayurpanjayat-ux/OneiOS` | 2026-11-28 | `main`: 2 merges (`7c617d81`, `0d07fdc0`) of what 2026-11-27 ported; `codex/s24u-ios16`: 25 | **Not taken**: `codex/s24u-ios16` (`0f043550` "S24 Ultra GPU and 120 Hz display profile" and `1e126b5a` change the S24 Ultra's host-table defaults and `GIVEN_KEYS`; the rest is its app-patch overlay `.github/patches/s24u-ios16-app.patch`, iOS 16 Metal CI and the iPhone X Metal match for the S24; `3f718a7e` only re-states the test that branch changes) |
-| `NoNameBuilder/OneiOS` | 2026-11-27 | `ios16-s25`: 6 | **Ported**: `6f875ea6`'s `userland/camera/build.sh` part (the target is `scripts/ios/env.sh`'s `IOS_TARGET`, the signature checked for that architecture; default unchanged: `arm64e-apple-ios27.0`). **Already here**: `dccee724` (the `build-hosted.sh` shebang, 2026-11-27), `7ee605b8` (our `metal-stage-edit` call has no empty array). **Not taken**: the iPhone X 16.5 Metal plug-in (`192dc9b2`, `6ac6f9f4`, `0b96a670` `--gpu-metal`, `6f875ea6`'s `_MTLDevice` size edit): unproven on any phone by the fork, needs its own Metal pass with an A56/16.5 boot |
-| `MRDinar/OneiOS-A56x` | 2026-11-27 | `main`: 45 (`release.yml` edits, 2 more `0005-oneios-radeonsi-screen.patch` edits) | None: its CI and the stderr-capture probe in `0005` (a one-boot probe) |
-| `burugou05-wq/OneiOS`, `Musicalista/OneiOS-A56`, `jonrazta89/OneiOS`, `winterballs/...`, `gageconnor/*`, `denis0001-dev/*`, `mangosaretasty/PixeliOS`, `burugou05-wq/OneOS` | 2026-11-14..25 | none | Unchanged. The deferred A56 candidates are in `main` already: `0079-hid-digitizer-ios16` as `0103-hid-digitizer-ios16`, the AIDL Bluetooth HAL (`bt/aidl_parcel.rs`), the Xclipse renderer (`gpu3d_amdgpu.rs`) |
-
-Also fixed on the way: `oneios-tool`'s mirror of the host table (`crates/oneios-phone/src/host.rs`) still had no
-config for the S24 Ultra after `7c70ef93` gave xnuhost's row `pen=auto` and `encoder=auto` (`host::tests::
-table_matches_the_bridges` failed on `main`); `phone status` now says `defaults: pen=auto, encoder=auto` there, as
-`tests/phone/run.sh` checks.
-
-**What a phone must show** (the next boots): the S24 Ultra's `oneios-audio: speaker running: ...` lines with the same
-or a lower target after an xrun burst (no `speaker prefill` line: off there); xnuhost's `display: 10 s: flushes N,
-copy mean X us` no higher than before; on an S26 Ultra, `oneios-audio: speaker prefill: N/N frames before
-requestStart` then `probe: speaker latency N frames`.
-
-## The survey of 2026-11-27 (`port/fork-survey-2026-11-27`)
-
-Method: `gh api repos/akshaynexus/OneiOS/forks --paginate`, `gh api repos/akshaynexus/OneOS/forks --paginate`, plus forks
-of each fork (`YMGPwcca/OneiOS`, `Musicalista/OneiOS-A56`, `YMGPwcca/OneOS`). Every fork fetched as a git remote; own
-commits counted with `git rev-list BRANCH --not --remotes=origin` (since the 2026-11-22/23 survey, plus all new forks).
-Host-tested on the build laptop; **not booted on a phone**.
-
-| Fork (parent) | Pushed | Branch: own commits | New? | This pass (2026-11-27) |
-|---|---|---|---|---|
-| `burugou05-wq/OneiOS` (this repo) | 2026-11-25 | `main`: 1 (`e85405f1`, Galaxy S26 base models `SC-51G`/`SM-S942`/`SM-S941` Snapdragon & Exynos, KernelSU `--ro-bind`) | **new** | **Ported**: `galaxy-s26` (`m1q`, SM8850) and `galaxy-s26-exynos` (`m1s`, s5e9965) host-table rows, shared-model prefix disambiguation in `host_device.rs` and `oneios-phone/src/host.rs`, `profiles/host-galaxy-s26-sm8850.toml` & `host-galaxy-s26-exynos-s5e9965.toml`, `verify-host.sh` + tests, SC-51G `test_cpu.rs` stand-in, `docs/s26.md` base-S26 section, and `xnuhost --ro-bind` direct `mount(2)` helper in `session.rs` (fixes KernelSU BusyBox 1.36 exit 70 on single-file bind remounts). **Not taken**: `.gitmodules`/`app` redirect to `burugou05-wq/OneOS` (the app half `d8d58e64` belongs in the OneOS repo) and fork README framing |
-| `burugou05-wq/OneOS` (`akshaynexus/OneOS`) | 2026-11-25 | `oneios`: 1 (`d8d58e64`, S26 base models + `--ro-bind` switch fallback) | **new** | Candidate for the OneOS app repo (`app/` submodule not mutated here) |
-| `orumanayurpanjayat-ux/OneiOS` (this repo) | 2026-11-27 | `main`: 26 (many already in PR #78); `codex/no-namebuilder-general-backport`: 24; `codex/pr78-incoming`: 16; `codex/s24u-ios16`: 31 | **new** (earlier subset ported 2026-11-25 & PR #78) | **Ported**: `kernel/build-hosted.sh` header fix (`be130197`/`23d30821`, removes 3 garbled lines before `#!/bin/bash`), `userland/metal/build.sh` Bash 3.2 empty-array fix (`29600c17`), `.gpuaddon.cdhashes` output & workflow upload (`10849627`), SDK stubs fallback in `build.sh` & `metal.rs` (`8bcb43df`, `ded595d0`), runtime boot-addon fallback (`addon.rs`, `imageset.rs`, `session/board.rs`, `runtime/package.sh`) and `sheng-vsync-fixed=1` in `staged/display.rs` (`2d3dc620`, `62a87e78`). **Not taken**: `codex/s24u-ios16` app-patch overlay (`.github/patches/s24u-ios16-app.patch`, fork CI-only release workflow removals) |
-| `NoNameBuilder/OneiOS` (this repo) | 2026-11-25 | `main`: 67 (~59 new since 2026-11-22; live S25 sessions); `ci/camera-metal`: 68 (+1 `7a9c1238`) | known; new commits | **Ported**: audio speaker mixer-track fallback when MMAP stream stalls (`08c64e13`, `3c4f5976`), Wi-Fi `ISupplicant.getInterfaceVersion` (`5abb28ff`), `IWifi` chip start/restore when One UI Wi-Fi was off (`0d0ba1f4`), opt-in `wifi=cell` + selector-safe `oneios-net.sh` & `test-oneios-net.sh` (`2c7ca0ef`), `corner-radius` & `artwork-subtype` in loader/xnuhost (`120df342`, `2a021be7`), opt-in `thermal-cap=0` (kept default `1` on `main` so S24 Ultra is unchanged; `23cb7469`), thermal open-line `case_from` reporting (`9da51441`), `galaxy-s25` host-table updates (`corner-radius=34`, built-in side keys `23b9b85f`, treble thermal SKIN `9bed1282`, `d1406034`), `roottweak` `pen=auto` for non-20F66 images (`3f0443fc`), `oneios-phone/src/kb.rs` multi-folder fixture scan (`bc753278`), `virtio_gpu` `lanes` test race fix (`7fd9bd72`), Metal SDK stub check (`6c945aa5`, `47d370ad`). **Not taken**: `wifi=auto` cell uplink fallback (reverted by fork itself in `ee718981`), `thermal-cap=0` as global default (would change S24 Ultra default), bare-metal `pa1q` EL1 stub (moved out of fork in `35498288`), `ci/camera-metal` workflow change (`7a9c1238`, optional), fork README/device-map framing and fork-specific `app` pins. Note: `main` already had AIDL Bluetooth (`runtime/bridges/bt/aidl_parcel.rs`), `astc=`, and `QEMU=1` |
-| `YMGPwcca/OneiOS` (this repo) | 2026-11-27 | `feat/sm8850-xnuhost-perf-p0`: 838 (~222 new since 2026-11-23, C runtime); `feat/oneios-sm8850-m3q`: 633; `main`: 617 | known; new commits | **Ported (rewritten into Rust)**: deferred-map ACK lost-wakeup fix publishing `XS_HOST_OPS_ACK` on `to_host` (`9e5a9933` -> `runtime/abi/src/stub.rs`, `runtime/xnuhost/stub/src/main.rs`, `runtime/xnuhost/src/task.rs`; eliminates up-to-200 ms stalls holding the task lock), skip empty acknowledged service flushes in `task.rs::order_as` (`bb950679`), skip redundant `timer_settime(0)` disarms in `cpu.rs::timer_set` (`257f7ee7`). **Not taken**: C-only quiescence/park/ticketed-drain stack, PerfLock/CFS/hybrid thermal admission & Framework-takeover profiles (phone-gated to S26U, breaks way-back or changes S24 Ultra thermal/session model), Python analysis/preflight scripts (no Python rule), `0082` own-pmap presence filter (needs kernel build & phone proof), `virtio_gpu`/`display` C-only perf refactors (our Rust runtime already diverged and `display.rs` was just fixed for v0.1.38) |
-| `YMGPwcca/OneOS` (`akshaynexus/OneOS`) | 2026-11-27 | `feat/sm8850-xnuhost-perf-p0`: +30 commits over `feat/sm8850-full-bridges-takeover` | known; new commits | None taken: all 30 commits are SM8850 Framework-takeover CFS/freezer/PerfLock thermal experiment and 30 s/180 s bounded benchmark profiles |
-| `YumikoHayamato/OneiOS` (`YMGPwcca/OneiOS`) | 2026-11-27 | `main`: 201 (Gunyah/crosvm native VM on S25U); `ci/apps`: +9 (`14027c71`); `ci/metal-plugin`: +5 (`68f70720`); `appinst-ipa-installer`: +3; `native-*`: +1..4 | known; new commits | **Ported**: `LockKeyDelay = 0` (`oneios-hid-lock-key-delay=N`) in `kernel/patches/oneios-hosted/hid/OneiOSHidInput.cpp` (`b4619f8b`, removes backboardd's 150 ms power-key delay on `(1, 6)` keyboard HID services). **Not taken**: Gunyah/crosvm native VM path (`main`, `native-*` — separate VM architecture, not hosted xnuhost; `0083` is `XNU_ONEIOS_NATIVE` only while hosted already has `0049`), `appinst` on-device `.ipa` installer (`fb0167da` — uses Python `fold-trust-inbox.py`/`ios-sign.py`, unbuilt/untested on device), `take18` Metal/Mesa/NativeMetal 28-patch stack (`68f70720`, `14027c71` — targets the non-rt `metal2vulkan` stack on S25U native VM while `main` v0.1.38 is on `--metal-rt`; candidate for a dedicated Metal pass), `display` native-rate hold (`49a32711`/`126a0bff` — already covered by `oruma` `84cb2ef` in `main`), `phone stage image` first import (`1fadd759`; ported 2026-11-29) |
-| `MRDinar/OneiOS-A56x` (this repo) | 2026-11-27 | `main`: 57 (mostly CI `release.yml` edits + A56 GPU experiments) | **new** | **Ported**: `kernel/build-hosted.sh` header fix (`12032ee9`, same bug as `oruma`). **Not taken**: hardcoded RX 7900 XTX (`device_id = 0x744c`, `family = 145`) spoof in `gpu3d_amdgpu.rs` & `0001-oneios-darwin-build.patch` (breaks real device reporting for A56/other amdgpu), `dup2`/pipe stderr capture debug probe in `0005-oneios-radeonsi-screen.patch` (one-boot probe), 45+ fork `release.yml` workflow edits |
-| `jonrazta89/OneiOS` (`YMGPwcca/OneiOS`) | 2026-11-23 | `feat/oneios-sm8850-m3q`: 0 commits ahead of `YMGPwcca/OneiOS` | **new** | Mirror of `YMGPwcca/OneiOS` `feat/oneios-sm8850-m3q` at `169b823b` |
-| `Musicalista/OneiOS-A56` (this repo) | 2026-11-22 | `main`: 24 | known, unchanged | Already surveyed 2026-11-22 (and A56 GPU/16.5 ported 2026-11-24) |
-| `winterballs/Easy-OneiOS-A56B-A56E` (`Musicalista/OneiOS-A56`) | 2026-11-22 | `main`: 18 | known, unchanged | Separate Kotlin manager app |
-| `denis0001-dev/OneiOS-S25-Ultra`, `gageconnor/OneiOS`, `gageconnor/OneOS`, `mangosaretasty/PixeliOS`, `YumikoHayamato/OneOS` | 2026-11-14..19 | unchanged | known, unchanged | Already surveyed or pure mirrors |
-
-## The S26 Ultra pass of 2026-11-23 (`port-sm8850-s26`)
-
-`YMGPwcca/OneiOS` (6 branches, newest `feat/sm8850-full-bridges-takeover` of 2026-11-22: 616 own commits since
-2026-11-15) and its app fork `YMGPwcca/OneOS` (`feat/sm8850-full-bridges-takeover`: 165 commits over our `oneios`, 46
-behind) read again for what an S26 Ultra user needs that `main` and the OneOS fork lack. The sorted list, with every
-reason, is [s26.md](s26.md). In short:
-
-- **Taken into the OneOS fork** (branch `sm8850-support`, on `s928w-support`): the Gradle fixes `ab28274` and
-  `590b4a6` (every build) and their docs; the shmem restore of an early return (part of `403d8b4`, every phone); the
-  S26 Ultra **warned** with what is known (app gate and the switch's own check), not refused.
-- **Taken into `main`** (this branch): the S26 row matches by codename `m3q` and platform `canoe` too, `verify-host.sh`
-  takes SM-S948, the SM8850 CPU and S Pen stand-ins, the host record `profiles/host-galaxy-s26-ultra-sm8850.toml`,
-  the port record `docs/s26.md`.
-- **Not taken**: the fork's S26 refusal (against the owner's 2026-11-16 rule), its watchdog rewrite (it would refuse
-  the switch on an S24 Ultra build without the watchdog sysfs attributes, and on every other phone), its
-  gpio-keys/pmic_resin key rule (it refuses phones with other key drivers), Gate A before the early return (a restart
-  of a One UI that never stopped), the Framework-takeover experiment (exclusive touch, cpufreq caps, a restart as the
-  way back), the Python tools, the GPU/display refactor, their docs.
-
-## The survey of 2026-11-22 (`port-fork-device-support`)
-
-How: `gh api repos/akshaynexus/OneiOS/forks --paginate` and the forks of each fork; every fork fetched as a git remote;
-a branch's own commits are `git rev-list BRANCH --not --remotes=origin` (commits that are in no branch of this repo).
-Most forks carry dozens of upstream branches (`fix-*`, `rs-*`, `hevc-*`, ...) with no commit of their own: those are
-not listed. "New" means not in this file before today.
-
-| Fork (parent) | Pushed | Branch: own commits | New? | This pass |
-|---|---|---|---|---|
-| `NoNameBuilder/OneiOS` (this repo) | 2026-11-22 | `main`: 8 (base Galaxy S25, SM-S931B) | **new** (created 2026-11-22: the "S25 fork") | ported: the base-S25 host profile, the stand-in tests (battery max77775 + cps4038 wireless, the five sec-thermistors, the VirtIO battery channel on a wireless pad, the 1080x2340 panel report, an Adreno 830 profile in `test_drm2kgsl`), the `S931BXXUCDZIF` boot image and dtbo facts (`docs/s25.md`). Not: its README and device-map framing (the fork as the S25 port), references to files in its working copy only |
-| `YumikoHayamato/OneiOS` (`YMGPwcca/OneiOS`) | 2026-11-20 | `s25-ultra-sm8750`: 31 (Galaxy S25 Ultra, SM-S938B, sessions 1-7 on a phone); `ci/metal-plugin`: 14 (a subset); `main`: 0 | **new** (a fork of the S26 fork) | ported: the SoC thermal rule on the kernel's trips and on 3 readings (opt-in, set by the SM8750 rows), the udmabuf ENOMEM fallback, `runtime/build.sh`'s refusal of a 2D-only stage, `boot-args-add`, the measured S25 Ultra facts (`docs/s25.md`, `profiles/host-galaxy-s25-ultra-sm8750.toml`). Not: listed with reasons in `docs/s25.md`, "Galaxy S25 Ultra: what YumikoHayamato/OneiOS measured" |
-| `Musicalista/OneiOS-A56` (this repo) | 2026-11-22 | `main`: 24 (7 new since the A56 port: 3601ccd, f0cc630, e7d56f2, 26a2276, e8747cc, a36a37b, c83b9ca) | known; new commits | none ported in this pass; each new one judged in the A56 row below |
-| `winterballs/Easy-OneiOS-A56B-A56E` (`Musicalista/OneiOS-A56`) | 2026-11-22 | `main`: 18 + a merge of the A56 fork's v1.0.0 | **new** | none: a Kotlin "Material You" manager app (Russian UI) with an installer for the A56B/E, READMEs, screenshots, `install_oneios.sh` extracting `data.seed`. App and phone scripts of the A56 fork's own side-app, nothing of this tree's code |
-| `YMGPwcca/OneiOS` (this repo) | 2026-11-22 | 6 branches, 453-567 commits each over our main; 179 own commits since 2026-11-21; default branch now `feat/oneios-sm8850-m3q` | known; new commits | none: the new commits are the Framework-takeover experiment (stopped-Framework admission, `bridges=1` "full-run" and isolated panel-bridge profiles, a Power-key-only exclusive bench, root thermal guard and CPU caps in its OneOS fork, 60-600 s duration wrappers), their Python test scripts, OneOS submodule pins and CI, and docs. Nothing general that `main` lacks: its Adreno 830 fence default, fence table and the three Metal shader patches were already here |
-| `denis0001-dev/OneiOS-S25-Ultra` (this repo) | 2026-11-16 | `device/s25-ultra`: 2 | known, unchanged | already in `main` (2026-11-21) |
-| `gageconnor/OneiOS` (this repo) | 2026-11-16 | none | known, unchanged | a mirror |
-| `mangosaretasty/PixeliOS` (this repo) | 2026-11-14 | none | known, unchanged | a mirror |
-| `xaxaapple/s25ver` (not a GitHub fork) | 2026-11-16 | a snapshot copy | known, unchanged | already taken (2026-11-20/21) |
-
-| Device | Fork(s) | Best result claimed | Ported to `main` | Still fork-only |
-|---|---|---|---|---|
-| Galaxy S24 Ultra (ours) | `akshaynexus/OneiOS` (this repo) | iOS 27 booted, SpringBoard, sessions with return | — (home) | — |
-| Galaxy S25 Ultra (SM-S938, SM8750 — denis branch; base S25 SM-S931B pa1q — s25ver snapshot) | `denis0001-dev/OneiOS-S25-Ultra` branch `device/s25-ultra` — 2 commits (Adreno 830 fences, SM8750 host profile; fork claims SpringBoard on SM-S938B, no return/frame-rate/app-switch evidence; fork `main` is a pure upstream mirror plus ~40 upstream-mirror `fix-*` branches, not S25 work). [s25ver snapshot](https://github.com/xaxaapple/s25ver) — single-commit base-S25 layer plus `xaxaapple-patch-1` trivia | fork-claimed SpringBoard sessions with a fork-built `xnuhost` (not re-run here) | Adreno 830 wait-timestamp default (`0007-a830`), `virgl_fence_table_init`, host profile, verify/ssh scripts, dropbear/zsh builders, S25 record (ported 2026-11-21) | its `topology.c`/`test_bridges.c` (predate our Oryon rule), `ONEIOS_XNUHOST` dead line, Makefile deletions, README framing; OneOS phone gates (other repo); on-device proof **2026-11-22, `YumikoHayamato/OneiOS` branch `s25-ultra-sm8750`** (31 own commits; a fork of the S26 fork): a read-only audit, bridge tools and sessions 1-7 on an SM-S938B (One UI 9.0, root by an exploit on a locked bootloader): SpringBoard at +24-33 s, touch, the Volume Up + Volume Down return in place, the 3D GPU stable (GPU time 2.6-4.2 ms a frame), "an iPhone 11" in latency, 30-40 fps in session 7, iOS's thermal TRAPPING by the case at 46 C. Ported: the SoC thermal rule on the kernel's trips and on 3 readings (the SM8750 rows set it), the udmabuf ENOMEM fallback, the 2D-only build refusal, `boot-args-add`, the measured facts. Not taken (`docs/s25.md` has why): `uclamp.min` boosts (S24 check needed), the disk read-ahead (no gain measured), `phone stage image` first import and `phone hw` (candidates), the native QEMU path, its Linux build fixes, the Metal CI, its pa3q session profile, the OneOS gate |
-| Galaxy S25 (base, SM-S931B pa1q — s25ver snapshot) | `xaxaapple/s25ver` — not a GitHub fork, a Nov-16 snapshot copy (~386 files) preserving S25 work our tree never had | S25 layer (probe, Oryon topology, metal patches, port record) | Oryon CPU rule + E-lending (`topology.c`), SM8750 fixture, `tools/probe/s25-probe.sh`, `docs/s25.md` + hardware/building notes (merged 2026-11-20) | `panel-fallback=` opt-in and the S25 table row (ported 2026-11-21; `verify-host.sh` accepts SM-S931), `s25-phone-kit.yml` and metal2vulkan 0104 (NEEDS-REBASE) not taken, SM-S931 phone gates (live in the OneOS fork, not here), Adreno 830 unknowns, bare-metal/Xiaomi parts (rejected in `s25.md` itself) **2026-11-22, `NoNameBuilder/OneiOS`** (8 own commits on `main`, a new fork): source-level base-S25 port, no on-device run. Ported: `profiles/host-galaxy-s25-sm8750.toml`, the stand-in tests (max77775/cps4038 battery tree, the five sec-thermistors, the wireless pad over the VirtIO channel, the 1080x2340 panel report, an Adreno 830 profile in `test_drm2kgsl`), the `S931BXXUCDZIF` boot image (6.6.127, 4 KiB, 39-bit VA, PTR_AUTH, MTE, UDMABUF) and dtbo facts (panel `PA1_S6E3FAE_AMB616FL03`, touch `stm,stm_ts_spi`, haptics `cirrus,cs40l26a`), platform `sun` [F]. Not: its README/device-map framing, its working-copy-only check script |
-| Galaxy S26 Ultra (SM-S948B, m3q, SM8850, canoe; [s26.md](s26.md)) | `YMGPwcca/OneiOS` — S26 Ultra port; the merged port runs the full iOS session on SM-S948B through the OneOS switch and iKernel takeover, with in-place return, AIDL haptics, touch rim snap, S Pen, Privacy Display, processed YUV stills, 4000×3000 rear photos, 12 MP zoom, video with audio and thermal controls ([s26.md](s26.md)) | Full iOS session and return | SM8850 input/brightness/display/thermal diagnostics (branch `port-sm8850`, 2026-11-21): native-touchscreen priority + wearable guard (`xh_input_accept_touch`), opt-in bench+SHM `touch-exclusive` grab (opt-in), `brightctl inspect` read-only probe + 2300-cap, `cpu-hw-trip-*` exclusion + trip/recovery, `displayctl` test-mode guard + `--socket` + union-flush + flush-count, `frame_perf` stats lib (helper log); port-sm8850-2 (2026-11-21): bridgectl haptic checks (`haptic-inspect`, `haptic-hal-inspect`, `haptic-hal-primitives`, `haptic-native-inspect`; `haptic-hal-click`/`heavy-click` behind `ONEIOS_HAPTIC_ACTIVE_TEST=1`), `bridgectl haptic` fails when no effect played, `haptics-native-impacts` session option (default off, treble + no fallback, appends `oneios_native_impacts=1`, no setenv); native haptics impact path, multi-phone hw-backend support, Metal/Vulkan trace patches (merged from `port-metal-haptics` 2026-11-21; haptics delivery runs through the AIDL vibrator HAL on the S26 Ultra ([s26.md](s26.md))); port-sm8850-s26 (2026-11-23): the row matches `m3q` and `canoe` too, `verify-host.sh` takes SM-S948, the SM8850 CPU and S Pen support, the host record and `docs/s26.md`; in the OneOS fork (`sm8850-support`) the Gradle fixes, the early return's shmem restore and the S26 warning (not the fork's refusal) | Framework-takeover experiment, the OneOS fork's S26 refusal, watchdog rewrite and key rule (s26.md says why), S26-only GPU/display-direct refactor (their tree deleted our 0076/0078/0080/0081 and `display-direct`, `ram-view`, `blk-late-flush`, Oryon rule, wifi IFF_UP, adreno qemu reporter — all kept here; do NOT take as-is), oneios-tool transfer/remotezip rewrite, encoder/audio/hal-compose haptics stack, `cpu-affinity-bench` (superseded by main's default `cpu-pin=1`), the audio prefill/xrun-coalescing chain and the encoder binder-pool/EOS fixes (general fixes), sm8850 `scripts/phone/*` Python tooling + thermal preflight scripts, their docs tree |
-| Galaxy S26 (base, SM-S942 / SM-S941 / SC-51G / SCG36; Snapdragon `m1q` SM8850 & Exynos `m1s` s5e9965; [s26.md](s26.md)) | `burugou05-wq/OneiOS` (`e85405f1`) + `burugou05-wq/OneOS` (`d8d58e64`) | Home Screen on docomo `SC-51G` (`SM-S942D`, `m1q`, SM8850) with Adreno 840 3D, `1080x2340@120`, Oryon 2E+6P, and **in-place return to One UI** (2026-11-24); Exynos `m1s` profile included | `galaxy-s26` and `galaxy-s26-exynos` host-table rows, shared-model prefix disambiguation, `profiles/host-galaxy-s26-sm8850.toml` & `host-galaxy-s26-exynos-s5e9965.toml`, `verify-host.sh` + tests, SC-51G `test_cpu.rs` stand-in, `xnuhost --ro-bind` direct `mount(2)` fallback, `docs/s26.md` (ported 2026-11-27) | `burugou05-wq/OneOS` `d8d58e64` (app-side S26 base profile & `--ro-bind` call in `oneios_switch.sh`) |
-| Pixel 11 Pro (Tensor, claim) | `mangosaretasty/PixeliOS` — zero unique commits (Nov 14); README still S24 Ultra. Stale mirror. | — | nothing (mirror) | — |
-| Galaxy A56 (SM-A566E, Exynos 1580) | `Musicalista/OneiOS-A56` — iOS 16.5 userland "starts to its UI" on device (Nov 18) by mixing 24A446 kexts + hosted patches 0067–0073 (fork's words: UI start on the panel; touch NOT working; their README screenshots still say boot stops at the logo — inconsistent). Also ships an `ios-27.0.1-a56.toml` profile and a Manager APK with GitHub download | UI start on A56 (our gloss: lock-screen-class; imprecise — fork doesn't claim more) | kernel 0068/0072–0074/0077 + 0004/0029 deltas, `ONEIOS_CRYPTO=original` (opt-in), version-gated `RAMDisk1`, roottweak 20F66 boot-args, amdgpu staged-GPU3D + golden tests, `emit.rs` no-seal, A56 profiles (reference), `tools/test_a56_gpu.c`, `docs/a56.md` + `docs/a56-oneos-fork.md` (ported 2026-11-21, host-tested, no phone/kernel proof yet); 0068 is opt-in since f75f2dd (`oneios-legacy-registered-ports=1`, which roottweak writes for 20F66; fork sessions that write their own boot arguments need that flag: on by default it broke launchd on every iOS 27 boot); audit 2026-11-21 (`port-forks-gap`): the clang-wrapper PAC flags, `verify-host.sh` SM-A566 row, the A56 table row (`gpu=2d`, `panel-fallback=1080x2340@120`) | switch script + Manager app (OneOS-fork proposal, `docs/a56-oneos-fork.md`), touch (no fix in the fork's tree; needs the 20F66/24A446 IOHIDEventServiceUserClient tables), the Xclipse 3D host backend (binary `tools/xnuhost_a56` only, source unpublished: ask the fork), S24-untested `original` crypto **2026-11-22: 7 new fork commits, none ported yet.** f0cc630 fixes the A56 touch on iOS 16.5 (kernel patch `0079-hid-digitizer-ios16`, boot argument `oneios-hid16=1`: iOS 27's IOHIDFamily writes 0xa0-byte digitizer events with double x/y/z that 20F66's IOKit reads as 0x68-byte IOFixed ones; rewritten in place at each data-queue notification; on the fork's phone 371 frames against about 10 and touch works): **the next A56 port**, it needs a rebase onto this series (the fork's 0074-0078 are other patches than ours), a kernel build and an A56 boot. 26a2276 an AIDL `IBluetoothHci` client in `bt/hci_hidl.c` (HIDL first, then servicemanager): also what the S25 Ultra needs (AIDL only), but its initialize and callbacks are untested by the fork itself and a port needs a stand-in AIDL HAL test. e7d56f2 publishes the Xclipse (amdgpu) renderer source (`runtime/xnuhost/amdgpu/`, 1369 lines, PowerShell build scripts; it also changes `gpu3d_kgsl.c` by 99 lines): a separate GPU port with golden tests and an S24 check. e8747cc kernel `0080-entitlement-grant` (the A56's Wi-Fi interface; our 0080 is another patch), 3601ccd 0043 keeps the LaunchServices database plus queue-dump/log-profile probes and a logd flush on return (0074-0077 there), c83b9ca/a36a37b the fork's switch script (720x1560 at @2x, idle jobs off) and docs. Fork of this fork: `winterballs/Easy-OneiOS-A56B-A56E` (a manager app only). **2026-11-23 (OneiOS issue 73):** its v1.0.0 image set is not Apple's images (its own APFS writer; 8,340 compressed files in `os.img` with a resource map iOS refuses, `dyld` among them: the user's `invalid resource map`), with 24A446's trust caches and Data seed; our own A56 set is now all 20F66 (`profiles/ios-16.5-a56.toml`, `image udif-raw`, `image verify` reads every compressed file) and the OneOS fork has the A56 path (docs/a56.md "In the OneOS fork"). None of it run on an A56 |
-| Galaxy S23 (SM-S911, SM8550; dm1q, kalama; [s23.md](s23.md)) | none — a direct device request, **issue #111** (no external fork) | none yet (nothing booted) | `galaxy-s23` host-table row, `verify-host.sh` SM-S911 gate, `profiles/host-galaxy-s23-sm8550.toml`, docs (2026-12-03, host-tested only) | the whole bring-up: display/GPU/thermal/touch/audio bridge verification, a first boot, and the row's `[U]` facts |
-| Galaxy A53 | — | no A53 fork found (searched 2026-11-20; re-checked 2026-11-21 and 2026-11-22) | — | — |
-| (mirror, no device) | `gageconnor/OneiOS` — pure upstream mirror, 0 unique commits | — | nothing | — |
-
-## What the forks already made better (in `main`)
-
-- **The SoC thermal rule on the phone's own trips** (YumikoHayamato S25 Ultra, 2026-11-22): the kernel's trips are read
-  and logged on every phone; the SM8750 rows raise the rule to them and read the lowest of 3 readings, so a junction
-  spike at the kernel's first trip no longer puts iOS in TRAPPING. Opt-in: the S24 Ultra is unchanged.
-- **udmabuf ENOMEM fallback** (YumikoHayamato S25 Ultra): smaller udmabufs when a pre-6.10 kernel cannot find
-  contiguous memory for the page array. Every phone; acts only on a refusal.
-- **No silent 2D-only runtime** (YumikoHayamato): `runtime/build.sh` refuses a stage without the GPU renderer.
-- **`boot-args-add`** (YumikoHayamato): a profile adds a boot argument without replacing the defaults.
-- **Base S25 stand-ins** (NoNameBuilder): battery, thermistor, panel and Adreno 830 shapes in the host tests.
-- **Oryon CPU topology** (s25ver): Qualcomm implementer `0x51` is never E; all-performance hosts lend the slowest
-  cores as E vCPUs. A latent wrong-topology bug on every big-only SoC, not just the S25; S24 behavior unchanged.
-- **Multi-phone backend tests** (YMGPwcca via the hw-backend merge): samsung vs treble backends against stand-in
-  sysfs/binderfs, the harness every new phone reuses.
-- **Native haptics impact path** (YMGPwcca, merged 2026-11-21 — guest→HAL delivery NOT physically
-  verified upstream): discrete taps instead of chopped VIB segments, negotiated (`features=0` keeps old hosts working).
-- **S25 probe tooling** (`tools/probe/s25-probe.sh`): supplemental S25-family diagnostics; see the [current porting workflow](porting.md#1-record-the-exact-device-and-collect-a-baseline).
-- **Adreno 830 fence default** (denis S25 Ultra): `WAITTIMESTAMP_CTXTID` everywhere until the FENCE path is
-  proven on SM8750 (`NCTX_NO_WAITTS` for A/B); plus the missing `virgl_fence_table_init` and a `--forward`
-  patch-loop re-run. S24 behavior unchanged (FENCE path was already unused there by default... on non-A830
-  the default was chip-gated; now uniform — same effective path for the S24's Adreno 750).
-- **S25 Ultra host record + session scripts** (denis S25 Ultra): `profiles/host-galaxy-s25-ultra-sm8750.toml`,
-  `scripts/port/verify-host.sh` (read-only preflight), `scripts/phone/ssh-forward.sh` (guest shell relay),
-  in-tree arm64e `build-dropbear.sh`/`build-zsh.sh`.
-- **Lasting trace tooling** (metal/Vulkan traces, sandbox-exec triage 0073): off-by-default debug aids, per the
-  fix-plus-tool rule.
-- **iOS 16 compat shims, version-gated** (A56, `docs/a56.md`): the 16.5 user ABI repairs (0072 swap/surface-info
-  rewrite, 0073 mac-exec triage, 0077 legacy bootstrap replies, 0074 shared-cache check, 0068 registered ports),
-  the loader's `RAMDisk1` for 20F66 images only, roottweak's 20F66 boot-args, and the amdgpu staged-GPU3D branch.
-  All default-off or size-triggered; the 27 path is unchanged.
+Use the [fork review procedure](fork-backport.md) for a new comparison.
+[Credits](../CREDITS.md) maps authors and changes to files. Check the
+[upstream licenses](references.md) and each project's notices before reuse.
+The November 27–29 and December 6–8 backport reports cover host tests unless
+a separate phone result is named. No survey alone qualifies a new hardware
+default.
 
 ## How one tree supports many phones (the pattern)
 
-Start with the [device porting guide](porting.md) for the current workflow and validation checklist.
+Start with the [device baseline](porting.md#1-record-the-exact-device-and-collect-a-baseline).
+On an authorized rooted Android device outside a session,
+`oneios-tool phone hw --out DIR` captures named files. Replace `DIR` with
+a private host directory. Keep firmware, images and identifiers out of Git.
 
-- **Host device table** (2026-11-21, `host-device-detect`): xnuhost detects the host phone at start (`ro.product.model`, `ro.product.device`, `ro.board.platform`, `ro.soc.model`, `ro.soc.manufacturer`; soc0 and the device tree as fallbacks) and takes its defaults from one table, `runtime/bridges/hw/host_device.rs`: S24 Ultra (none, today's), S25 Ultra (`ONEIOS_THERMAL_SOC_TRIPS=1`, `ONEIOS_THERMAL_SOC_SAMPLES=3` since 2026-11-22), S25 (`panel-fallback=1080x2340@120`, `corner-radius=34`, built-in side keys, `hw-backend-thermal=treble` + fallback, and the same thermal rule), S26 Ultra (`ONEIOS_BRIGHT_MAX=2300`), S26 Snapdragon (`panel-fallback=1080x2340@120`, `ONEIOS_BRIGHT_MAX=2300`, SM8850 thermal rule), S26 Exynos (`gpu=2d`, `panel-fallback=1080x2340@120`), A56 (`gpu=auto` since 2026-11-24, `gpu=2d` before; `panel-fallback=1080x2340@120`). The command line and the image set win over it; `host-device=none` turns it off, `host-device=NAME` forces a row. A port adds a table row (existing options only) plus its record, instead of a fork. `docs/hardware.md` 7h.
-- **Backends, not forks**: `runtime/bridges/hw` (`hw-backend=samsung|treble`, per-bridge overrides) plus the
-  stand-in tests above. A new phone starts by proving its backend against fakes, not by forking the repo.
-- **The runtime is Rust since 2026-11-23** ([runtime/RUST.md](../runtime/RUST.md)): a fork branched before that
-  carries the C runtime, whose files are gone here. Its runtime changes come over as changes to the Rust module that
-  replaced the C file (one C file became one module: `topology.c` is `runtime/bridges/cpu/topology.rs`, `gpu3d_kgsl.c`
-  is `runtime/xnuhost/src/gpu3d_kgsl.rs`, ...), with the C tests' cases as Rust tests. Kernel patches, `drivers/` and
-  `userland/` are still C and merge as before.
-- **Per-device records**: `docs/s25.md` is the template (F/I/U-marked device table, verdict table, probe→decision
-  matrix). A port lands as a record plus its profile/config, not as a parallel universe.
-- **Per-device config**: `userland/config/device-iphone18,2.toml` is the guest-side pattern; the host side follows
-  the same shape as backends grow.
-- **What a new port still needs each time**: its hardware map first (`oneios-tool phone hw`, read only, since
-  2026-11-28; `tools/probe/s25-probe.sh`), then panel mode/refresh (display helper XHDP report), input/evdev
-  capabilities, sensor/HAL paths (backend stand-ins first), GPU backend notes (AGX gate pattern in `docs/gpu.md`),
-  kernel notes only where the SoC differs (the Oryon rule is the template: describe, test, keep old phones unchanged).
+### What a new port still needs
 
-Guesses, marked: fork "best results" are the forks' own claims (log/session references inside their docs where
-given); nothing here was re-run on our side except the ported items' host tests. The A53 row is empty — point us at
-a fork if one exists.
+1. Compare the [host table](../runtime/bridges/hw/host_device.rs) and
+   [CLI mirror](../tools/oneios-tool/crates/oneios-phone/src/host.rs).
+   Profile TOMLs record measurements and assumptions. Android properties,
+   SoC files and the device tree drive detection. Respect explicit settings.
+2. Scope hardware differences to a profile or Samsung/Treble bridge. Check
+   panel modes, touch capabilities, side keys, sensors, GPU, memory and return.
+   Port old C runtime behavior and test cases to their [Rust equivalents](../runtime/RUST.md).
+   Review [hosted kernel patches](../kernel/patches/oneios-hosted/series)
+   individually. Fork patch numbers can refer to different changes.
+3. Keep [OneOS](https://github.com/akshaynexus/OneOS/tree/oneios) app work
+   and [switch ABI](../oneos/interface.md) changes distinct. Test the
+   [full return path](porting.md#4-test-and-submit-evidence) on the exact
+   device before reporting a successful session.
+
+## Galaxy S25 and S25+
+
+### S25 (SM-S931B)
+
+- [xaxaapple/s25ver](https://github.com/xaxaapple/s25ver) was an independent
+  November 16 snapshot of about 386 files. It informed the Oryon CPU plan,
+  SM8750 fixture, S25 survey and panel fallback. The general plan lends
+  slower Oryon cores as guest E vCPUs. The Ultra can request all P cores.
+  The [CPU classifier](../runtime/bridges/cpu/topology.rs) distinguishes
+  Oryon from earlier Qualcomm Kryo parts. The snapshot's separate kit,
+  global 1080p fallback and unreconciled shader patch 0104 stayed out.
+- [NoNameBuilder/OneiOS](https://github.com/NoNameBuilder/OneiOS) contributed
+  the [base profile and test fixtures](s25.md#what-was-changed-for-the-s25).
+  Its first eight commits covered the shipped boot image, DTBO, MAX77775
+  battery, CPS4038 charging, five thermistors, the 1080p panel and Adreno 830.
+  Later `24A446` sessions led to MMAP speaker recovery, Wi-Fi startup and
+  restoration, supplicant v3 reporting, opt-in cellular uplink, panel artwork,
+  built-in keys and Treble skin temperature. [Commit mapping](../CREDITS.md#nonamebuilderoneios)
+  also covers pen defaults, fixture lookup and test isolation.
+- The fork reverted automatic cellular fallback (`ee718981`). Its global
+  thermal changes, bare-metal stub and legacy iOS 16.5 Metal package stayed
+  separate. `6f875ea6` supplied the camera target correction and non-arm64e
+  `_MTLDevice` size correction (528 vs 536 bytes).
+  [NoNameBuilder/oneios-metal-build](https://github.com/NoNameBuilder/oneios-metal-build)
+  was a CI snapshot at `7ee605b` with no independent changes.
+- [stoicanicoleta344-blip/OneiOS-S25-Smooth](https://github.com/stoicanicoleta344-blip/OneiOS-S25-Smooth)
+  `1886b19` packaged a separate tuning experiment. The review found no
+  upstream patch series.
+
+### Cris's Gunyah VM
+
+[Cris's OneOS branch](https://github.com/crisazas/OneOS/tree/ios) at
+`3ee9ab2` documented a locked SM-S931B with temporary root, Android 17
+`S931BXXUCDZIF` and GKI 6.6.127. The [native EL1 run](s25.md#native-el1-on-sm-s931b)
+reached Home and stock apps on `24A446`. It used direct touch, eight Oryon
+cores, 6,528 MiB of hugepages in 1,024 MiB parcels, zero-copy 120 Hz KMS
+and 2.5–4.5 ms Adreno 830 frames. It returned in place.
+
+The later [OneiOS integration](../CREDITS.md#the-galaxy-s25-gunyah-runtime-by-cris)
+used `f7d1d9a7` and build scripts at `732c97e` under Apache-2.0.
+It includes the launcher, KMS sentinel, host and guest patches, Rust build
+steps and bridges. Upstream components retain their licenses, including
+GPL terms for kernel modules. The [packaged runner](gunyah.md) defaults
+to a reboot on successful VM return. The phone result above belongs to
+the contributor's stack.
+
+### S25+ (SM-S936B)
+
+[Clysmic590/OneIOS-s25plus](https://github.com/Clysmic590/OneIOS-s25plus)
+carried patches over runtime 0.1.27–0.1.45. The [Plus record](s25.md#galaxy-s25-plus)
+explains the 1440×3120 fallback and why its 1080p fallback, 56% RAM share,
+memory reaper and swap settings were excluded. Hosted guest RAM remains locked.
+
+- [#94](https://github.com/akshaynexus/OneiOS/pull/94) added the row, Adreno sync-file handling without the export
+  table, brightness write errors, a hold option and speaker PCM peaks.
+- [#96](https://github.com/akshaynexus/OneiOS/pull/96) coalesced pending touch motion while preserving swipe starts,
+  reused the udmabuf descriptor, moved single-chunk blob descriptors and
+  checked redundant interrupts, power repeat events and GPU reply bounds.
+- [#91](https://github.com/akshaynexus/OneiOS/pull/91) included [range size limits](../tools/oneios-tool/crates/oneios-image/src/transfer.rs)
+  and expanded the [supplemental capture](s25.md#what-the-probe-answers).
+- The December snapshot (`93149e5`, `09bc68c`, `63cf87c` and `4934c45`)
+  separately tested a 6.2 GiB preset, Rust drm2kgsl packaging, display
+  acknowledgements and a manager redesign.
+
+## Galaxy S25 Ultra
+
+The [Ultra guide](s25.md#galaxy-s25-ultra) distinguishes SM-S938B and
+SM-S938U, hosted XNU, iKernel and experiments on other engines.
+
+### Early hosted ports
+
+[denis0001-dev/OneiOS-S25-Ultra](https://github.com/denis0001-dev/OneiOS-S25-Ultra/tree/device/s25-ultra)
+`2214cf14` reported SpringBoard on SM-S938B. Its two commits supplied
+Adreno 830 fence handling and host details. The port also covered preflight,
+SSH forwarding and guest helpers. The older topology code would have lost
+Oryon handling. [drm2kgsl](../runtime/xnuhost/drm2kgsl/patches) now uses
+timestamp waits by default. Patch 0013 superseded the initial fence table
+because fence IDs collided across contexts.
+
+[YumikoHayamato/OneiOS](https://github.com/YumikoHayamato/OneiOS)
+branched from YMGPwcca. Stiven's `s25-ultra-sm8750` sessions 1–7 reached
+SpringBoard at 24–33 s with touch and in-place return. GPU frames took
+2.6–4.2 ms. Session 7 ran at 30–40 FPS and reached thermal TRAPPING at
+46 °C case. [The port](../CREDITS.md#yumikohayamatooneios) contributed
+kernel-trip temperature handling over three samples, smaller udmabufs
+after `ENOMEM`, detection of missing renderer builds, additive boot arguments
+and the three-buffer AHB presenter. In the fork, 60 frames/s at 49.5%
+of a CPU became 114 at 17.1%.
+
+Later changes removed a 150 ms power-key delay (`b4619f8b`), added the
+[hardware capture](../tools/oneios-tool/crates/oneios-phone/src/hw.rs)
+(`9ff6bbd9`) and supported first image import. Missing imports are a
+separate setup task. Ordinary boots keep the installed guest.
+The survey excluded unconditional clock boosts, read-ahead with no measured
+gain, the fork's VM launcher, IPA installer and personal session defaults.
+
+### Later SM-S938B work
+
+[DriftCore647/OneiOS-S25-Ultra](https://github.com/DriftCore647/OneiOS-S25-Ultra)
+`2c07baaf` covered 19 sessions on 0.1.55-s25u.1.
+[The original comparison](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L57-L58) maps its patch numbers to OneiOS.
+The integration retained the newer AHB buffer tracking, camera, pen and
+hardware video. Its Android 17 child-surface fallback, pinned-mode wait,
+prime-first CPU placement, individual pins and all-P option came across.
+Other changes included Adreno 830 private memory sizing, Wi-Fi frame
+counters, TAP DNS and checksum handling, uplink tracking and profile
+overrides.
+
+Hosted 0117, 0121, 0125 and optional 0126 cover deferred malloc reclaim,
+service add-ons, extra job labels and retaining reusable pages.
+`oneios-fault-around=8` later addressed 129,245 table fills in 30 s.
+The original port excluded a legacy translator downgrade, 25 Hz sensors,
+880×1912 at 2× as a default and the app installer. The [current profile](s25.md#snapdragon-profile-defaults)
+uses a 1179×2556 guest at 3× and 60 Hz.
+
+### US hardware and Android 17
+
+- [emiliauh/OneiOS](https://github.com/emiliauh/OneiOS)
+  `feat/s25u-gaps-and-bridges`, `10fc36d8d9`, recorded `S938USQUDDZJB`
+  hardware. The initial survey identified 15 GPU levels at 160–1,200 MHz,
+  the PA3 panel, different key and haptic indices, AIDL Bluetooth v1 and
+  Wonder 1.6+. The [later review](https://github.com/emiliauh/OneiOS/commit/01b5b4ea)
+  included Android 17's display-mode array overload.
+- The [issue fixes](s25.md#diagnosing-hosted-s25-ultra-regressions) covered
+  torch concurrency, live IOSurface reuse, audio volume lookup, Bluetooth
+  ownership headers, Wonder channel schedules and TSF. Container patch
+  0127 in the fork became opt-in 0129 here. Hosted 0130's larger command
+  line allowed extra job labels without the proposed shorthand.
+- Those reviews kept the cellular, GNSS, sensor FMQ,
+  KeyMint v6 (`OB_KS_SEAL_MASTER`, fork `oneios-aks-passcode=1`), telephoto,
+  `XHDB`, idle clamp and locking changes separate. Later
+  [performance work](s25-ultra-performance-backport.md) and
+  [native cellular](cellular.md) have their own evidence.
+- [SuperManzDev/OneiOS](https://github.com/SuperManzDev/OneiOS) supplied
+  stale-client Bluetooth cleanup and weak alias filtering. Its `take23.1`
+  VM and incomplete guard stayed separate. The [SM-S938U bring-up](https://github.com/SuperManzDev/oneios-s25u-bringup)
+  `thermalsafe4` and `stability1` informed USB disconnect handling.
+  [OneOS #14](https://github.com/akshaynexus/OneOS/pull/14) suspends
+  repair offline and requires two consecutive connected samples.
+
+## Galaxy S26
+
+### SM-S948B Ultra
+
+[YMGPwcca/OneiOS](https://github.com/YMGPwcca/OneiOS) and
+[its OneOS companion](https://github.com/YMGPwcca/OneOS) supplied device
+evidence and implementation ideas. [Nguyễn Tuấn Nghĩa's commit map](../CREDITS.md#ymgpwccaoneios)
+identifies changes rewritten for Rust. The [current S26 guide](s26.md)
+separates 24B156 iKernel results from the earlier
+[24A446 qualification](s26-ultra-backport-audit.md).
+
+- The first transfers covered touchscreen priority, wearable input guards,
+  the 2,300 brightness limit, excluding `cpu-hw-trip-*` threshold zones,
+  panel diagnostics and flush counts, S Pen fixtures, HAL selection,
+  Metal traces and negotiated haptic impacts. A peer advertising no new
+  features retains its old behavior. The host table recognizes `m3q` and
+  `canoe`. App work included Gradle fixes, early-return shared memory
+  restoration and a model warning.
+- `9e5a9933` fixed a missed deferred-map acknowledgement that could hold
+  the task lock for 200 ms. `bb950679` and `257f7ee7` skipped acknowledged
+  empty flushes and redundant timer disarms. `8be9ec18` moved the slow
+  queue watermark check to retries and simplified same-layout scanout copies.
+  [#96](https://github.com/akshaynexus/OneiOS/pull/96) added adjacent and contained map handling (3,072 host cases),
+  exact 19.2 MHz timing, reused timestamps and display damage counters.
+- One MMAP starvation caused 18 xrun increments in 0.3 ms and raised the
+  audio target to 80 ms. `c4d9e318` limits target increases to one per
+  5 ms guest period across devices. `7cf70ce7` and `4dd7242c` prefill
+  silence on the S26 Ultra. Compare `speaker prefill`, probe latency
+  and sustained audio separately.
+- `integration/sm8850-upstream` progressed from `aa31643` to `769c2d8d`.
+  The phone reached guest ready, Metal and in-place return. A CPU sensor
+  hit 91.1 °C at stock ceilings. [#143](https://github.com/akshaynexus/OneiOS/pull/143) selected 60 Hz and One UI
+  CPU ceilings. An 80% trial and 180 s qualification policy remained
+  experimental. `r7/candidate-readiness` (`cd1d9c8`) and
+  `perf/sm8850-stable60` (`fed98c2`) used separate test tooling.
+
+The original reviews excluded a watchdog rewrite that assumed specific
+sysfs attributes, key-driver restrictions and a return sequence that could
+restart an untouched One UI. The C framework takeover, freezer, scheduler,
+PerfLock and park experiments changed recovery assumptions. The display
+and GPU rewrite would also have removed existing features. The fork closed
+its own-pmap experiment after no useful gain (`7bded0d3`). See the
+[November review](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L163-L180) and [December decisions](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L8-L18).
+
+### Base models
+
+[burugou05-wq/OneiOS](https://github.com/burugou05-wq/OneiOS/commit/e85405f1)
+and [OneOS](https://github.com/burugou05-wq/OneOS/commit/d8d58e64)
+distinguished Snapdragon `m1q` from Exynos `m1s` where the model prefix
+overlaps. The docomo SC-51G (`SM-S942D`) reached Home on Adreno 840 at
+1080×2340 and 120 Hz with 2 E and 6 P vCPUs and returned in place.
+[OneOS #14](https://github.com/akshaynexus/OneOS/pull/14) used profile
+IDs and a warning. The direct `--ro-bind` fallback addressed KernelSU
+BusyBox 1.36 exit 70 on single-file remounts.
+
+[Lifeboy-star/OneiOS](https://github.com/Lifeboy-star/OneiOS)
+`dcaca25` prepared SM-S942B Exynos documentation. The Exynos profile
+lacks a confirmed boot. See the [source mapping](../CREDITS.md#burugou05-wqoneios).
+
+## Other Galaxy phones and tablets
+
+### A-series
+
+Galaxy A-series iKernel is [unsupported](agent-workflows.md#issues).
+Assess [hosted XNU](a56.md) separately. The distinction also applies to
+community packages and automatic matches.
+
+- [Musicalista/OneiOS-A56](https://github.com/Musicalista/OneiOS-A56)
+  combined iOS 16.5 userland with 24A446 kernel components on SM-A566E.
+  Initial UI claims and screenshots differed. The later
+  [#73 evidence](a56.md#device-results) records the progress, failures
+  and repair boundaries. The v1.0.0 archive had 8,340 compressed files
+  with an invalid resource map, including dyld. The current image uses
+  20F66 volumes, trust caches and Data seed and needs the separate
+  24A446 kernel input.
+- [Hosted compatibility](a56.md#hosted-compatibility) covers 0068,
+  0072–0074, 0077 and build-specific `RAMDisk1`. Unconditionally enabling
+  legacy registered ports had broken iOS 27 launchd. Fork `f0cc630`
+  (0079, now 0103) converts 0xa0-byte digitizer events with doubles to
+  0x68-byte fixed-point events. The fork reported about 10 frames before
+  and 371 after, with touch working. Its `e8747cc` network change and
+  `3601ccd` database and log work map to 0104–0106.
+- `26a2276` informed AIDL Bluetooth. `e7d56f2` published the amdgpu
+  renderer source after earlier binary-only evidence. See the
+  [Xclipse port](a56-gpu.md) and [OneOS integration](a56-oneos-fork.md).
+  December `8a166b6` and `a4612a1` concerned separate RADV/vdrm work and
+  arm64 stubs. [winterballs](https://github.com/winterballs/Easy-OneiOS-A56B-A56E)
+  packaged a separate Kotlin manager for A56B/E.
+- [MRDinar/OneiOS-A56x](https://github.com/MRDinar/OneiOS-A56x)
+  `12032ee9` also corrected the build header. The review excluded an
+  RX 7900 XTX identity substitution, temporary diagnostics, broad Radeon
+  exemptions (`30caf15`, `1cd3e92`) and suppressing CI failures.
+- [elecbrsh/OneiOS](https://github.com/elecbrsh/OneiOS) carried the A57
+  profile (`53fd150`), display and updater integration (`86990cf`) and a
+  RadeonSI startup change (`7f26a55`, merged tree `e356e67`). A56 and A57
+  still need distinct evidence. [Ooioi655/OneiOS-A15](https://github.com/Ooioi655/OneiOS-A15)
+  `91231da6` added only tracker files for SM-A155F. No A53 port appeared in the
+  November 20–22 searches.
+
+### S23, S25 FE, Fold4 and Tab A9
+
+- The [base S23](s23.md) began with [#111](https://github.com/akshaynexus/OneiOS/issues/111). Its December 3 row
+  predated phone reports. [Vadinyt/OneiOS](https://github.com/Vadinyt/OneiOS)
+  `port/s23-plus` at `b3a78bf` tracked incomplete thermal coverage,
+  fault handling, Cortex-A710 detection and a Switch-locked test APK.
+  Those changes do not prove a session on SM-S916.
+- [i72882055-beep/OneiOS](https://github.com/i72882055-beep/OneiOS)
+  [d18be2a](https://github.com/i72882055-beep/OneiOS/commit/d18be2a604deb58c7916a94f7c1e4de6a6b168fa)
+  proposed an unbooted SM-S731 2D row. The [S25 FE assessment](port-handoff/s25-fe.md)
+  separates another fork's Lock Screen from the later mainline logo report.
+- [jinkun1998/OneiOS](https://github.com/jinkun1998/OneiOS) explored
+  Fold4 and `iPhone19,4` build `24B91034` in five commits
+  (`0fd7724d` through `a3349337`). The branch covered KGSL SVM, HIDL
+  Wi-Fi, dual touch and hinge input, cache stubs and an LLVM fallback.
+  The last change addressed `EBADARCH` in `newfs_apfs` on 39-bit non-PAC
+  hosts. It was unbooted. See [foldable profiles and limits](foldables.md).
+- [gemsmp8/OneiPadOS-SM-X110](https://github.com/gemsmp8/OneiPadOS-SM-X110)
+  `bf83032` explored a low-memory guest and instruction compatibility on
+  MediaTek MT8781/MT6789. The manual CI workflow and device profile
+  supplied no OneiOS phone validation.
+
+## Shared changes from the November 29 reviews
+
+The [first audit](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L87-L111) covered 13 OneiOS forks and child forks,
+four OneOS forks and child forks, plus independently published repositories.
+The [follow-up](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L60-L85) revisited 26 SM8850 commits, AirDrop and
+device selection. Switches described as opt-in in those reports may have
+different defaults today. Check the [current catalog](switches.md) and
+the relevant host row.
+
+### Runtime and kernel
+
+- [#92](https://github.com/akshaynexus/OneiOS/pull/92) added IPv4 and IPv6 UDP segmentation and Wi-Fi drop
+  counters from YumikoHayamato. SuperManzDev contributed Bluetooth
+  pre-close with `SYST`/`VNDR` and one retry on `ALREADY_INITIALIZED`.
+- [#93](https://github.com/akshaynexus/OneiOS/pull/93) covered weak alias filtering in driver generation, optional
+  zero-step audio, microphone source controls, 255-byte haptic console
+  splits and gated hosted 0111/0112 GPU role and display trimming.
+- [#99](https://github.com/akshaynexus/OneiOS/pull/99) adapted [brunostjohn's Switch port](https://github.com/brunostjohn/ios-on-switch-lmao)
+  through `e3f17fb2a9` under MIT. Hosted 0113 retries the NECP signing
+  identifier. AWDL uses completion type 24 and 1,600-byte `0x88b5` frames
+  (MTU 1,484). The changes also covered Bluetooth LE scan coexistence,
+  controller reset, lifecycle and self-echo handling.
+- [#101](https://github.com/akshaynexus/OneiOS/pull/101) added CPU mask bit scans and a haptic minimum intensity.
+  [#103](https://github.com/akshaynexus/OneiOS/pull/103) improved ARM64 trap copies, map acknowledgement and
+  deduplication, timer exclusion and contiguous display row copies.
+  Guard-page tests covered the register copy.
+- [#102](https://github.com/akshaynexus/OneiOS/pull/102) addressed Linux bootstrap order and input checks, sparse
+  protection runs (20,000 host cases), defensive pmap handling, gated
+  errno and CPU diagnostics and 10 s disk counters. Historical 198-patch
+  hosted kernel hash prefixes were `1202892b058e` for 24A446 and
+  `c5d176b4f492` for 24B156. These identify the old checks only.
+
+### Graphics, builds and app integration
+
+- [#94](https://github.com/akshaynexus/OneiOS/pull/94) added optional CoreUI memory classes.
+  [#95](https://github.com/akshaynexus/OneiOS/pull/95) adapted screen recording, pipeline prewarm, asynchronous
+  Core Animation archive compilation and shader-cache reporting for the
+  translator used at the time. YumikoHayamato's `ci/metal-upgrade` at
+  `d548ab1` separately covered memoryless multisample textures,
+  cocos2d-x frame-rate limits and native video pools.
+- [orumanayurpanjayat-ux/OneiOS](https://github.com/orumanayurpanjayat-ux/OneiOS)
+  supplied refresh-rate and shader changes, boot add-on fallback, CDHash
+  artifacts, SDK stub checks and build fixes. [Credit mapping](../CREDITS.md#orumanayurpanjayat-uxoneios)
+  names leusernamealadeen and orumanayurpanjayat-ux. The review excluded
+  changes to S24 Ultra defaults, the fork's app overlay and CI-specific
+  cache and APK work (`dc50aab`–`a7ef30f`).
+- [#91](https://github.com/akshaynexus/OneiOS/pull/91) also included host test isolation, memory return bounds,
+  first image import, the Mail daemon policy and build fixes.
+  [#97](https://github.com/akshaynexus/OneiOS/pull/97) added the survey workflow and tracker synchronization.
+  [#104](https://github.com/akshaynexus/OneiOS/pull/104) exposed 16 switches, including memory class, brightness
+  hold and haptic intensity. [OneOS #15](https://github.com/akshaynexus/OneOS/pull/15)
+  added `s-8750`, `s-plus-8750`, `s-ultra-8750` and `s-ultra-8850`.
+  A visible app card alone does not establish a working switch.
+- [minhmc2007/OneiOS](https://github.com/minhmc2007/OneiOS)
+  `c28981d`–`e65e547` proposed Rust lint fixes and serialization of
+  bridge and network tests. The December hardware review excluded them.
+
+## Original survey records
+
+These 2026 snapshots preserve branch lists, commit counts and
+per-change decisions, including historical build and test commands.
+Use [Building OneiOS](building.md) for current commands.
+
+- **November 22–23**. [Device comparisons](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L182-L243) and
+  [S26 Ultra app and runtime](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L163-L180).
+- **November 27–28**. [Rust ports and source attribution](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L141-L161)
+  and [GPU, audio and build follow-up](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L113-L139).
+- **November 29**. [Network and independent projects](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L87-L111)
+  and [follow-up PRs](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L60-L85).
+- **December 2–13**. [Fold4 and DriftCore](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L53-L58),
+  [December inventory and later S25 addition](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L20-L51)
+  and [Ultra comparisons](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/forks.md#L8-L18).
+
+The surveyed revisions of [cool11cameron-beep](https://github.com/cool11cameron-beep/OneiOS)
+`4acd2d9`, [alghiffaryfa19](https://github.com/alghiffaryfa19/OneiOS)
+`8972632`, [gdlukee](https://github.com/gdlukee/OneiOS) `a172c30`,
+[jonrazta89](https://github.com/jonrazta89/OneiOS) `169b823b`,
+[gageconnor](https://github.com/gageconnor/OneiOS) and
+[PixeliOS](https://github.com/mangosaretasty/PixeliOS) were mirrors.
+The PixeliOS name supplied no Pixel 11 Pro device evidence.

@@ -75,11 +75,13 @@ typedef struct {
 
 typedef struct {
 	const char *name;
+	const char *sapd_path;
 	mach_port_t port;
 	uint32_t unicorn_port;
 	bool heap_allocated;
 } fairplay_port_ctx_t;
 
+static bool g_is_lskd;
 static bool g_bridge_passthrough;
 static bool g_fallback_entered;
 static struct timespec g_start_ts;
@@ -398,7 +400,7 @@ static size_t g_bridged_port_count = 0;
 static void *serve_one_port(void *arg);
 
 static mach_port_t
-fairplay_bridge_reply_port(uint32_t unicorn_port)
+fairplay_bridge_reply_port(uint32_t unicorn_port, const char *sapd_path)
 {
 	if (unicorn_port == 0) {
 		return MACH_PORT_NULL;
@@ -429,7 +431,8 @@ fairplay_bridge_reply_port(uint32_t unicorn_port)
 		g_bridged_port_count++;
 		fairplay_port_ctx_t *pctx = (fairplay_port_ctx_t *)calloc(1, sizeof(*pctx));
 		if (pctx) {
-			pctx->name = "com.apple.fairplayd.session";
+			pctx->name = g_is_lskd ? "com.apple.lskdd.session" : "com.apple.fairplayd.session";
+			pctx->sapd_path = sapd_path ? sapd_path : "/fairplay/mach";
 			pctx->port = real_port;
 			pctx->unicorn_port = unicorn_port;
 			pctx->heap_allocated = true;
@@ -447,7 +450,7 @@ fairplay_bridge_reply_port(uint32_t unicorn_port)
 
 static bool
 fairplay_forward_mig_to_sapd(const mach_msg_header_t *req_hdr, size_t req_total_len, mach_port_t reply_port,
-                             kern_return_t *send_kr_out)
+                             const char *sapd_path, kern_return_t *send_kr_out)
 {
 	if (getenv("ONEIOS_FP_FORCE_FASTFAIL") != NULL || !MACH_PORT_VALID(reply_port)) {
 		return false;
@@ -538,7 +541,8 @@ fairplay_forward_mig_to_sapd(const mach_msg_header_t *req_hdr, size_t req_total_
 
 	uint8_t *rep_env = NULL;
 	size_t rep_env_len = 0;
-	int http = fairplay_sapd_post("/fairplay/mach", env, env_len, &rep_env, &rep_env_len);
+	const char *endpoint = sapd_path ? sapd_path : "/fairplay/mach";
+	int http = fairplay_sapd_post(endpoint, env, env_len, &rep_env, &rep_env_len);
 	free(env);
 	if (http != 200 || !rep_env || rep_env_len < 12 || memcmp(rep_env, "FPME", 4) != 0) {
 		free(rep_env);
@@ -584,7 +588,7 @@ fairplay_forward_mig_to_sapd(const mach_msg_header_t *req_hdr, size_t req_total_
 			if (dtype == MACH_MSG_PORT_DESCRIPTOR) {
 				uint32_t uport = 0;
 				memcpy(&uport, rmsg + doff, 4);
-				mach_port_t real_port = fairplay_bridge_reply_port(uport);
+				mach_port_t real_port = fairplay_bridge_reply_port(uport, endpoint);
 				uint32_t rp = (uint32_t)real_port;
 				memcpy(rmsg + doff, &rp, 4);
 				rmsg[doff + 10] = MACH_PORT_VALID(real_port) ? MACH_MSG_TYPE_COPY_SEND : 0;
@@ -720,7 +724,7 @@ serve_one_port(void *arg)
 		handled++;
 		if (MACH_PORT_VALID(reply)) {
 			kern_return_t send_kr = KERN_FAILURE;
-			if (fairplay_forward_mig_to_sapd(&req.Head, total_len, reply, &send_kr)) {
+			if (fairplay_forward_mig_to_sapd(&req.Head, total_len, reply, ctx.sapd_path, &send_kr)) {
 				proxied++;
 				if (proxied <= 32 || (proxied % 100) == 0) {
 					say("oneios-fairplay-stub: %s MIG id %d (size %u%s) -> sapd FairPlay reply (send %#x, proxied %lu/%lu)\n",
@@ -821,7 +825,7 @@ fpxe_append_entry(fpxe_buf_t *b, uint8_t tag, const char *key, const void *val, 
 }
 
 static void
-start_xpc_fast_fail(void)
+start_xpc_fast_fail(const char *service_name, const char *sapd_path)
 {
 	typedef oneios_xpc_object_t (*create_fn_t)(const char *, dispatch_queue_t, uint64_t);
 	typedef void (*set_handler_fn_t)(oneios_xpc_object_t, oneios_xpc_handler_t);
@@ -907,7 +911,7 @@ start_xpc_fast_fail(void)
 	static oneios_xpc_object_t listener;
 	dispatch_queue_t q = dispatch_queue_create("com.oneios.fairplay.xpc", DISPATCH_QUEUE_SERIAL);
 	/* XPC_CONNECTION_MACH_SERVICE_LISTENER == (1 << 0) */
-	listener = fn_create("com.apple.fairplayd.xpc", q, 1ULL);
+	listener = fn_create(service_name, q, 1ULL);
 	if (listener == NULL) {
 		return;
 	}
@@ -1018,12 +1022,12 @@ start_xpc_fast_fail(void)
 
 			uint8_t *resp = NULL;
 			size_t resp_len = 0;
-			int status = fairplay_sapd_post("/fairplay/xpc", req.buf, req.len, &resp, &resp_len);
+			int status = fairplay_sapd_post(sapd_path, req.buf, req.len, &resp, &resp_len);
 			free(req.buf);
 			if (status != 200 || !resp || resp_len < 8 || memcmp(resp, "FPXE", 4) != 0) {
 				free(resp);
-				say("oneios-fairplay-stub: com.apple.fairplayd.xpc -> sapd failed (status %d); cancelling peer\n",
-				    status);
+				say("oneios-fairplay-stub: %s -> sapd failed (status %d); cancelling peer\n",
+				    service_name, status);
 				fn_cancel(peer);
 				return;
 			}
@@ -1081,37 +1085,35 @@ start_xpc_fast_fail(void)
 			fn_release(reply);
 			xpc_proxied++;
 			if (xpc_proxied <= 32 || (xpc_proxied % 100) == 0) {
-				say("oneios-fairplay-stub: com.apple.fairplayd.xpc -> sapd reply (keys %u, proxied %lu)\n",
-				    rcount, xpc_proxied);
+				say("oneios-fairplay-stub: %s -> sapd reply (keys %u, proxied %lu)\n",
+				    service_name, rcount, xpc_proxied);
 			}
 		});
 		fn_resume(peer);
 	});
 	fn_resume(listener);
-	say("oneios-fairplay-stub: %s com.apple.fairplayd.xpc\n",
-	    can_bridge ? "bridging" : "rejecting peers on (fast-fail)");
+	say("oneios-fairplay-stub: %s %s\n",
+	    can_bridge ? "bridging" : "rejecting peers on (fast-fail)", service_name);
 }
 
 static void
-fairplay_serve(void)
+serve_services(const char *const *services, size_t count, const char *mach_endpoint,
+               const char *xpc_service, const char *xpc_endpoint)
 {
-	static const char *const services[] = {
-		"com.apple.fairplayd",
-		"com.apple.fairplayd.versioned",
-	};
-	static fairplay_port_ctx_t active[sizeof(services) / sizeof(services[0])];
+	static fairplay_port_ctx_t active[4];
 	size_t checked = 0;
 
-	for (size_t i = 0; i < sizeof(services) / sizeof(services[0]); ++i) {
+	for (size_t i = 0; i < count && checked < 4; ++i) {
 		mach_port_t sp = find_checked_port(services[i]);
 		if (MACH_PORT_VALID(sp)) {
 			mach_port_type_t ptype = 0;
 			if (mach_port_type(mach_task_self(), sp, &ptype) == KERN_SUCCESS &&
 			    (ptype & MACH_PORT_TYPE_RECEIVE) != 0) {
 				active[checked].name = services[i];
+				active[checked].sapd_path = mach_endpoint;
 				active[checked].port = sp;
 				checked++;
-				say("oneios-fairplay-stub: reusing %s (port %#x) checked in by fairplayd\n",
+				say("oneios-fairplay-stub: reusing %s (port %#x) checked in by daemon\n",
 				    services[i], (unsigned)sp);
 				continue;
 			}
@@ -1121,6 +1123,7 @@ fairplay_serve(void)
 		kern_return_t kr = bootstrap_check_in(bootstrap_port, services[i], &sp);
 		if (kr == KERN_SUCCESS && MACH_PORT_VALID(sp)) {
 			active[checked].name = services[i];
+			active[checked].sapd_path = mach_endpoint;
 			active[checked].port = sp;
 			checked++;
 			say("oneios-fairplay-stub: checked in to %s (port %#x)\n",
@@ -1130,12 +1133,14 @@ fairplay_serve(void)
 		}
 	}
 	if (checked == 0) {
-		say("oneios-fairplay-stub: checked in to no FairPlay service; cannot enter fallback\n");
+		say("oneios-fairplay-stub: checked in to no Mach service; cannot enter fallback\n");
 		return;
 	}
-	say("oneios-fairplay-stub: serving %zu FairPlay MachService(s) with fast-fail MIG errors (direct per-port)\n",
-	    checked);
-	start_xpc_fast_fail();
+	say("oneios-fairplay-stub: serving %zu MachService(s) via %s (direct per-port)\n",
+	    checked, mach_endpoint);
+	if (xpc_service != NULL && xpc_endpoint != NULL) {
+		start_xpc_fast_fail(xpc_service, xpc_endpoint);
+	}
 
 	for (size_t i = 0; i + 1 < checked; ++i) {
 		pthread_t tid;
@@ -1147,6 +1152,27 @@ fairplay_serve(void)
 		}
 	}
 	serve_one_port(&active[checked - 1]);
+}
+
+static void
+fairplay_serve(void)
+{
+	static const char *const services[] = {
+		"com.apple.fairplayd",
+		"com.apple.fairplayd.versioned",
+	};
+	serve_services(services, sizeof(services) / sizeof(services[0]),
+	    "/fairplay/mach", "com.apple.fairplayd.xpc", "/fairplay/xpc");
+}
+
+static void
+lskd_serve(void)
+{
+	static const char *const services[] = {
+		"com.apple.lskdd",
+	};
+	serve_services(services, sizeof(services) / sizeof(services[0]),
+	    "/fairplay/lskd-mach", "com.apple.lskdd.xpc", "/fairplay/lskd-xpc");
 }
 
 static kern_return_t
@@ -1180,10 +1206,14 @@ maybe_enter_startup_fallback(const char *trigger, int status)
 	 * (App Store, Music, AirPlay stuck at loading). The fast-fail KERN_FAILURE is what lets the
 	 * Apple ID shim's dt:1 fallback recover. A clean exit is still logged with its status.
 	 */
-	say("oneios-fairplay-stub: real fairplayd exited early via %s(%d) after %ld ms -- "
-	    "entering fast-fail MIG fallback so AMS does not hang\n",
-	    trigger, status, ms);
-	fairplay_serve();
+	say("oneios-fairplay-stub: real %s exited early via %s(%d) after %ld ms -- "
+	    "entering sapd MIG/XPC bridge fallback\n",
+	    g_is_lskd ? "lskdd" : "fairplayd", trigger, status, ms);
+	if (g_is_lskd) {
+		lskd_serve();
+	} else {
+		fairplay_serve();
+	}
 }
 
 static void
@@ -1351,7 +1381,28 @@ oneios_fairplay_stub_init(void)
 {
 	const char *name = getprogname();
 
-	if (name == NULL || strncmp(name, "fairplayd", 9) != 0) {
+	if (name == NULL) {
+		return;
+	}
+	if (strcmp(name, "lskdP7d") == 0 || strcmp(name, "lskdd") == 0) {
+		g_is_lskd = true;
+		(void)clock_gettime(CLOCK_MONOTONIC, &g_start_ts);
+		if (getenv("ONEIOS_FP_WATCH_ONLY") != NULL) {
+			say("oneios-fairplay-stub: opt-out (ONEIOS_FP_WATCH_ONLY); letting %s run unmodified\n", name);
+			return;
+		}
+		if (getenv("ONEIOS_FP_FORCE_STUB") != NULL) {
+			say("oneios-fairplay-stub: ONEIOS_FP_FORCE_STUB set in %s; entering lskdd serve loop\n", name);
+			lskd_serve();
+			return;
+		}
+		__atomic_store_n(&g_bridge_passthrough, true, __ATOMIC_RELEASE);
+		int rc = atexit(oneios_atexit_fallback);
+		say("oneios-fairplay-stub: armed lskdP7d/lskdd 15 s exit fallback in %s (atexit=%d + destructor + interpose)\n",
+		    name, rc);
+		return;
+	}
+	if (strncmp(name, "fairplayd", 9) != 0) {
 		return;
 	}
 	(void)clock_gettime(CLOCK_MONOTONIC, &g_start_ts);

@@ -1,60 +1,44 @@
 # Boot 39 native socket throughput
 
-[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) · 2026-12-14 · S24 Ultra · **Boot 40 tested on device**
+On S24 Ultra [Boot 39](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/boot39-throughput.md), Safari reportedly reached about 80 Mbps
+on Fast.com versus Linux 400–500 Mbps. Post-transfer samples cannot
+identify the active bottleneck.
 
-Safari reportedly downloaded at about 80 Mbps on Fast.com while Linux reached 400–500 Mbps on the same
-network. The phone snapshots were taken after the burst. They cannot identify what limited the active
-transfer. The tests below isolate socket translation and TCP behavior on Linux.
+- Power save off, TCP tuned and RTPM pinned. Seven AWDL schedule starts
+  showed 0/16 slots away. Two samples had −42 dBm and TX/RX PHY 650/780 Mbps.
+- Three connections each had about 25 MiB received, unchanged across
+  snapshots. MSS 1,428 bytes, receive limits 4–16 MiB and smoothed RTT
+  167/185/642 ms. Each socket last received data over a second earlier.
+  Owners and overlap are unknown. `rcv_space` measures autotuning space,
+  independent of the advertised window.
+- [73817066](https://github.com/akshaynexus/OneiOS/commit/73817066) translates public `TCP_CONNECTION_INFO`. Private `TCP_INFO`
+  can also request an interface. The then-current WebKit IPv4 UDP/443
+  `connectx` path favored TCP. See [later QUIC work](boot42-quic.md).
 
-## What the existing captures show
+## Socket changes
 
-- `wifi-late.log` line 42 reports `ps_off=yes tcp_tuned=yes rtpm=pinned`. Lines 391–406 cover association
-  and the DHCP lease. Seven AWDL schedule starts report zero of 16 slots away from infrastructure Wi-Fi.
-  Two ambient samples showed −42 dBm and 650/780 Mbps transmit/receive link rates. These rates describe
-  the radio link. No sample establishes sustained payload rate or rules out transient stalls.
-- `wifi-tcp-now.txt` lines 7, 8 and 12 and `wifi-tcp-next.txt` lines 7, 8 and 11 show three connections with
-  about 25 MiB received each, unchanged between snapshots. MSS was 1,428 bytes, receive buffer limits
-  ranged from 4 to 16 MiB, and smoothed RTTs were 167, 185 and 642 ms with large variation. The first
-  snapshot already shows over a second since the last receive. Neither connection ownership nor transfer
-  duration follows from these counters. Linux `rcv_space` measures receive space for autotuning and cannot
-  stand in for the advertised window.
-- The older iOS failure logs include `TCP_CONNECTION_INFO` errors. [73817066](https://github.com/akshaynexus/OneiOS/commit/73817066)
-  already translates that public option. The private `TCP_INFO` option can additionally request an interface.
-  WebKit.Networking's existing IPv4 UDP/443 `connectx` handling favors TCP. No evidence ties the UDP cost
-  below to this Safari transfer.
-
-## Changes
-
-- **TCP receive.** Connected `recvmsg` calls skip initialization of unused address and control buffers.
-  Linux still receives directly into validated guest vectors. A 32 MiB request on the test host locked
-  `SO_RCVBUF` to 8 MiB because the host's explicit request limit was 4 MiB. TCP could autotune to 32 MiB.
-  For requests above 16 MiB, iKernel now preserves autotuning if Linux would clip the request and the
-  doubled result would fall below the TCP ceiling. This covers both send and receive. Unknown limits
-  keep the previous behavior. The reported phone limits would not trigger this case.
-- **Interface metadata.** Repeated source-address and packet-interface queries reuse exact Wi-Fi or cellular
-  matches for at most 4 ms. Network change notifications clear the samples. Binds, route selection and
-  policy checks still consult live state. Destination-only ancillary data skips the interface lookup.
-- **UDP receive.** Darwin `recvmsg_x` previously fell through dispatch. One guest call now drains queued
-  Internet datagrams, blocking only for the first if requested. Each Linux `recvmsg` writes directly to
-  its own vectors and returns translated control data and length. A truncated packet ends the batch so
-  the next datagram stays queued. A single Linux `recvmmsg` can consume that next datagram.
+- Connected `recvmsg` skips unused address/control initialization and
+  reads into validated guest vectors. Keep Linux TCP autotuning through
+  16 MiB. Above that, skip explicit send/receive sizes if the kernel
+  would clip and double the result below the TCP ceiling. Unknown limits
+  preserve prior behavior. A 32 MiB host request once locked to 8 MiB
+  under a 4 MiB explicit cap. The observed phone limits would not trigger this.
+- Cache exact Wi-Fi/cellular metadata matches for ≤4 ms. Invalidate on
+  network notification, skip destination-only lookups and keep bind,
+  route and policy decisions live.
+- Darwin `recvmsg_x` blocks only for the first datagram when requested.
+  Translate each Linux `recvmsg` length and controls into separate vectors.
+  Stop on truncation so the next datagram remains queued. Linux
+  `recvmmsg` can consume it.
 
 ## Host comparison
 
-The [Rust tests](../../runtime/ikernel/src/bsd_net/throughput.rs) run on Linux x86-64. All traffic goes to
-IPv4 loopback in disposable network namespaces. The TCP test sends 25 MiB per connection with 16 KiB reads.
-It compares direct Linux `recvmsg` to `net_call(B_recvmsg_nocancel)` after a Darwin `SO_RCVBUF` request.
-Timing starts after connect and covers the first sender start through the last completed receive. The
-same netem queue carries data and ACKs. The configured delay applies in each direction and queuing can
-increase RTT further.
-
-Before the changes, one stream with 85 ms added each way reached 88.2 Mbps direct and 88.1 Mbps through
-the translator with a 256 KiB request. A short flow can reach this range on either path. The host runs
-exclude the guest trap, scheduling on the phone, TLS, WebKit, Wi-Fi and the remote service.
-
-Two completed runs after the changes gave the following ranges of aggregate Mbps. Every 400 Mbit/s
-netem queue reported zero drops. Individual results vary with scheduling, congestion control and
-queueing. No throughput threshold is asserted.
+[Rust tests](../../runtime/ikernel/src/bsd_net/throughput.rs) compared direct Linux and `net_call(B_recvmsg_nocancel)`
+on x86-64 loopback, 25 MiB per flow and 16 KiB reads. Time first send
+through last receive after connect. Data and ACKs shared a 400 Mbit/s
+netem queue with no drops. Before the fix one 85 ms stream measured
+88.2 Mbps direct and 88.1 translated at 256 KiB. Two later runs yielded
+these aggregate Mbps ranges.
 
 | Added delay each way | TCP connections | Linux default | Darwin 256 KiB | Darwin 32 MiB |
 |---|---:|---:|---:|---:|
@@ -63,27 +47,25 @@ queueing. No throughput threshold is asserted.
 | 85 ms | 1 | 84.7–84.8 | 84.4–84.9 | 84.3–84.9 |
 | 85 ms | 3 | 139.6–140.0 | 136.2–140.1 | 136.2–164.6 |
 
-For one connection with 85 ms added each way, the 32 MiB request now allowed `rb` to reach 33,554,432
-bytes. The buffer growth confirms the fix even when rates are similar. On unshaped loopback every
-case exceeded 4 Gbps, with much more timing noise from the short runs.
+At 85 ms and one stream, `rb` reached 33,554,432 bytes at 32 MiB.
+Unshaped cases exceeded 4 Gbps. Scheduling and congestion control vary.
+These checks exclude guest traps, phone scheduling, Wi-Fi, TLS and WebKit.
 
-The metadata fixture renames the namespace's loopback link to exercise normal Wi-Fi lookup and assigns
-a documentation address for source classification. An 8,192-query burst took 18.26 µs per interface
-lookup before the change and 0.04–0.11 µs afterwards. Sending and receiving 8,192 1,200-byte UDP
-datagrams with `IP_PKTINFO` took 29.28 µs per datagram through the old translator and 1.21 µs direct.
-Three runs after the change took 0.99–1.22 µs through the translator and 1.04–1.17 µs direct. Batches of
-eight took 0.91–1.29 µs per datagram with Darwin `recvmsg_x` and 0.90–1.22 µs with Linux `recvmmsg`.
+| 8,192 operations, µs each | Before | After |
+| --- | --- | --- |
+| Interface lookup | 18.26 | 0.04–0.11 |
+| UDP 1,200 bytes with IP_PKTINFO, translated | 29.28 | 0.99–1.22 |
+| Same, Linux | 1.21 | 1.04–1.17 |
+| Eight-packet batches | — | Darwin 0.91–1.29, Linux 0.90–1.22 |
 
 ## Reproduction
 
-Run from the checkout with the offline Cargo dependencies available. The network commands run only
-inside new user and network namespaces. No physical interface or host-wide setting is changed.
+Use cached dependencies on Linux with user/network namespaces and netem.
+These commands affect only disposable loopback links. Repeat the second
+namespace with `10ms`. Check drops. No fixed rate is required.
 
 ```sh
 cd runtime/ikernel
-cargo fmt --all --check
-cargo test --locked --offline
-cargo check --locked --offline --target aarch64-linux-android
 unshare --user --map-root-user --net -- sh -ec '
   ip link set lo up
   cargo test --release --locked --offline bsd_net::throughput::tcp_loopback -- --ignored --nocapture
@@ -103,35 +85,17 @@ unshare --user --map-root-user --net -- sh -ec '
 '
 ```
 
-Repeat the second namespace command with `10ms` in place of `85ms`. The normal suite passed 284 tests.
-The three ignored comparisons are opt-in. The Android arm64 check passed. From the repository root,
-`CARGO_NET_OFFLINE=true oneios-tool build ikernel rust --out out/boot39-throughput` built the static
-Android arm64 `bin/ikernel`. Only that binary changes for this work. Rollback uses the previous runtime's
-matching binary.
-
 ## Boot 40 on the S24 Ultra
 
-The owner reported **490 Mbps** on Fast.com in Safari with the
-[socket changes](https://github.com/akshaynexus/OneiOS/commit/77763292),
-[LAN connection fixes](https://github.com/akshaynexus/OneiOS/commit/73817066) and
-[AWDL scheduling changes](https://github.com/akshaynexus/OneiOS/commit/3dfb2b51)
-installed together. The guest joined a 5 GHz network and obtained a DHCP lease before any
-injected input. Both test receivers were visible through the guest Bonjour service.
+Safari reportedly reached 490 Mbps after [socket changes](https://github.com/akshaynexus/OneiOS/commit/77763292),
+[LAN connection fixes](https://github.com/akshaynexus/OneiOS/commit/73817066) and [AWDL scheduling changes](https://github.com/akshaynexus/OneiOS/commit/3dfb2b51) together in [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
+5 GHz association and DHCP preceded injected input. Both receivers
+appeared in Bonjour. The Wi-Fi counter reset, invalidating the byte-rate
+sample. [Paired loopback results](netbench.md) exclude the browser.
+Two [guest leaves](boot40-routability.md) followed about one minute apart.
 
-Separate 64 MiB TCP loopback runs on that phone measured 3.71 and 4.92 Gbps through
-the updated iKernel with 16 and 64 KiB reads respectively. These exercise the socket
-translation path and exclude Wi-Fi, TLS, the browser and the internet.
-The Wi-Fi byte counter reset between snapshots, so the CLI rejected that interval.
-There is no independent byte-rate measurement of the Safari run or controlled
-attribution to one change. Two guest leave requests followed completed joins,
-roughly one minute apart. Sustained connectivity needs separate verification.
-
-## Follow-up measurements
-
-Compare the same Safari workload before and after under similar radio and thermal conditions. During
-the transfer, correlate elapsed time and received-byte deltas with receive queue depth, buffer growth,
-drops, RTT, retransmissions, Wi-Fi counters, WebKit CPU and thermal backoff. Check whether all three
-flows actually overlap. A growing receive queue while WebKit is busy points to an application drain
-problem. An empty queue with high RTT warrants checking delivery and loss upstream. A paired native
-and guest loopback benchmark can isolate guest-trap overhead on the phone. Neither test alone proves
-an improvement in Safari.
+Compare matched radio and thermal conditions with [only iKernel changed](../build/v54.md#update-a-stopped-native-v54-root).
+During the transfer correlate byte deltas, elapsed time, overlapping flows,
+buffers, retransmits, drops, RTT, WebKit CPU and thermal backoff. A growing
+queue with busy WebKit suggests slow application draining. An empty queue
+with high RTT warrants checking upstream delivery and loss.

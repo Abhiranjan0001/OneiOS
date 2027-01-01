@@ -17,8 +17,8 @@ fn header(width: u32, height: u32) -> Option<[u8; 24]> {
     }
     let mut header = [0; 24];
     header[..4].copy_from_slice(b"OSSP");
-    for (field, bytes) in [width, height, BGRA8, SRGB, length].into_iter().zip(header[4..].chunks_exact_mut(4)) {
-        bytes.copy_from_slice(&field.to_le_bytes());
+    for (field, bytes) in [width, height, BGRA8, SRGB, length].into_iter().zip(header[4..].as_chunks_mut::<4>().0) {
+        *bytes = field.to_le_bytes();
     }
     Some(header)
 }
@@ -157,8 +157,7 @@ mod tests {
     fn frame_header_declares_packed_bgra_and_srgb() {
         let header = header(1440, 3120).unwrap();
         assert_eq!(&header[..4], b"OSSP");
-        let fields: Vec<_> =
-            header[4..].chunks_exact(4).map(|bytes| u32::from_le_bytes(bytes.try_into().unwrap())).collect();
+        let fields: Vec<_> = header[4..].as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
         assert_eq!(fields, [1440, 3120, 2, 0, 1440 * 3120 * 4]);
     }
 

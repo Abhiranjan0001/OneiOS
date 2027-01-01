@@ -905,6 +905,13 @@ pub fn dispatch_seq(serial: Option<&str>, file: Option<&str>, steps: Vec<String>
 
 /// `phone inject seq`: only during a session.
 pub fn inject_seq(adb: &Adb, steps: &[Step]) -> Result<()> {
+    let out = run_seq(adb, steps)?;
+    println!("inject seq: {}", out.trim());
+    Ok(())
+}
+
+/// Benchmarks that print a structured report keep the sequence summary out of stdout.
+pub(super) fn run_seq(adb: &Adb, steps: &[Step]) -> Result<String> {
     need_session(adb, "the touch screen")?;
     let probe = adb.root_ok(INJECT_PROBE, "finding the touch screen's evdev node")?;
     let f: Vec<&str> = probe.split_whitespace().collect();
@@ -913,9 +920,7 @@ pub fn inject_seq(adb: &Adb, steps: &[Step]) -> Result<()> {
         mx.parse::<i32>().with_context(|| format!("max x {mx:?}"))?,
         my.parse::<i32>().with_context(|| format!("max y {my:?}"))?,
     );
-    let out = adb.root_ok(&seq_script(steps, dev, mx, my)?, "writing the sequence to the touch screen")?;
-    println!("inject seq: {}", out.trim());
-    Ok(())
+    adb.root_ok(&seq_script(steps, dev, mx, my)?, "writing the sequence to the touch screen")
 }
 
 /// Inject only KEY_POWER on the S24 Ultra PMIC power-key node, never volume keys or an Android key.

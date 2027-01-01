@@ -20,6 +20,9 @@ use std::time::Duration;
 
 pub const LISTEN_ADDR: &str = "127.0.0.1:8099";
 const MAX_BODY: usize = 1 << 20;
+/// `POST /corefp/rpc` carries framed `CFP1` payloads (up to 4 MiB for ALAC `KD_DECRYPT_BATCH`).
+const MAX_COREFP_BODY: usize =
+    crate::corefp_helper::COREFP_IPC_HEADER_LEN + crate::corefp_helper::COREFP_IPC_MAX_PAYLOAD;
 /// The longest `POST /note` line kept.
 const MAX_NOTE: usize = 600;
 const WARM_WAIT_TIMEOUT: Duration = Duration::from_secs(95);
@@ -46,6 +49,15 @@ struct NacState {
 #[derive(Default)]
 struct FairPlayState {
     runtime: Option<FairPlayRuntime>,
+    degraded: Option<String>,
+}
+
+/// Native AArch64 ELF loader for Android Apple Music's `libCoreFP.so` + `libCoreLSKD.so` +
+/// `libstoreapi.so` (`POST /corefp/rpc`). Prebuilt in the background at startup when staged in
+/// `fp-engines`; missing `.so` libraries leave it unconfigured without affecting SAP or NAC.
+#[derive(Default)]
+struct CoreFpHelperState {
+    helper: Option<crate::corefp_helper::CoreFpHelper>,
     degraded: Option<String>,
 }
 
@@ -88,6 +100,7 @@ pub struct Service {
     ready: Condvar,
     nac: Mutex<NacState>,
     fairplay: Mutex<FairPlayState>,
+    corefp_helper: Mutex<CoreFpHelperState>,
 }
 
 impl Service {
@@ -99,6 +112,7 @@ impl Service {
             ready: Condvar::new(),
             nac: Mutex::new(NacState::default()),
             fairplay: Mutex::new(FairPlayState::default()),
+            corefp_helper: Mutex::new(CoreFpHelperState::default()),
         }
     }
 
@@ -311,6 +325,92 @@ impl Service {
         Ok(out)
     }
 
+    fn fairplay_lskd_mach_rpc(&self, body: &[u8], receive_cap: usize) -> Result<Vec<u8>, SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        rt.lskd_mach_rpc_envelope(body, receive_cap).map_err(SignError::Sign)
+    }
+
+    fn fairplay_lskd_xpc_rpc(&self, body: &[u8]) -> Result<(Vec<u8>, String), SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        let reply = rt.lskd_xpc_rpc(body).map_err(SignError::Sign)?;
+        let trace = rt.last_trace();
+        Ok((reply, trace))
+    }
+
+    fn corefp_rpc(&self, body: &[u8]) -> Result<Vec<u8>, SignError> {
+        let mut guard = self
+            .corefp_helper
+            .lock()
+            .map_err(|_| SignError::Unavailable(anyhow::anyhow!("corefp-helper lock poisoned")))?;
+        if guard.helper.is_none() {
+            if let Some(reason) = &guard.degraded {
+                return Err(SignError::Unavailable(anyhow::anyhow!("{reason}")));
+            }
+            match crate::corefp_helper::CoreFpHelper::try_new(self.home_override.as_deref()) {
+                Ok(helper) => guard.helper = Some(helper),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    guard.degraded = Some(msg.clone());
+                    return Err(SignError::Unavailable(anyhow::anyhow!(msg)));
+                }
+            }
+        }
+        guard.helper.as_mut().unwrap().dispatch_raw_frame(body).map_err(SignError::Sign)
+    }
+
+    fn corefp_prebuild(&self) {
+        let Ok(mut guard) = self.corefp_helper.lock() else { return };
+        if guard.helper.is_some() || guard.degraded.is_some() {
+            return;
+        }
+        match crate::corefp_helper::CoreFpHelper::try_new(self.home_override.as_deref()) {
+            Ok(helper) => {
+                if let Some(path) = helper.lib_path() {
+                    log(&format!("sapd: native corefp-helper ready ({})", path.display()));
+                }
+                guard.helper = Some(helper);
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                log(&format!("warning: corefp-helper unavailable: {msg}"));
+                guard.degraded = Some(msg);
+            }
+        }
+    }
+
+    fn corefp_ready(&self) -> bool {
+        self.corefp_helper.try_lock().map(|g| g.helper.as_ref().is_some_and(|h| h.is_loaded())).unwrap_or(false)
+    }
+
+    fn corefp_degraded(&self) -> Option<String> {
+        self.corefp_helper.try_lock().ok().and_then(|g| g.degraded.clone())
+    }
+
+    fn corefp_lib_path(&self) -> Option<String> {
+        self.corefp_helper
+            .try_lock()
+            .ok()
+            .and_then(|g| g.helper.as_ref().and_then(|h| h.lib_path().map(|p| p.display().to_string())))
+    }
+
+    fn fairplay_reload_scinfo(&self, body: &[u8]) -> Result<usize, SignError> {
+        let mut guard =
+            self.fairplay.lock().map_err(|_| SignError::Unavailable(anyhow::anyhow!("FairPlay lock poisoned")))?;
+        let rt = self.ensure_fairplay_locked(&mut guard)?;
+        if !body.is_empty() {
+            return rt.seed_from_fpauth_bytes(body).map_err(SignError::Sign);
+        }
+        let fpauth = crate::fairplay_rt::resolve_fpauth_path();
+        if !fpauth.is_file() {
+            return Ok(0);
+        }
+        rt.seed_from_fpauth_path(&fpauth).map_err(SignError::Sign)
+    }
+
     fn fairplay_prebuild(&self) {
         let Ok(mut guard) = self.fairplay.lock() else { return };
         if guard.runtime.is_some() || guard.degraded.is_some() {
@@ -364,8 +464,20 @@ impl Service {
         } else {
             "\"ready\":false,\"available\":true".to_string()
         };
+        let corefp_ready = self.corefp_ready();
+        let corefp_reason = self.corefp_degraded();
+        let corefp_status = if corefp_ready {
+            match self.corefp_lib_path() {
+                Some(path) => format!("\"ready\":true,\"available\":true,\"lib_path\":{}", json_quote(&path)),
+                None => "\"ready\":true,\"available\":true".to_string(),
+            }
+        } else if let Some(reason) = corefp_reason {
+            format!("\"ready\":false,\"available\":false,\"reason\":{}", json_quote(&reason))
+        } else {
+            "\"ready\":false,\"available\":true".to_string()
+        };
         format!(
-            "{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}},\"fairplay\":{{{fp_status}}}}}\n"
+            "{{\"mandatory\":true,\"sap\":{{{sap_status}}},\"nac\":{{{nac_status}}},\"fairplay\":{{{fp_status}}},\"corefp_helper\":{{{corefp_status}}}}}\n"
         )
     }
 
@@ -436,6 +548,8 @@ impl Service {
         std::thread::spawn(move || nac_service.nac_prebuild());
         let fp_service = Arc::clone(&service);
         std::thread::spawn(move || fp_service.fairplay_prebuild());
+        let corefp_service = Arc::clone(&service);
+        std::thread::spawn(move || corefp_service.corefp_prebuild());
         for stream in listener.incoming() {
             match stream {
                 Ok(stream) => {
@@ -483,7 +597,11 @@ impl Service {
                 }
             }
         }
-        if content_length > MAX_BODY {
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let max_body = if path == "/corefp/rpc" { MAX_COREFP_BODY } else { MAX_BODY };
+        if content_length > max_body {
             return self.respond(&mut stream, 413, b"Body too large");
         }
         // Read the body (headers are followed by \r\n\r\n).
@@ -496,10 +614,6 @@ impl Service {
             request.extend_from_slice(&buf[..n]);
         }
         let body = &request[body_start..(body_start + content_length).min(request.len())];
-
-        let mut parts = request_line.split_whitespace();
-        let method = parts.next().unwrap_or("").to_string();
-        let path = parts.next().unwrap_or("").to_string();
 
         match (method.as_str(), path.as_str()) {
             ("POST", "/sign") => match self.sign(body) {
@@ -627,8 +741,96 @@ impl Service {
                     self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
                 }
             },
+            ("POST", "/fairplay/lskd-mach") => {
+                let recv_cap = 16384usize;
+                let req_id = if body.len() >= 36 && &body[..4] == b"FPME" {
+                    u32::from_le_bytes(body[32..36].try_into().unwrap_or([0; 4]))
+                } else {
+                    0
+                };
+                match self.fairplay_lskd_mach_rpc(body, recv_cap) {
+                    Ok(reply) => {
+                        let (rep_id, rep_rc, rep_ools) = if reply.len() >= 48 && &reply[..4] == b"FPME" {
+                            let ools = u32::from_le_bytes(reply[8..12].try_into().unwrap_or([0; 4]));
+                            let id = u32::from_le_bytes(reply[32..36].try_into().unwrap_or([0; 4]));
+                            let rc = i32::from_le_bytes(reply[44..48].try_into().unwrap_or([0; 4]));
+                            (id, rc, ools)
+                        } else {
+                            (0, 0, 0)
+                        };
+                        log(&format!(
+                            "lskd-mach({}B id={req_id}) -> rep={}B id={rep_id} rc={rep_rc} ools={rep_ools}",
+                            body.len(),
+                            reply.len()
+                        ));
+                        self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                    }
+                    Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                    Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                    Err(SignError::Sign(e)) => {
+                        log(&format!("lskd-mach({}B id={req_id}) failed: {e:#}", body.len()));
+                        self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                    }
+                }
+            }
+            ("POST", "/fairplay/lskd-xpc") => {
+                let req_summary = summarize_fpxe(body);
+                match self.fairplay_lskd_xpc_rpc(body) {
+                    Ok((reply, trace)) => {
+                        let rep_summary = summarize_fpxe(&reply);
+                        if trace.is_empty() {
+                            log(&format!(
+                                "lskd-xpc({}B {req_summary}) -> rep={}B {rep_summary}",
+                                body.len(),
+                                reply.len()
+                            ));
+                        } else {
+                            log(&format!(
+                                "lskd-xpc({}B {req_summary}) -> rep={}B {rep_summary} [{trace}]",
+                                body.len(),
+                                reply.len()
+                            ));
+                        }
+                        self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply)
+                    }
+                    Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                    Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                    Err(SignError::Sign(e)) => {
+                        log(&format!("lskd-xpc({}B {req_summary}) failed: {e:#}", body.len()));
+                        self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                    }
+                }
+            }
+            ("POST", "/corefp/rpc") => match self.corefp_rpc(body) {
+                Ok(reply) => self.respond_bytes(&mut stream, 200, "application/octet-stream", &reply),
+                Err(SignError::Warming) => self.respond(&mut stream, 503, b"corefp-helper warming up\n"),
+                Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                Err(SignError::Sign(e)) => {
+                    log(&format!("corefp-rpc({}B) failed: {e:#}", body.len()));
+                    self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                }
+            },
+            ("POST", "/fairplay/reload-scinfo") => match self.fairplay_reload_scinfo(body) {
+                Ok(n) => {
+                    log(&format!("fairplay-reload-scinfo: seeded {n} SC Info file(s)"));
+                    self.respond_bytes(&mut stream, 200, "application/json", format!("{{\"seeded\":{n}}}").as_bytes())
+                }
+                Err(SignError::Warming) => self.respond(&mut stream, 503, b"FairPlay runtime warming up\n"),
+                Err(SignError::Unavailable(e)) => self.respond(&mut stream, 503, format!("{e:#}").as_bytes()),
+                Err(SignError::Sign(e)) => {
+                    log(&format!("fairplay-reload-scinfo failed: {e:#}"));
+                    self.respond(&mut stream, 500, format!("{e:#}").as_bytes())
+                }
+            },
             ("GET", "/fairplay/readyz") => {
                 if self.fairplay_ready() {
+                    self.respond(&mut stream, 200, b"ok\n")
+                } else {
+                    self.respond(&mut stream, 503, b"warming\n")
+                }
+            }
+            ("GET", "/corefp/readyz") => {
+                if self.corefp_ready() {
                     self.respond(&mut stream, 200, b"ok\n")
                 } else {
                     self.respond(&mut stream, 503, b"warming\n")
@@ -777,6 +979,13 @@ fn summarize_fpxe(env: &[u8]) -> String {
         let val = &env[pos..pos + vlen];
         pos += vlen;
         match tag {
+            1 if key == "data" && vlen >= 16 => {
+                let w0 = u32::from_le_bytes(val[0..4].try_into().unwrap_or([0; 4]));
+                let w1 = i32::from_le_bytes(val[4..8].try_into().unwrap_or([0; 4]));
+                let w2 = i32::from_le_bytes(val[8..12].try_into().unwrap_or([0; 4]));
+                let w3 = i32::from_le_bytes(val[12..16].try_into().unwrap_or([0; 4]));
+                parts.push(format!("{key}={vlen}B[{w0:#x},{w1},{w2},{w3}]"));
+            }
             1 => parts.push(format!("{key}={vlen}B")),
             2 if vlen == 8 => {
                 let n = i64::from_le_bytes(val.try_into().unwrap_or([0; 8]));
@@ -815,7 +1024,7 @@ mod tests {
         buf.extend_from_slice(&352u32.to_le_bytes());
         buf.extend_from_slice(b"data");
         buf.extend_from_slice(&vec![0u8; 352]);
-        assert_eq!(summarize_fpxe(&buf), "keys=2 status=-42003 data=352B");
+        assert_eq!(summarize_fpxe(&buf), "keys=2 status=-42003 data=352B[0x0,0,0,0]");
         assert_eq!(summarize_fpxe(b"bad"), "keys=0");
     }
 
@@ -855,6 +1064,7 @@ mod tests {
         assert!(json.contains("\"sap\":{\"ready\":false"), "{json}");
         assert!(json.contains("\"nac\":{"), "{json}");
         assert!(json.contains("\"fairplay\":{\"ready\":false"), "{json}");
+        assert!(json.contains("\"corefp_helper\":{\"ready\":false"), "{json}");
     }
 
     #[test]

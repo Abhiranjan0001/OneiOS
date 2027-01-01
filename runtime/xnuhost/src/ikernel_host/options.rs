@@ -388,6 +388,8 @@ pub struct Settings {
     pub gpu_deadline_submit: bool,
     /// ikernel-gpu-trace-draws=1 enables per-command-buffer timing and shader names.
     pub gpu_trace_draws: bool,
+    /// Allow a wider sparse GPU address window on supported Android devices.
+    pub gpu_wide_region: bool,
     /// ikernel-native-adreno=1 enables the NativeAdreno trial on SM-X710 for `native_adreno_apps`.
     pub native_adreno: bool,
     /// ikernel-native-adreno-apps=A,B (Calculator): the apps (`/Applications/A.app/A`, and any other program
@@ -444,6 +446,7 @@ const KEYS: &[&str] = &[
     "ikernel-refresh-source",
     "ikernel-gpu-deadline-submit",
     "ikernel-gpu-trace-draws",
+    "ikernel-gpu-wide-region",
     "ikernel-native-adreno",
     "ikernel-native-adreno-apps",
     "ikernel-native-adreno-compositor",
@@ -487,6 +490,7 @@ impl Default for Settings {
             refresh_source: RefreshSource::Kms,
             gpu_deadline_submit: true,
             gpu_trace_draws: false,
+            gpu_wide_region: true,
             native_adreno: false,
             native_adreno_apps: DEFAULT_NATIVE_ADRENO_APPS.to_owned(),
             native_adreno_compositor: false,
@@ -613,6 +617,7 @@ impl Settings {
             }
             "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = parse_bool(value)?,
             "ikernel-gpu-trace-draws" => self.gpu_trace_draws = parse_bool(value)?,
+            "ikernel-gpu-wide-region" => self.gpu_wide_region = parse_bool(value)?,
             "ikernel-native-adreno" => self.native_adreno = parse_bool(value)?,
             "ikernel-native-adreno-compositor" => self.native_adreno_compositor = parse_bool(value)?,
             "ikernel-native-adreno-apps" => {
@@ -697,6 +702,7 @@ impl Settings {
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,
                 "ikernel-gpu-deadline-submit" => self.gpu_deadline_submit = lower.gpu_deadline_submit,
                 "ikernel-gpu-trace-draws" => self.gpu_trace_draws = lower.gpu_trace_draws,
+                "ikernel-gpu-wide-region" => self.gpu_wide_region = lower.gpu_wide_region,
                 "ikernel-native-adreno" => self.native_adreno = lower.native_adreno,
                 "ikernel-native-adreno-apps" => self.native_adreno_apps.clone_from(&lower.native_adreno_apps),
                 "ikernel-native-adreno-compositor" => self.native_adreno_compositor = lower.native_adreno_compositor,
@@ -1583,6 +1589,8 @@ mod tests {
         assert!(s.home_grid);
         assert_eq!(s.refresh_source, RefreshSource::Kms);
         assert!(s.gpu_deadline_submit);
+        assert!(s.gpu_wide_region);
+        assert_eq!(s.set("ikernel-gpu-wide-region", "2"), Err(KeyError::Bad));
         assert!(s.scanout_ubwc);
         assert!(!s.hdr);
         assert!(!s.gpu_adapt);
@@ -1613,6 +1621,7 @@ mod tests {
         lower.set("ikernel-home-grid", "0").unwrap();
         lower.set("ikernel-refresh-source", "kms").unwrap();
         lower.set("ikernel-gpu-deadline-submit", "0").unwrap();
+        lower.set("ikernel-gpu-wide-region", "0").unwrap();
         lower.set("ikernel-hdr", "1").unwrap();
         lower.set("ikernel-scanout-ubwc", "0").unwrap();
 
@@ -1623,6 +1632,7 @@ mod tests {
         assert!(!s.home_grid && s.was_set("ikernel-home-grid"));
         assert_eq!(s.refresh_source, RefreshSource::Legacy, "higher layer refresh-source=legacy wins");
         assert!(!s.gpu_deadline_submit, "lower layer gpu-deadline-submit=0 fills unset higher key");
+        assert!(!s.gpu_wide_region);
         assert!(!s.hdr);
         assert!(s.scanout_ubwc, "higher layer explicit scanout-ubwc=1 beats lower layer 0");
 

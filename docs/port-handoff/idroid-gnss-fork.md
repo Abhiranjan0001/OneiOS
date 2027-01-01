@@ -1,51 +1,32 @@
 # GNSS state across guest fork
 
-[iDroid #4162](https://github.com/tiann/iDroid/pull/4162) moved
-[registration of the location reader's fork handler](https://github.com/tiann/iDroid/commit/a70fa0b90df1981adf97c99e4f023de17bed332a)
-to startup. OneiOS exposes GNSS through guest device nodes. It has no
-`net.idroid.location` sysctl or corresponding entitlement cache.
+OneiOS uses guest GNSS device nodes. The entitlement cache for
+`net.idroid.location` in [iDroid #4162](https://github.com/tiann/iDroid/pull/4162) does not apply.
 
-The [GNSS transport](../../runtime/ikernel/src/gnss.rs) has two process-private
-locks. A child that copied one while a sibling held it could wait forever for a
-thread that exists only in the parent. Simply resetting a lock could expose a
-partly updated descriptor table.
+The [fork and spawn path](../../runtime/ikernel/src/proc.rs) locks the
+[GNSS](../../runtime/ikernel/src/gnss.rs) socket path before the descriptor
+table. This prevents inheriting a vanished thread's lock or a partial
+table. Release in reverse order in both processes and on failure.
+Ordinary operations take one lock. Keep socket I/O, thread creation and
+terminal settings copyout outside both locks.
 
-The [guest fork and spawn path](../../runtime/ikernel/src/proc.rs) now acquires
-the socket path lock and then the descriptor table lock just before
-the host fork. Ordinary operations hold one lock at a time. Socket I/O, thread
-creation and the terminal settings copy to guest memory run outside those locks.
-Both processes release their guards in reverse order. A failed fork also releases
-the guards and preserves the parent's state.
-
-The child retains its configured socket path and inherited guest descriptors.
-The descriptor table holds a separate fix and status per open. The child has
-no copy of the parent's proxy thread. Its cached fixes and status start
-empty, so `GNSS_IOC_GET_FIX` returns `EAGAIN` until a new fix arrives in that
-process. The [CoreGPS subscription change](https://github.com/tiann/iDroid/commit/25262908)
-directs replies to the requester and fixes only to active clients. Normal and
-emergency subscriptions retire independently. No new permission is required.
+Children inherit paths and descriptors. The parent's proxy thread stays
+in the parent. Each open starts with empty fix and status in the child,
+so `GNSS_IOC_GET_FIX` returns EAGAIN until a fresh reading.
+The [CoreGPS subscription change](https://github.com/tiann/iDroid/commit/25262908) directs replies to requesters and
+fixes to active clients. Normal and emergency subscriptions retire
+independently without new permissions.
 
 ## Verification
 
-```sh
-runtime/ikernel/test-host.sh -- --test-threads=8 gnss
-(cd runtime/ikernel && cargo check --locked --target aarch64-linux-android --all-targets)
-(cd runtime/ikernel && cargo build --locked --target aarch64-linux-android)
-```
+Run `runtime/ikernel/test-host.sh gnss -- --test-threads=8`. A synthetic
+socket pair and barrier overlap sibling updates with real guest fork.
+Both sides have timeouts. The child sees complete terminal settings and
+empty readings. Closing its descriptor leaves the parent registered with
+its cached fix. Removing both guards reproduced the failure.
 
-The original ten Linux checks and Android arm64 link passed. The subscription
-update passed 11 GNSS, eight host-link and five CoreGPS tests. The arm64e
-guest helper was rebuilt and signed.
-The new regression uses a synthetic socket pair and a barrier with a sibling
-updating path, descriptor and fix state. It runs a real guest fork with separate timeouts
-for parent and child. The child sees complete terminal settings and an empty
-cache. Closing its descriptor leaves the parent's registration and cached
-reading intact. The same test failed in an isolated build with the two GNSS
-fork calls removed.
-
-Phone not booted. Saved sessions 63 and 65 show `ikernel: gnss: opened /dev/gnss`
-at lines 416 and 191 and `all guest clients disconnected` with `HAL closed`
-at lines 956 and 616. These earlier sessions establish normal open and close
-behavior. Neither establishes a GNSS lock hang. A phone check would stage the
-updated `bin/ikernel`, exercise guest launches while GNSS is active, and check
-for continued client opens and final HAL closure without a stuck guest task.
+[Host checks](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/idroid-gnss-fork.md#verification) covered Android linking, a signed
+arm64e helper, 11 GNSS, eight host-link and five CoreGPS tests. Sessions
+63 and 65 previously showed `opened /dev/gnss` and `HAL closed`. Device
+validation still needs concurrent launches during active GNSS, continued
+opens and final HAL closure without stuck tasks.

@@ -56,7 +56,13 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("AppStore") == store_roles);
     assert(oneios_appleid_roles_for_process_c("amsaccountsd") == store_roles);
     assert(oneios_appleid_roles_for_process_c("itunescloudd") == store_roles);
-    assert(oneios_appleid_roles_for_process_c("Music") == store_roles);
+    unsigned music = oneios_appleid_roles_for_process_c("Music");
+    assert(music == (kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleMusicCatalog));
+    assert(!oneios_appleid_discover_roles_c("Music", music));
+    assert(oneios_appleid_discover_roles_c("AppStore", store_roles));
+    assert(oneios_appleid_discover_roles_c("MusicRecognition", kOneiOSAppleIDRoleNone));
+    assert(!oneios_appleid_discover_roles_c("accountsd", oneios_appleid_roles_for_process_c("accountsd")));
+    assert(!oneios_appleid_discover_roles_c(NULL, kOneiOSAppleIDRoleNone));
     assert(oneios_appleid_roles_for_process_c("amsengagementd") == store_roles);
     assert(oneios_appleid_roles_for_process_c("storekitd") == store_roles);
 
@@ -109,14 +115,15 @@ static void test_store_session_ua_alignment(void)
     assert(oneios_store_request_needs_session_ua_c("auth.itunes.apple.com", "/auth/v1/native", 0));
     assert(oneios_store_request_needs_session_ua_c("musicstatus.itunes.apple.com", "/v1/status", 0));
     assert(oneios_store_request_needs_session_ua_c("musicstatus.itunes.apple.com", "/v1/status", 1));
-    assert(oneios_store_request_needs_session_ua_c("radio.itunes.apple.com", "/WebObjects/MZStorePlatform.woa", 0));
+    assert(!oneios_store_request_needs_session_ua_c("radio.itunes.apple.com", "/WebObjects/MZStorePlatform.woa", 0));
     assert(oneios_store_request_needs_session_ua_c("downloaddispatch.itunes.apple.com", "/r/redownload", 0));
     assert(oneios_store_request_needs_session_ua_c("mzstorekit.itunes.apple.com", "/inApps/v1/history", 0));
     assert(oneios_store_request_needs_session_ua_c("sync.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 0));
     assert(oneios_store_request_needs_session_ua_c("p55-sync.itunes.apple.com", "/WebObjects/MZDaap.woa/daap", 0));
     assert(oneios_store_request_needs_session_ua_c("se2.itunes.apple.com", "/WebObjects/MZStoreElements.woa", 0));
-    assert(oneios_store_request_needs_session_ua_c("play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 0));
-    assert(oneios_store_request_needs_session_ua_c("p42-play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 0));
+    assert(!oneios_store_request_needs_session_ua_c("play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 1));
+    assert(!oneios_store_request_needs_session_ua_c("p42-play.itunes.apple.com", "/WebObjects/MZPlay.woa/wa/sub", 1));
+    assert(!oneios_store_request_needs_session_ua_c("radio.itunes.apple.com", "/WebObjects/MZTilt.woa/wa/getTracks", 1));
 
     /* Other *.apple.com store services match dynamically when carrying store auth (X-Token, X-Dsid, or cookie). */
     assert(!oneios_store_request_needs_session_ua_c("sf-api-token-service.itunes.apple.com", "/api/v1/token", 0));
@@ -152,7 +159,7 @@ static void test_store_session_ua_alignment(void)
     assert(oneios_store_request_ua_mode_c("musicstatus.itunes.apple.com", "/v1/status", 0) ==
            kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("radio.itunes.apple.com", "/libraryauth/token", 1) ==
-           kOneiOSStoreUAMacAppStore);
+           kOneiOSStoreUAKeepNative);
     assert(oneios_store_request_ua_mode_c("sync.itunes.apple.com", "/BDSync/sync", 1) ==
            kOneiOSStoreUAMacAppStore);
     assert(oneios_store_request_ua_mode_c("se2.itunes.apple.com", "/WebObjects/MZStoreElements2.woa", 1) ==

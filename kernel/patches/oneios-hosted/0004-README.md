@@ -1,81 +1,76 @@
-# 0004-root-mount-launchd and `storage/`: the hosted kernel's disks, root, Data and launchd
+# 0004 — Hosted disks, root mount and Data initialization
 
-Owner: fable-root2 (took over from fable-root). Date: 2026-11-10. The xnuhost side is commit `3b57b73`
-(`runtime/xnuhost/src/imageset.rs`): chunk checks, trust caches, `/chosen/root-matching`, each disk's identity.
+[Patch 0004](0004-root-mount-launchd.patch) connects the [host's image set](../../../docs/image-format.md)
+to UniXNU's owner-root path. These rules apply to hosted XNU. Native iKernel has a
+[separate store](../../../docs/native-storage.md).
 
-**State, plainly.** It builds and links into the hosted kernel (from scratch, `HOSTED_OUT=root`). **None of it has
-run in a kernel**: the standalone `xnu.macho` panics at `image4 interface not available @kern_trustcache.c:592`,
-before `bsd_init`, and the disks need `kernel.kc` anyway (IOStorageFamily and APFS are Apple's kexts). The seed
-unpack is the one part that was run: its code, compiled on the PC against POSIX stand-ins, unpacks the real
-`data.seed` (1174 MiB) to the same tree as `userland/helpers/oneios-seed.c` and checks its hash.
+> [!WARNING]
+> Booting a hosted image against the wrong Data store can erase it. If the store appears
+> damaged or the seed changed unexpectedly, stop before boot. Preserve the original store,
+> image and manifest. Confirm the matching set before proceeding. A kernel or add-on update
+> must leave `data.seed` alone. Reformatting and reseeding require explicit authorization.
 
-## Parts
+## Storage and trust
 
-| Where | What |
-|---|---|
-| `storage/OneiOSHostedDisk.cpp` | One `IOBlockStorageDevice` for every xnuhost disk (virtio-blk on a virtio-mmio window; nodes `virtio-mmio-N` and `data-store`). Reads, writes and flush (`VIRTIO_BLK_T_FLUSH`) where the device is not read-only. Registers through the `mmio_read`/`mmio_write` host calls, no mapping; one 1 MiB bounce buffer; the queue is polled (xnuhost serves it inside the notify), except a flush when xnuhost offers `VIRTIO_BLK_F_LATE_FLUSH` (bit 23, OneiOS's own; fix-widget-kill-loop, 2026-11-15): the disk's flush thread runs the `fdatasync` and completes it later, and the driver waits asleep (`IOSleep(1)` between looks, 60 s before a reset) instead of the vCPU staying in the host ([docs/booter.md](../../../docs/booter.md) 2.7, "Disks"). After UniXNU's NativeVirtioBlock. |
-| `storage/OneiOSHostedStorage.cpp` | `native_source_storage_start` (called by `bsd_init` after the IOKit bootstrap): loads IOStorageFamily and APFS, registers the source-built `IOBlockStorageDevice` below the original class and the driver, adds the personality. No IOStorageFamily (a kernel outside a collection): a console line, no disks. |
-| `oneios-tool kernel gen storage` | The archive `build/oneios-hosted-storage/liboneioshostedstorage.a`: IOStorageFamily's `IOBlockStorageDevice.cpp` (pin `7edb88f`, registration replaced) and the two files above; the static initializers of the two classes are made late ones. `kernel/build-hosted.sh` adds it to its copy of `board.toml`; the hosted defconfig force-loads it. |
-| `0004` `osfmk/arm64/hosted/hosted_blk.c` | `oneios_hosted_mmio_read32/write32`: the two host calls, masked. |
-| `0004` `bsd/kern/oneios_hosted_root.c` | The Data volume's first start, the seed unpack, the launch policy (below). |
-| `0004` `bsd/kern/kern_exec.c` | UniXNU's `native_owner_cache_prepare` takes the SystemOS and OS volume UUIDs from the disks' nodes; `native_owner_data_prepare` takes the Data device from `oneios_hosted_data_device` and unpacks the seed after the mount. |
-| `0004` `bsd/vfs/vfs_syscalls.c` | `oneios_kern_mkdir/symlink/unlink`: the static `mkdir1at`, `symlinkat_internal` and `unlink1` by kernel paths. |
-| `kernel/device/configs/oneios_hosted_defconfig` | UniXNU's owner-root options, as its DroidVM iPadOS 27 board: `OWNER_ROOT_AUDIT`, `OWNER_ROOT_TRUST`, `OWNER_CACHE_MOUNT`, `OWNER_CACHE_STARTUP`, `OWNER_BOOT_MANIFEST`, `OWNER_DATA_MOUNT`, `OWNER_UNION_SYSTEMOS`, `BOARD_LAUNCH_POLICY`, and `SOURCE_STORAGE`. |
+- [OneiOSHostedStorage.cpp](storage/OneiOSHostedStorage.cpp) starts after IOKit bootstrap in
+  `bsd_init`. It loads IOStorageFamily and APFS, registers the source-built `IOBlockStorageDevice`
+  beneath the original class, then the driver and personality. A standalone kernel lacks
+  the collection's kexts and cannot supply disks. `oneios-tool kernel gen storage` builds
+  `liboneioshostedstorage.a` with the IOStorageFamily class from `7edb88f`, replacement
+  registration and late initializers. The [hosted defconfig](../../device/configs/oneios_hosted_defconfig#L38-L49)
+  enables `CONFIG_XNU_SOURCE_STORAGE`, owner audit, trust, cache, manifest, Data,
+  union and board launch policy. Its `CONFIG_XNU_OWNER_ROOT_VOLUME_UUID` is all zeros.
+- [OneiOSHostedDisk.cpp](storage/OneiOSHostedDisk.cpp) adapts UniXNU NativeVirtioBlock.
+  Each `virtio-mmio-N` or `data-store` node has a block device with a 1 MiB bounce buffer.
+  `hosted_blk.c` masks interrupts for MMIO host calls such as
+  `oneios_hosted_mmio_read32`. The host usually
+  completes I/O during notify. With `VIRTIO_BLK_F_LATE_FLUSH` (private bit 23), a host
+  thread runs `fdatasync` while the driver yields with `IOSleep(1)`. A timeout resets the
+  device after 60 s for late flush or 5 s otherwise. An invalid reply fails that I/O.
+- [xnuhost](../../../runtime/xnuhost/src/imageset.rs) verifies each chunk of `os.img`,
+  `systemos.img` and `app.img` on first read (normally 1 MiB). `oneios,verified` carries
+  the chunk list's SHA-256. `native_verified_block_root_authorized` requires a live
+  read-only backing disk with this property. Hosted XNU uses this policy in place of
+  UniXNU VerifiedRoot's signed block hashes. The boot manifest uses SHA-384 over the
+  digest and volume UUID. Use the image UUID at runtime.
 
-## Verified root
+## Mount order
 
-xnuhost checks every 1 MiB chunk of `os.img`, `systemos.img` and `app.img` before the guest reads it and puts
-`oneios,verified` (the SHA-256 of the chunk hash list) in the disk's node. That property is the disk's policy in the
-kernel: `native_verified_block_root_authorized(dev)` is true when the media with that device number sits on a
-`OneiOSHostedDisk` that has the property and that the device offers as read-only. UniXNU's signed block hashes
-(VerifiedRoot, root policies) are not linked and not asked for. `CONFIG_XNU_SOURCE_STORAGE=y` only tells UniXNU's
-build script that the verified storage is a source-built archive (its condition for the root audit); it brings no
-code. The boot manifest hash (`OWNER_BOOT_MANIFEST`) is made from SHA-384 of each disk's `oneios,verified` and its
-volume UUID. `CONFIG_XNU_OWNER_ROOT_VOLUME_UUID` in the defconfig is a placeholder the build script insists on.
+1. `/chosen/root-matching` selects the OS UUID on disk 0. After root verification,
+   `native_owner_cache_prepare` mounts SystemOS by UUID as a read-only union over `/`
+   and publishes the boot manifest.
+2. `native_owner_data_prepare` selects the APFS volume by the `data` disk role regardless
+   of UUID. It mounts the volume at `/private/var` and runs the seed checks below.
+3. Before launchd, `native_board_launch_policy` overlays `/private/var/oneios/preboot`
+   on `/private/preboot` with bindfs. It binds `/System` and `/usr` below `Cryptexes/OS`
+   and mounts the verified App volume read-only at `Cryptexes/App` by UUID.
+4. The policy can spawn `/private/var/oneios/bin/oneios-init`. A timer assigns its
+   bootstrap port after a launchd job has one. Its absence is nonfatal.
+   `load_init_program_at_path` starts `/sbin/launchd`. See [service updates](notes-later.md)
+   for existing installations and [job policy](notes-overhead.md) for `disabled.plist`.
 
-## The path from `bsd_init` to launchd
+## First start and seed checks
 
-1. Root: IOKit's `root-matching` (xnuhost: the OS volume's UUID) finds the OS volume on disk 0; `bsd_init` accepts it
-   because its disk is verified (`OWNER_ROOT_TRUST`).
-2. `load_init_program`: `native_owner_cache_prepare` mounts the SystemOS volume (UUID from the `systemos` disk's
-   node) over `/` as a read-only union and publishes the boot manifest.
-3. `native_owner_data_prepare` -> `oneios_hosted_data_device`: the Data volume is **the APFS volume on the disk
-   with the role `data`**, whatever its UUID. A store without a container (`NXSB` not at byte 32) is formatted first:
-   `/sbin/newfs_apfs -e -x -v Data /dev/diskN`, started with `posix_spawn` from the init process and waited for with
-   `wait4(WNOHANG)` (300 s). Then the mount at `/private/var`.
-4. `oneios_hosted_data_seed`: `/private/var/.oneios-seed` holds the seed's SHA-256.
-   - The same as the `seed` disk's `oneios,sha256`: nothing to do.
-   - No marker: the seed (a pax tar on the `seed` disk, `oneios,bytes` long) is unpacked **in the kernel** with
-     the rules of `userland/helpers/oneios-seed.c` (numeric owners, modes, symbolic links, `LIBARCHIVE.xattr.*`; no
-     `..`, no absolute path, no path through a symbolic link; only files, folders and links). Everything read is
-     hashed; the marker is written last and only when the hash is the manifest's. A wrong hash is `EAUTH`: the boot
-     panics ("offline scratch Data mount failed") and the volume stays unmarked.
-   - Another hash: the first 64 MiB of the store are zeroed below the storage stack and the guest restarts
-     (`XH_HALT_RESTART`, xnuhost exit 3). The next start finds a blank store and formats it.
-   The user-space helper is not used and need not be in the set (`overlay/userland/bin/oneios-seed`,
-   xnuhost's `seed-helper` disk: both can go).
-5. `native_board_launch_policy` (before each launchd exec, once): folders under `/private/var/oneios/preboot`
-   shown over `/private/preboot` (bindfs union), `/System` and `/usr` bound at
-   `/private/preboot/Cryptexes/OS/{System,usr}`, the App volume (UUID from the `app` disk's node, verified) mounted
-   read-only at `/private/preboot/Cryptexes/App`; then `/private/var/oneios/bin/oneios-init` is spawned if the seed
-   has it, and a timer gives its task a bootstrap port once a launchd job has one. Never fatal. `disabled.plist` is
-   not written here: the seed carries it, owned by root.
-6. `load_init_program_at_path("/sbin/launchd")`: unchanged.
+`oneios_hosted_data_device` checks the first 4 KiB for `NXSB` at byte 32. A read error
+stops startup. **If the signature is absent, the kernel treats the disk as blank** and
+spawns the guest's `newfs_apfs -e -x -v Data` with the whole disk. It waits up to 300 s
+per attempt and retries without `-x` only on exit 64 (20F66, wait status `0x4000`,
+[issue 73](https://github.com/akshaynexus/OneiOS/issues/73)). The disk and APFS volume
+can take up to 10 s and 30 s respectively to appear.
 
-## Tested
+| `/private/var/.oneios-seed` | Action by `oneios_hosted_data_seed` |
+| --- | --- |
+| Matches the seed's `oneios,sha256`, or present with no verified seed hash | Keep Data unchanged. |
+| Absent or cannot open | Require the seed disk and unpack the archive. Write the marker last. |
+| Differs from a supplied 64-character hash | Zero the first 64 MiB of the Data disk, then request `XH_HALT_RESTART` (normally a [host re-exec](../../../runtime/xnuhost/src/session.rs)). The next start reformats it. Erase failure returns `EIO`. |
 
-- `HOSTED_OUT=root kernel/build-hosted.sh` from scratch with the committed series and this patch: links, sealed.
-- Boot of that kernel under `qemu-aarch64 -cpu cortex-a710` with `out/image/24A446`: xnuhost lists five disks with
-  their roles; the kernel stops at `image4 interface not available`, as without this patch.
-- The seed section of `oneios_hosted_root.c` on the PC (kernel calls replaced by POSIX ones) with the real
-  `data.seed`: 6024 files, 14813 folders, 1 link; hash equal to the manifest's; the tree equal to the helper's
-  (content, types, modes, link targets); the same seed again does nothing; another hash takes the start-over path.
-  Owners could not be checked (not root), and the seed has no extended attributes.
+The kernel reads `oneios,bytes` of pax tar, preserves numeric owners, modes, symlinks and
+`LIBARCHIVE.xattr.*`, and rejects absolute paths, `..`, traversal through symlinks and
+unsupported entry types. `oneios_kern_mkdir/symlink/unlink` wrap kernel-path VFS calls.
+A SHA-256 mismatch returns `EAUTH` and leaves the volume unmarked. With no hash, the
+marker reads `unverified`. The [user-space helper](../../../userland/helpers/oneios-seed.c)
+is a reference for extraction, outside the boot path.
 
-## Not tested (needs `kernel.kc`, then a session)
-
-Everything in the kernel: the driver against xnuhost's device (queue, writes, flush), the class registration below
-Apple's IOStorageFamily, the provider chain from an APFS volume to the disk, the root mount, the union mount,
-`newfs_apfs` (its options and whether `posix_spawn` from the init process runs it; whether APFS publishes the new
-volume without a rescan), the unpack through XNU's VFS, the bindfs views and the App mount, the service manager and
-its bootstrap port, the start-over (zero and restart), launchd's exec.
+The [original host test](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/kernel/patches/oneios-hosted/0004-README.md#tested) matched contents, types, modes and link targets
+for 6,024 files, 14,813 folders and one link. It lacked ownership and xattr coverage.
+See [early boot evidence](notes-boot.md) for the subsequent collection test.

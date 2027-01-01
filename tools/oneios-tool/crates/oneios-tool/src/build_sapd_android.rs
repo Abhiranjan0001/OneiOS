@@ -37,6 +37,9 @@ pub const DEFAULT_APK_URL: &str = "https://apps.mzstatic.com/content/android-app
 /// The staged engine library names.
 pub const CORE_FP: &str = "libCoreFP.so";
 pub const STORE_API: &str = "libstoreapi.so";
+/// Additional Android Apple Music FairPlay/LSKD/ADI/FPDI libraries extracted when present
+/// for the native AArch64 helper. The Music Radio observer does not load these libraries.
+pub const EXTRA_COREFP_LIBS: [&str; 4] = ["libCoreLSKD.so", "libCoreADI.so", "libFPDIFor3P.so", "libc++_shared.so"];
 /// Accepted store libraries, in preference order (staged as `libstoreapi.so`).
 const STORE_CANDIDATES: [&str; 2] = ["libstoreapi.so", "libstoreservicescore.so"];
 /// The five SAP symbols `libstoreapi.so` must export (same set as `sapd::engines`).
@@ -56,8 +59,10 @@ pub fn fetch_macos(sapd_bin: &Path, dir: &Path) -> Result<()> {
 pub fn fetch_android(fp_engines_dir: &Path, apk_url: &str, reuse: &[PathBuf]) -> Result<()> {
     std::fs::create_dir_all(fp_engines_dir)?;
 
-    // Reuse an already-verified staged pair.
-    if verify_staged_pair(fp_engines_dir).is_ok() {
+    // Reuse an already-verified staged set (including libCoreLSKD.so for native corefp-helper).
+    if verify_staged_pair(fp_engines_dir).is_ok()
+        && EXTRA_COREFP_LIBS.iter().all(|name| fp_engines_dir.join(name).is_file())
+    {
         eprintln!("sapd-android: using verified fp-engines already in {}", fp_engines_dir.display());
         return Ok(());
     }
@@ -88,26 +93,35 @@ pub fn fetch_android(fp_engines_dir: &Path, apk_url: &str, reuse: &[PathBuf]) ->
 /// stage into `out_dir`.
 fn collect_and_stage(src: &Path, out_dir: &Path) -> Result<()> {
     let tmp = tempdir(out_dir)?;
-    let (core, store, store_source) = collect_from_archive(src, tmp.path())?;
+    let (core, store, store_source, extras) = collect_from_archive(src, tmp.path())?;
 
     verify_aarch64_elf(CORE_FP, &core)?;
     verify_sap_symbols(&store_source, &store)?;
+    for (name, bytes) in &extras {
+        verify_aarch64_elf(name, bytes)?;
+    }
 
     stage_atomic(out_dir, CORE_FP, &core)?;
     stage_atomic(out_dir, STORE_API, &store)?;
+    let mut staged_extras = Vec::new();
+    for (name, bytes) in &extras {
+        stage_atomic(out_dir, name, bytes)?;
+        staged_extras.push(format!("{name} ({} B)", bytes.len()));
+    }
     eprintln!(
-        "sapd-android: verified {CORE_FP} ({} B) and {STORE_API} ({} B, from {store_source}, {} SAP exports)",
+        "sapd-android: verified {CORE_FP} ({} B) and {STORE_API} ({} B, from {store_source}, {} SAP exports){}",
         core.len(),
         store.len(),
-        REQUIRED_SAP_SYMBOLS.len()
+        REQUIRED_SAP_SYMBOLS.len(),
+        if staged_extras.is_empty() { String::new() } else { format!(" + {}", staged_extras.join(", ")) }
     );
     Ok(())
 }
 
-/// Find `libCoreFP.so` and a store library under an `arm64-v8a/` path inside
-/// `src` (a directory, or a `.apk`/`.zip` extracted with `unzip`, including one
-/// level of nested split APKs). Returns `(core, store, store_source_name)`.
-fn collect_from_archive(src: &Path, work: &Path) -> Result<(Vec<u8>, Vec<u8>, String)> {
+/// Find `libCoreFP.so`, a store library, and any sibling FairPlay/LSKD/ADI/FPDI
+/// libraries under an `arm64-v8a/` path inside `src` (a directory, or a `.apk`/`.zip`
+/// extracted with `unzip`, including one level of nested split APKs).
+fn collect_from_archive(src: &Path, work: &Path) -> Result<(Vec<u8>, Vec<u8>, String, Vec<(String, Vec<u8>)>)> {
     let search_root: PathBuf = if src.is_dir() {
         src.to_path_buf()
     } else {
@@ -132,10 +146,17 @@ fn collect_from_archive(src: &Path, work: &Path) -> Result<(Vec<u8>, Vec<u8>, St
         .ok_or_else(|| format!("{}: no arm64-v8a {CORE_FP} found", src.display()))?;
     let core = std::fs::read(&core_path)?;
 
+    let mut extras = Vec::new();
+    for extra in EXTRA_COREFP_LIBS {
+        if let Some(p) = best_candidate(&search_root, extra) {
+            extras.push((extra.to_string(), std::fs::read(&p)?));
+        }
+    }
+
     for cand in STORE_CANDIDATES {
         if let Some(p) = best_candidate(&search_root, cand) {
             let store = std::fs::read(&p)?;
-            return Ok((core, store, cand.to_string()));
+            return Ok((core, store, cand.to_string(), extras));
         }
     }
     Err(format!("{}: no arm64-v8a store library ({})", src.display(), STORE_CANDIDATES.join(" or ")).into())

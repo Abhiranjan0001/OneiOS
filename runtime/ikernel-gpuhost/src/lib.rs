@@ -9,6 +9,7 @@ pub mod display_out;
 pub mod frame_hint;
 pub mod gpulink;
 pub mod host;
+pub mod memory;
 pub mod native_adreno;
 pub mod native_adreno_backend;
 pub mod native_adreno_kgsl;

@@ -757,6 +757,10 @@ fn input_fingerprint(plan: &Plan, root: &Path) -> Result<String, String> {
         plan.profile.clone(),
     ];
     if !plan.options.no_sapd {
+        let musicbridge = root.join("out/sapd").join(oneios_sapd::MUSICBRIDGE_DYLIB);
+        if musicbridge.is_file() {
+            files.push(musicbridge);
+        }
         for rel in [oneios_sapd::AOSKIT_REL, oneios_sapd::AOSKIT_ZLIB_REL, oneios_sapd::APPLE_ACCOUNT_REL] {
             let path = root.join("out/sapd").join(rel);
             if path.is_file() {

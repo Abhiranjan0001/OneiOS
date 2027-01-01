@@ -23,7 +23,7 @@
 //!   is not touched (taking the screen over is the existing `phone switch` path's alone).
 //! - `stop`: every process of the boot or a run ends (one cgroup, `cgroup.kill`).
 //! - `diff PROGRAM [ARGS]`: `run` with the reference, then with the port; their logs compared on this computer.
-//! - `status`: what is staged, the root, the running processes.
+//! - `status`: what is staged, the root, running processes and recent Android kernel OOM victims.
 //! - `island`: saved Island preferences and installed SHA-256. `update --ultra-island` replaces an existing dylib.
 //! - `update --passcode`, `--face-id` and `--face-unlock` update the V54 kit and the stopped guest together.
 //! - `bench --hz 120 --step 36`: drag on the live runtime's touch axes. Use `--allow-treble` on a GSI.
@@ -382,7 +382,7 @@ pub enum Command {
     },
     /// End the boot or a run: every process of the cgroup /sys/fs/cgroup/oneios_ikernel
     Stop,
-    /// What is staged, whether the root is made, what runs, and the native GPU cache footprint
+    /// Show staging, root and process status, native GPU cache sizes and recent Android kernel OOM victims
     Status,
     /// Run PROGRAM with ikernel-ref, then with the Rust ikernel, and compare their logs (one-to-one port check)
     Diff {
@@ -1588,8 +1588,10 @@ if [ -f "$service_log" ] && [ ! -L "$service_log" ]; then
 else
     echo '@@SAPD service log unavailable'
 fi
-# Numeric errno only. The kernel ring may have rotated since the disconnect.
-dmesg 2>/dev/null | awk '
+# One ring read. Only the final kill record identifies a victim with its RSS.
+# Ignore the preceding oom-kill task, the reaper and any SIGKILL reports.
+dmesg 2>/dev/null | LC_ALL=C awk '
+    BEGIN {keep=3}
     {s=tolower($0)}
     s~/dwc3|gadget|configfs|udc|functionfs|ffs[._]/ && s~/fail|busy|not ready|cannot|unable|error|errno|could not|refused/ {
         errors++
@@ -1599,7 +1601,38 @@ dmesg 2>/dev/null | awk '
             if (code+0 >= -4095 && code+0 < 0) last=code+0
         }
     }
-    END {if (NR) printf "@@USB kernel buffer: matching errors=%d last-code=%s\n", errors+0, (last ? last : "unavailable")}'
+    /[Oo]ut of memory: Killed process / {
+        line=$0
+        sub(/^<[0-7]>/, "", line)
+        stamp=""
+        if (match(line, /^\[ *[0-9]+([.][0-9]+)?\] */)) {
+            stamp=substr(line,1,RLENGTH)
+            line=substr(line,RLENGTH+1)
+            gsub(/[^0-9.]/, "", stamp)
+            if (length(stamp)>17) next
+            stamp=" time-s=" stamp
+        }
+        sub(/^\[ *[CT][0-9]+\] +/, "", line)
+        if (!sub(/^(Out of memory|Memory cgroup out of memory): Killed process /, "", line)) next
+        if (!match(line, /^[1-9][0-9]* \(.+\) total-vm:[0-9]+kB, /)) next
+        pid=line+0
+        line=substr(line,RLENGTH+1)
+        sub(/, UID:[0-9]+ pgtables:[0-9]+kB oom_score_adj:-?[0-9]+$/, "", line)
+        if (pid>4194304 || line !~ /^anon-rss:[0-9]+kB, file-rss:[0-9]+kB, shmem-rss:[0-9]+kB$/) next
+        split(line,kb,/[:, ]+/)
+        rss=kb[2]+kb[4]+kb[6]
+        if (rss>2147483647) next
+        row=sprintf("@@OOM host-pid=%d%s rss-kib=%d anon-kib=%d file-kib=%d shmem-kib=%d",
+                    pid,stamp,rss,kb[2],kb[4],kb[6])
+        for (i=0; i<keep; i++) if (victim[i]==row) next
+        victim[n%keep]=row
+        n++
+    }
+    END {
+        if (NR) printf "@@USB kernel buffer: matching errors=%d last-code=%s\n", errors+0, (last ? last : "unavailable")
+        if (!n) print (NR ? "@@OOM no matching victim record in available kernel buffer" : "@@OOM kernel buffer unavailable or empty")
+        for (i=(n>keep ? n-keep : 0); i<n; i++) print victim[i%keep]
+    }'
 "#;
 
 // Each rename stays on the same filesystem. Restore is resumable after either move.
@@ -1733,6 +1766,7 @@ pub fn status(adb: &Adb) -> Result<()> {
             "SAPD" => println!("native SAPD: {rest}"),
             "UPLINK" => println!("native network: {rest}"),
             "USB" => println!("USB: {rest}"),
+            "OOM" => println!("Android kernel OOM: {rest}"),
             "ROOT" => println!("root: {rest} ({IK_DIR}/root)"),
             "PREPARE" => println!("prepare-root: {rest}"),
             "PROCS" => println!("running: {rest} processes in {CGROUP}"),
@@ -5071,6 +5105,78 @@ esac
         fs::File::open(&service).unwrap().set_modified(std::time::UNIX_EPOCH).unwrap();
         assert!(run("1").contains("saved log tail"));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn takeover_oom_reports_only_final_victim_and_numeric_rss() {
+        let kill = "[407437.850444] Out of memory: Killed process 13931 (Geekbench 7) total-vm:114335456kB, anon-rss:1112176kB, file-rss:27144kB, shmem-rss:546448kB, UID:0 pgtables:9844kB oom_score_adj:800";
+        let ring = format!(
+            "[407437.850247] oom-kill:constraint=CONSTRAINT_NONE,global_oom,task_memcg=/private,task=Geekbench 7,pid=13931,uid=0\n\
+             {kill}\n{kill}\n[407438.000000] oom_reaper: reaped process 13931 (Geekbench 7), now anon-rss:0kB\n\
+             gadget bind failed: -16 private"
+        );
+        assert_eq!(
+            kernel_report(&ring),
+            "@@USB kernel buffer: matching errors=1 last-code=-16\n\
+             @@OOM host-pid=13931 time-s=407437.850444 rss-kib=1685768 anon-kib=1112176 file-kib=27144 shmem-kib=546448\n"
+        );
+    }
+
+    #[cfg(unix)]
+    fn kernel_report(ring: &str) -> String {
+        let script = format!(
+            "dmesg() {{ [ -n \"$RING\" ] || {{ echo private >&2; return 1; }}; printf '%s\\n' \"$RING\"; }}\n{TAKEOVER_DIAGNOSTICS}"
+        );
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env("S", "/dev/null")
+            .env("live", "0")
+            .env("RING", ring)
+            .output()
+            .unwrap();
+        assert!(output.status.success() && output.stderr.is_empty(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap().strip_prefix("@@SAPD service log unavailable\n").unwrap().to_owned()
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn takeover_oom_keeps_three_recent_victims_in_order() {
+        let fields = "(private 10.0.0.1) total-vm:123kB, anon-rss:4kB, file-rss:8kB, shmem-rss:0kB";
+        let ring = format!(
+            "Out of memory: Killed process 1 {fields}\nOut of memory: Killed process 2 {fields}\n\
+             <3>[  12.340000] [   T456] Memory cgroup out of memory: Killed process 3 {fields}\n\
+             Out of memory: Killed process 4 {fields}\n[19.000123] Out of memory: Killed process 3 {fields}"
+        );
+        assert_eq!(
+            kernel_report(&ring),
+            "@@USB kernel buffer: matching errors=0 last-code=unavailable\n\
+             @@OOM host-pid=3 time-s=12.340000 rss-kib=12 anon-kib=4 file-kib=8 shmem-kib=0\n\
+             @@OOM host-pid=4 rss-kib=12 anon-kib=4 file-kib=8 shmem-kib=0\n\
+             @@OOM host-pid=3 time-s=19.000123 rss-kib=12 anon-kib=4 file-kib=8 shmem-kib=0\n"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn takeover_oom_distinguishes_unavailable_from_inconclusive_records() {
+        assert_eq!(kernel_report(""), "@@OOM kernel buffer unavailable or empty\n");
+        let no_match = "@@USB kernel buffer: matching errors=0 last-code=unavailable\n\
+                        @@OOM no matching victim record in available kernel buffer\n";
+        assert_eq!(kernel_report("SIGKILL pid=12\noom_reaper: reaped process 12 (private)"), no_match);
+        let kill =
+            "Out of memory: Killed process 12 (private) total-vm:24kB, anon-rss:4kB, file-rss:0kB, shmem-rss:0kB";
+        let malformed = [
+            format!("private: {kill}"),
+            format!("[10.0.0.1] {kill}"),
+            kill.replace("12 ", "12private "),
+            kill.replace("12 ", "99999999999 "),
+            kill.replace("4kB", "4privatekB"),
+            kill.replace("anon-rss:4", "anon-rss:99999999999999999999"),
+            kill.replace("file-rss:0kB", "file-rss:10.0.0.1"),
+            kill.replace("shmem-rss:0kB", "shmem-rss:0kB account=private"),
+        ];
+        assert_eq!(kernel_report(&malformed.join("\n")), no_match);
     }
 
     #[test]

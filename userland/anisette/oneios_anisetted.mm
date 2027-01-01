@@ -3148,11 +3148,17 @@ struct FairPlayAutoEnroll {
 
         rw_fp_enroll::EnrollResult eres;
         std::string uerr;
-        bool unwrapped = rw_fp_enroll::unwrap_keybag_to_keys(
-            (const uint8_t *)kbData.bytes, kbData.length, payload, hw6, dsid, eres, &uerr);
+        std::vector<uint8_t> sidb;
+        bool unwrapped = rw_fp_enroll::import_keybag(
+            (const uint8_t *)kbData.bytes, kbData.length, payload, hw6, dsid, sidb, &uerr);
+        if (unwrapped) {
+            unwrapped = rw_fp_enroll::extract_sidb_keys(sidb.data(), sidb.size(), hw6, eres, &uerr);
+        }
         rw_fp_enroll::secure_zero(payload, sizeof(payload));
-        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
         if (!unwrapped || eres.keys.empty()) {
+            if (!sidb.empty()) rw_fp_enroll::secure_zero(sidb.data(), sidb.size());
+            sidb.clear();
+            rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
             eres.clear();
             last_status = "unwrap_failed";
             last_error = uerr.empty() ? "keybag_unwrap_failed" : uerr;
@@ -3171,6 +3177,30 @@ struct FairPlayAutoEnroll {
         }
 
         g_fpdec_watcher.ensure_cred_dir();
+        // Persist the raw SC Info.sidb in IPATFPA1 (.fpauth) format so sapd's Unicorn fairplayd
+        // and oneios-fairplayd can both load the real Apple-signed SC Info.sidb + 6-byte hw6 binding.
+        bool fpauth_written = false;
+        std::vector<uint8_t> fpauth_for_sapd;
+        if (!sidb.empty() && sidb.size() <= (4u << 20)) {
+            std::vector<uint8_t> fpauth;
+            fpauth.reserve(19u + sidb.size());
+            static const uint8_t kMagic[8] = {'I', 'P', 'A', 'T', 'F', 'P', 'A', '1'};
+            fpauth.insert(fpauth.end(), kMagic, kMagic + 8);
+            fpauth.insert(fpauth.end(), hw6, hw6 + rw_fp_enroll::kHardwareBytes);
+            fpauth.push_back(1u);
+            uint32_t sz_le = static_cast<uint32_t>(sidb.size());
+            fpauth.push_back(static_cast<uint8_t>(sz_le & 0xffu));
+            fpauth.push_back(static_cast<uint8_t>((sz_le >> 8) & 0xffu));
+            fpauth.push_back(static_cast<uint8_t>((sz_le >> 16) & 0xffu));
+            fpauth.push_back(static_cast<uint8_t>((sz_le >> 24) & 0xffu));
+            fpauth.insert(fpauth.end(), sidb.begin(), sidb.end());
+            std::string fpauth_path = std::string(RW_FPDEC_DEFAULT_CRED_DIR) + "/authorization.fpauth";
+            fpauth_written = atomic_write_file(fpauth_path, fpauth.data(), fpauth.size(), 0600);
+            fpauth_for_sapd = std::move(fpauth);
+        }
+        if (!sidb.empty()) rw_fp_enroll::secure_zero(sidb.data(), sidb.size());
+        sidb.clear();
+        rw_fp_enroll::secure_zero(hw6, sizeof(hw6));
         size_t written = 0u;
         NSMutableArray *writtenSels = [NSMutableArray arrayWithCapacity:eres.keys.size()];
         for (const auto &ak : eres.keys) {
@@ -3195,8 +3225,46 @@ struct FairPlayAutoEnroll {
         save_state_locked();
         pthread_mutex_unlock(&mu);
 
-        os_log_error(g_log, "oneios-anisetted: fp_enroll OK user=%08x keys_written=%zu (zero-VM)",
-                     uid_done, written);
+        os_log_error(g_log, "oneios-anisetted: fp_enroll OK user=%08x keys_written=%zu fpauth=%d (zero-VM)",
+                     uid_done, written, fpauth_written ? 1 : 0);
+
+        if (!fpauth_for_sapd.empty()) {
+            int s = socket(AF_INET, SOCK_STREAM, 0);
+            if (s >= 0) {
+                struct timeval tv{};
+                tv.tv_sec = 2;
+                setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                struct sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_port = htons(8099);
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                if (connect(s, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0) {
+                    char hdr[256];
+                    int hn = snprintf(hdr, sizeof(hdr),
+                                      "POST /fairplay/reload-scinfo HTTP/1.1\r\n"
+                                      "Host: 127.0.0.1:8099\r\n"
+                                      "Content-Type: application/octet-stream\r\n"
+                                      "Content-Length: %zu\r\n"
+                                      "Connection: close\r\n\r\n",
+                                      fpauth_for_sapd.size());
+                    if (hn > 0) {
+                        (void)send(s, hdr, static_cast<size_t>(hn), 0);
+                        size_t sent = 0;
+                        while (sent < fpauth_for_sapd.size()) {
+                            ssize_t w = send(s, fpauth_for_sapd.data() + sent, fpauth_for_sapd.size() - sent, 0);
+                            if (w <= 0) break;
+                            sent += static_cast<size_t>(w);
+                        }
+                        char rbuf[128];
+                        (void)recv(s, rbuf, sizeof(rbuf), 0);
+                    }
+                }
+                close(s);
+            }
+            rw_fp_enroll::secure_zero(fpauth_for_sapd.data(), fpauth_for_sapd.size());
+            fpauth_for_sapd.clear();
+        }
 
         rw_fpdec_stats_t scan_st;
         memset(&scan_st, 0, sizeof(scan_st));

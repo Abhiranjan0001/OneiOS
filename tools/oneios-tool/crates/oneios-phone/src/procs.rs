@@ -11,11 +11,11 @@
 //! Named files only (the phone's rule): the pids come from `ps -A` (the program `phone cpu` already runs), and for
 //! each pid the two named files /proc/PID/stat and /proc/PID/status are read by one `cat` and one `grep`; then
 //! /proc/stat, /proc/meminfo, `getprop`, and the stage's two pid files. No glob, no directory walk, nothing written.
-//! No smaps or smaps_rollup: that read walks a process's page tables under its mmap lock, which would stall the iOS
-//! tasks' maps and unmaps in a session. The cost on the phone is three `ps`, one `cat`, one `grep` and one `getprop`.
+//! The table avoids smaps and smaps_rollup, which walk page tables under the mmap lock. Only the separate
+//! --memory PID mode reads smaps, once for a single native task, aggregating by fixed category on the phone.
 
 //! --threads PID uses a separate two-sample top read. Optional --sample uses
-//! a short-lived private simpleperf file for that native guest only.
+//! a short-lived private simpleperf file for that native guest or GPU host only.
 //! Native session rows use the guest comm and its own CPU ticks from the same stat sample.
 
 use crate::adb::{Adb, STAGE};
@@ -609,8 +609,10 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     }
     text +=
         "  cpu%: own user + system time as a share of one CPU. Watcher and adb totals also include shell commands.\n";
-    text += "  anon: RssAnon, the process's own pages in RAM. swap: VmSwap, its pages in zram (compressed: a\n";
-    text += "  stop frees about a third of that as RAM). rss: VmRSS, with file and shared pages, which several processes count.\n";
+    text +=
+        "  anon: RssAnon, including pages still shared after fork. swap: VmSwap. rss: VmRSS, including file pages.\n";
+    text +=
+        "  Totals can count shared pages repeatedly. Use --memory PID for a single native task's proportional share.\n";
     // the services a session is about
     let watch = [
         "zygote",
@@ -753,11 +755,8 @@ pub fn render(c: &Capture, sort: Sort, top: usize, kernel: bool) -> String {
     text
 }
 
-fn thread_script(pid: std::num::NonZeroU32, seconds: u64, top: usize, sample: bool) -> Result<String> {
-    if !(1..=if sample { 10 } else { 600 }).contains(&seconds) || top > 512 {
-        bail!("choose 1–600 seconds (1–10 for --sample) and at most 512 threads");
-    }
-    let mut script = format!(
+fn process_start(pid: std::num::NonZeroU32) -> String {
+    format!(
         r#"set -e
 p={pid}
 birth() {{
@@ -767,11 +766,75 @@ birth() {{
 }}
 start=$(birth)
 "#
+    )
+}
+
+// A guest fork inherits many anonymous pages. Charging every task its whole RssAnon
+// exaggerates the cost of keeping it alive. Keep mapping paths and addresses local.
+const MEMORY_AWK: &str = r#"
+/^[0-9a-fA-F]+-[0-9a-fA-F]+ / {
+    if ($6 ~ /^\/memfd:/) group="memfd"
+    else if ($6 ~ /\/kgsl-3d[0-9]+$/) group="kgsl"
+    else if ($6 ~ /dyld_shared_cache/) group="dyld"
+    else if ($6 ~ /^\[anon:scudo/) group="scudo"
+    else if ($6 == "" || $6 ~ /^\[/) group="anonymous"
+    else group="other"
+    next
+}
+/^Rss:/ { rss[group] += $2; r += $2; nr++ }
+/^Pss:/ { pss[group] += $2; p += $2; np++ }
+/^Private_Dirty:/ { dirty[group] += $2; d += $2; nd++ }
+/^Anonymous:/ { anon[group] += $2; a += $2; na++ }
+END {
+    if (!nr || nr != np || nr != nd || nr != na) exit 2
+    fmt="%-12s %10d %10d %14d %12d\n"
+    printf "%-12s %10s %10s %14s %12s\n","KiB","RSS","PSS","Private_Dirty","Anonymous"
+    for (g in rss) printf fmt,g,rss[g],pss[g],dirty[g],anon[g]
+    printf fmt,"Total",r,p,d,a
+}
+"#;
+
+fn native_process(pid: std::num::NonZeroU32) -> String {
+    let mut script = process_start(pid);
+    script += &format!(
+        r#"[ /proc/$p/exe -ef {STAGE}/runtime/bin/ikernel ] || [ /proc/$p/exe -ef {STAGE}/runtime/bin/ikernel-gpuhost ] || exit 2
+"#
     );
+    script
+}
+
+fn memory_script(pid: std::num::NonZeroU32) -> String {
+    let mut script = native_process(pid);
+    script += &format!(
+        r#"awk '{MEMORY_AWK}' /proc/$p/smaps
+if [ /proc/$p/exe -ef {STAGE}/runtime/bin/ikernel-gpuhost ]; then
+    if [ -c /proc/$p/root/dev/udmabuf ]; then
+        echo "GPU host udmabuf node: present"
+    else
+        echo "GPU host udmabuf node: not visible"
+    fi
+fi
+[ "$(birth)" = "$start" ]
+"#
+    );
+    script
+}
+
+pub fn memory(adb: &Adb, pid: std::num::NonZeroU32) -> Result<()> {
+    adb.need_root()?;
+    let report = adb.root_ok(&memory_script(pid), "reading memory, check native guest or GPU host PID and lifetime")?;
+    print!("{report}");
+    Ok(())
+}
+
+fn thread_script(pid: std::num::NonZeroU32, seconds: u64, top: usize, sample: bool) -> Result<String> {
+    if !(1..=if sample { 10 } else { 600 }).contains(&seconds) || top > 512 {
+        bail!("choose 1–600 seconds (1–10 for --sample) and at most 512 threads");
+    }
+    let mut script = if sample { native_process(pid) } else { process_start(pid) };
     if sample {
         script += &format!(
-            r#"[ /proc/$p/exe -ef {STAGE}/runtime/bin/ikernel ] || exit 2
-umask 077
+            r#"umask 077
 d=$(mktemp -d {STAGE}/thread-sample.XXXXXXXX)
 trap 'rm -f "$d/cpu.data"; rmdir "$d"' EXIT
 simpleperf record -e cpu-clock:u -p "$p" --call-graph fp -f 99 --duration {seconds} -o "$d/cpu.data"
@@ -780,7 +843,31 @@ simpleperf report -g --max-stack 16 --percent-limit 0.8 --sort dso,symbol -i "$d
         );
     } else {
         let limit = if top == 0 { 24 } else { top };
-        script += &format!("top -b -H -p \"$p\" -o TID,PID,%CPU,S,NAME -s 3 -m {limit} -d {seconds} -n 2\n");
+        script += &format!("top -b -H -p \"$p\" -o TID,PID,%CPU,S,NAME -s 3 -m {limit} -d {seconds} -n 2 | ");
+        // Only visit the bounded second table. A vanished worker or missing scheduler
+        // fields leave a question mark, never a fictitious zero clamp.
+        script += r#"awk -v pid="$p" '
+        $1=="TID" && ($2=="PID" || index($2,"PID[")==1) { ++tables; print $0, "  ALLOWED  UCLAMP(min/max)"; next }
+        tables==2 && $1 ~ /^[0-9]+$/ && $2==pid {
+            base="/proc/" pid "/task/" $1
+            lo=hi=cpus="?"
+            path=base "/status"
+            while ((getline row < path)>0) {
+                if (row ~ /^Cpus_allowed_list:/) { split(row,a); cpus=a[2]; break }
+            }
+            close(path)
+            path=base "/sched"
+            while ((getline row < path)>0) {
+                if (row ~ /^uclamp\.min /) { split(row,a); lo=a[3] }
+                if (row ~ /^uclamp\.max /) { split(row,a); hi=a[3]; break }
+            }
+            close(path)
+            print $0, " ", cpus, " ", lo "/" hi
+            next
+        }
+        { print }
+        '
+"#;
     }
     script += "[ \"$(birth)\" = \"$start\" ]\n";
     Ok(script)
@@ -833,6 +920,41 @@ pub fn procs(adb: Option<&Adb>, o: &Options) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn memory_uses_one_verified_pid_and_never_prints_mapping_names() {
+        let script = memory_script(std::num::NonZeroU32::new(143).unwrap());
+        assert!(
+            script.contains("p=143\n")
+                && script.contains("start=$(birth)")
+                && script.ends_with("[ \"$(birth)\" = \"$start\" ]\n")
+        );
+        assert!(script.contains(" -ef ") && script.contains("ikernel-gpuhost ] || exit 2"));
+        assert_eq!(script.matches("/proc/$p/smaps").count(), 1);
+        assert!(!script.contains("ps -A"));
+        let input = "1000-2000 rw-p 0000 00:00 0 [anon:scudo:private-data]\nRss: 24 kB\nPss: 4 kB\nPrivate_Dirty: 2 kB\nAnonymous: 24 kB\n\
+                     2000-3000 rw-s 0000 00:00 5 /memfd:private-data (deleted)\nRss: 8 kB\nPss: 4 kB\nPrivate_Dirty: 0 kB\nAnonymous: 0 kB\n";
+        let run = |data: &str| {
+            std::process::Command::new("awk")
+                .arg(MEMORY_AWK)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write;
+                    child.stdin.take().unwrap().write_all(data.as_bytes())?;
+                    child.wait_with_output()
+                })
+                .unwrap()
+        };
+        let out = run(input);
+        assert!(out.status.success());
+        let table = String::from_utf8(out.stdout).unwrap().split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(table.contains("scudo 24 4 2 24") && table.contains("memfd 8 4 0 0"));
+        assert!(table.ends_with("Total 32 8 2 24") && !table.contains("private-data"));
+        assert!(!run("Rss: 8 kB\n").status.success());
+    }
+
     #[test]
     fn pids_are_matched_by_birth_not_thread_count_or_name() {
         let first = stat(143, "sh )", 3, 0, 110, 0, 1);
@@ -844,13 +966,43 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn thread_sample_recognizes_joined_android_top_headers() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let script = thread_script(std::num::NonZeroU32::new(143).unwrap(), 2, 3, false).unwrap();
+        let (_, filter) = script.split_once(" | awk -v pid=\"$p\" '").unwrap();
+        let mut child = Command::new("awk")
+            .args(["-v", "pid=143", filter.split_once('\'').unwrap().0])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let snapshot = "TID   PID[%CPU]S NAME\n99999999 143 22.8 R worker\n";
+        child.stdin.take().unwrap().write_all(snapshot.repeat(2).as_bytes()).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        let output = String::from_utf8(output.stdout).unwrap();
+        let sample = interval_table(&output).unwrap();
+        assert!(sample.contains("UCLAMP(min/max)") && sample.contains("worker") && sample.contains("?/?"));
+        assert_eq!(output.matches("?/?").count(), 1);
+    }
+
+    #[test]
     fn thread_interval_requires_two_samples_and_one_lifetime() {
         let pid = std::num::NonZeroU32::new(143).unwrap();
         let script = thread_script(pid, 2, 3, false).unwrap();
         assert!(script.contains("-m 3 -d 2 -n 2"));
+        assert!(
+            script.contains("tables==2") && script.contains("Cpus_allowed_list:") && script.contains("UCLAMP(min/max)")
+        );
         assert!(script.contains("entry##*) ") && script.contains("start=$(birth)"));
         assert!(!script.contains("simpleperf"));
         let sample = thread_script(pid, 1, 0, true).unwrap();
+        assert!(memory_script(pid).contains("-c /proc/$p/root/dev/udmabuf"));
+        assert!(sample.starts_with(&native_process(pid)));
+        assert!(sample.contains("/runtime/bin/ikernel-gpuhost ] || exit 2"));
+        assert!(sample.contains("/runtime/bin/ikernel ] ||"));
         assert!(sample.contains("-ef ") && sample.contains("umask 077") && sample.contains("trap 'rm"));
         assert!(thread_script(pid, 11, 0, true).is_err());
         assert!(thread_script(pid, 0, 3, false).is_err());

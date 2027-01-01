@@ -172,6 +172,72 @@ int oneios_fairplay_rt_xpc_rpc(void *rt,
 /* Copy a concise summary of VFS/IOKit events from the most recent RPC into `out_buf`. */
 size_t oneios_fairplay_rt_last_trace(void *rt, char *out_buf, size_t out_cap);
 
+/* Back the Unicorn fairplayd VFS (`/var/db/fpsd/SC Info`, `/var/db/fpsd/adi`, etc.)
+ * with a persistent directory on disk. Loads existing files into memory immediately
+ * and flushes subsequent writes/renames/unlinks atomically. Returns 0 on success. */
+int oneios_fairplay_rt_set_vfs_dir(void *rt,
+                                   const char *dir_path,
+                                   char *err_buf,
+                                   size_t err_cap);
+
+/* Seed a file into the Unicorn fairplayd VFS (e.g. `/var/db/fpsd/SC Info/SC Info.sidb`)
+ * and persist it to the configured VFS directory when set. Returns 0 on success. */
+int oneios_fairplay_rt_seed_vfs_file(void *rt,
+                                     const char *guest_path,
+                                     const uint8_t *data,
+                                     size_t len,
+                                     char *err_buf,
+                                     size_t err_cap);
+
+/* Return the number of files currently loaded in the Unicorn fairplayd VFS. */
+size_t oneios_fairplay_rt_vfs_file_count(void *rt);
+
+/* Override the 6-byte IOMACAddress returned to Unicorn fairplayd (e.g. from an
+ * imported IPATFPA1 .fpauth hardware binding) so SC Info.sidb binds cleanly. */
+int oneios_fairplay_rt_set_mac(void *rt, const uint8_t mac_6[6]);
+
+/* Load and boot the paired macOS 27.0.1 (26A434) `adid` daemon inside the same
+ * FairPlayRuntime, sharing FairPlayIOKit, host UUID, MAC, and persistent VFS.
+ * Outbound `com.apple.adid` XPC sync calls from fairplayd then route in-process. */
+int oneios_fairplay_rt_load_adid(void *rt,
+                                 const uint8_t *adid_image,
+                                 size_t adid_len,
+                                 char *err_buf,
+                                 size_t err_cap);
+
+/* Load and boot the paired macOS 27.0.1 (26A434) `lskdd` daemon inside the same
+ * FairPlayRuntime for `com.apple.lskdd.xpc` FairPlay Streaming key delivery. */
+int oneios_fairplay_rt_load_lskdd(void *rt,
+                                  const uint8_t *lskdd_image,
+                                  size_t lskdd_len,
+                                  char *err_buf,
+                                  size_t err_cap);
+
+/* Dispatch a serialized "FPME" Mach MIG envelope to the resident `lskdd`
+ * `com.apple.lskdd` CFMachPort handler and return an "FPME" reply envelope. */
+int oneios_fairplay_rt_lskd_mach_rpc_envelope(void *rt,
+                                              const uint8_t *env,
+                                              size_t env_len,
+                                              size_t receive_cap,
+                                              uint8_t **out_env,
+                                              size_t *out_len,
+                                              char *err_buf,
+                                              size_t err_cap);
+
+/* Dispatch a serialized "FPXE" XPC dictionary envelope to the resident `lskdd`
+ * `com.apple.lskdd.xpc` listener/peer handler and return an "FPXE" reply envelope. */
+int oneios_fairplay_rt_lskd_xpc_rpc(void *rt,
+                                    const uint8_t *env,
+                                    size_t env_len,
+                                    uint8_t **out_env,
+                                    size_t *out_env_len,
+                                    char *err_buf,
+                                    size_t err_cap);
+
+/* Return 1 if paired macOS `adid` / `lskdd` is loaded and ready, 0 otherwise. */
+int oneios_fairplay_rt_has_adid(void *rt);
+int oneios_fairplay_rt_has_lskdd(void *rt);
+
 /* Forward an IOKit struct-method call (e.g. selector 26 with optional indirect buffer)
  * to the emulated FairPlayIOKit kext. Allocates `*out_buf` and optionally `*out_indirect`;
  * free non-NULL outputs with `oneios_nac_arm64_free_buf`. */

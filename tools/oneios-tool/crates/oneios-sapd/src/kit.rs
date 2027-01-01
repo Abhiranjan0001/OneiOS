@@ -40,8 +40,8 @@ use anyhow::{anyhow, bail, Context, Result};
 
 use crate::{
     fairplay_fetch, nac_fetch, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256, APPLEID_DYLIB, APPLE_ACCOUNT_REL,
-    ASSET_NAMES, FAIRPLAYD_REL, FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR,
-    SAPD_DAEMON, STORE_DYLIB,
+    ASSET_NAMES, FAIRPLAYD_REL, FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_DYLIB, MESCAL_DYLIB, MUSICBRIDGE_DYLIB,
+    SAPD_ASSETS_DIR, SAPD_DAEMON, STORE_DYLIB,
 };
 
 /// The repository the kit is published on.
@@ -136,6 +136,7 @@ pub fn kit_members() -> Vec<Member> {
     for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
         members.push(Member { path: dylib, required: true, executable: true });
     }
+    members.push(Member { path: MUSICBRIDGE_DYLIB, required: false, executable: true });
     members.push(Member { path: SERVICE_MANAGER, required: true, executable: true });
     members.push(Member { path: SERVICE_OSLOG, required: false, executable: true });
     // The on-device Anisette/ADI + fpdec provider and the offline FairPlay daemon are mandatory in every new kit.

@@ -1304,6 +1304,9 @@ fn run_children(
             let mut gpu_env = gpu_host_env_for_settings(&gpu_base, &config.runtime, gpu_driver.is_some(), s, &|d| {
                 std::path::Path::new(d).is_dir()
             });
+            // Reclaim idle graphics resources on pressure as soon as the session
+            // enters the same return reserve that iKernel reports to applications.
+            set_env_var(&mut gpu_env, "ONEIOS_RETURN_RESERVE_BYTES", &config.ram_session_reserve.to_string());
             if config.require_metal {
                 set_env_var(&mut gpu_env, "ONEIOS_REQUIRE_METAL", "1");
             }
@@ -1318,6 +1321,10 @@ fn run_children(
             }
             queue_display_env(&mut gpu_env, s);
             let has_kgsl = Path::new("/dev/kgsl-3d0").exists();
+            // A larger virtual aperture only. Keep the legacy layout for other drivers and
+            // hardware. The GPU host separately admits extra grants against actual headroom.
+            let wide = s.gpu_wide_region && bridge.is_s24_ultra() && gpu_driver.is_some() && has_kgsl;
+            set_env_var(&mut gpu_env, "ONEIOS_GPU_WIDE_REGION", if wide { "1" } else { "0" });
             let addfb2_modifiers = display::drm_addfb2_modifiers_supported();
             apply_scanout_ubwc_env(
                 &mut gpu_env,

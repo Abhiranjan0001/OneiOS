@@ -1226,6 +1226,7 @@ pub const KEYS: &[Key] = &[
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),
     flag("ikernel-gpu-deadline-submit"),
     flag("ikernel-gpu-trace-draws"),
+    flag("ikernel-gpu-wide-region"),
     flag("ikernel-native-adreno"),
     key("ikernel-native-adreno-apps", Kind::List { items: &NATIVE_ADRENO_APPS, unique: true, trim: false }),
     flag("ikernel-native-adreno-compositor"),

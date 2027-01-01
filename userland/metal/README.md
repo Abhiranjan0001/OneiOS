@@ -1,44 +1,55 @@
-# Metal guest build
+# Build a hosted Metal guest bundle
 
-The OneiOS-owned Metal orchestration is in `oneios-tool build guest metal`. The default hosted Metal
-runtime for `xnuhost` is **`UniXNU/NativeMetal`** (`NativeAdrenoMetalV2`, `--metal-runtime nativemetal`):
-direct `AIR -> NIR -> IR3` + Adreno 740/750 PM4 over `xnuhost`'s `0x4149` virtio-gpu/`drm2kgsl`
-transport, with zero `metal2vulkan`, Turnip/Vulkan, or `libLLVM` linkage (see
-[nativemetal/README.md](nativemetal/README.md)).
+<a id="metal-guest-build"></a>
 
-`metal2vulkan-rt` + Mesa Turnip remains available as an explicit fallback (`--metal-rt` or
-`--metal-runtime rt`), and legacy `624bab3` remains available only through `--no-metal-rt` /
-`--metal-runtime 624bab3` (never selected silently).
+With [the guest toolchain](../../docs/build/guest.md) and [pinned sources](../../docs/references.md)
+ready, run `oneios-tool build guest metal --build 24B156` from the repository root.
+This produces a local bundle and boot add-on. Native iKernel has a
+[separate GPU build](../../docs/build/ikernel.md).
 
-```sh
-oneios-tool build guest metal                         # default: UniXNU/NativeMetal (stage, Mesa IR3 + Rust FFI, bundle, checks, addon)
-oneios-tool build guest nativemetal test              # host Rust workspace + VirtGpuChannel A750 unit tests
-oneios-tool build guest metal --metal-rt              # fallback: metal2vulkan-rt + Turnip
-oneios-tool build guest metal --component stage
-oneios-tool build guest metal --component turnip,plugin
-oneios-tool build guest metal --component finish,addon
-oneios-tool build guest metal-rt check                # host m2v-rt-check + abi_smoke
-oneios-tool build guest metal-rt test                 # explicit RT unit tests
-oneios-tool build guest metal-rt ios --out OUT.a      # arm64e static bridge
-```
+| Hosted backend | Selection after `oneios-tool build guest metal` |
+| --- | --- |
+| [UniXNU/NativeMetal](nativemetal/README.md), default | `--metal-runtime nativemetal` or omit |
+| [Metal2Vulkan RT](rt/README.md) and Turnip | `--metal-rt` or `--metal-runtime rt` |
+| Legacy 624bab3 | Explicit `--no-metal-rt` or `--metal-runtime 624bab3` |
 
-`--build 24A446|24B156`, `--out DIR`, `--work DIR`, and `--external DIR` select the target and paths.
-`JOBS=N` or top-level `--jobs N` bounds the work. On the default `nativemetal` path, Mesa's static
-NIR/IR3 compiler archives (`external/mesa-unixnu`) and `native-metal-v2-ffi` compile independently and
-split the same budget; on `--metal-rt`, Turnip and the RT iOS bridge split it. A normal component build
-does **not** run test suites.
+Match guest stubs to `--build` and the [target hooks](hooks/). This checkout
+has `24A446`, `24B156` (default) and `24C69` (Gunyah). The CLI also accepts
+Duo (`24B91034`), but both hosted builders reject staging without its
+`iPhone19,4-24B91034.json`. `--out`, `--work` and `--external` select
+directories. Keep edits out of staging trees. Changes to pinned source or patches
+can reset them.
 
-The staged source keeps patch-list checksums and resets a work tree when a patch or its list changes.
-The finish step verifies the bundle Mach-O(s) against the guest stubs (SDK stubs only when guest stubs are
-unavailable), verifies zero Vulkan/Turnip/metal2vulkan/LLVM linkage on `nativemetal`, writes
-`NativeAdrenoMetal.build.json` and `NativeAdrenoMetal.runtime`, and creates the NGPUADD2 addon with
-CDHashes. Target/runtime marker mismatches are errors.
+**Compatibility launchers.** [The older bundle launcher](build.sh)
+defaults to 24A446 and legacy `624bab3`. Even `METAL_RUNTIME=rt` omits
+`--metal-rt`, allowing the CLI to choose NativeMetal. Use the explicit
+guest command above and verify `NativeAdrenoMetal.runtime`. The [RT launcher](rt/build.sh)
+forwards only standalone `metal-rt` actions.
 
-`build guest all` uses this default path and also requires camera, the complete sapd kit, and the local
-FairPlay/CoreFP materials unless `--no-camera`, `--no-sapd`, or `--no-fairplay` is explicit. Kernel and
-image FairPlay wiring remain in their own build commands. `oneios-tool release` continues to control
-publication policy; this module never publishes a legacy addon.
+## Components and checks
 
-The old `userland/metal/build.sh` and `userland/metal/rt/build.sh` entry points are compatibility
-launchers only; they contain no build orchestration. See `nativemetal/README.md` for `UniXNU/NativeMetal`
-details and `rt/README.md` for the `metal2vulkan-rt` fallback.
+Use `--component stage`, `--component turnip,plugin` or `--component finish,addon`
+for selected stages with prerequisites available. For [NativeMetal](../../tools/oneios-tool/crates/oneios-tool/src/build_nativemetal.rs)
+`turnip` builds static Mesa compiler archives. `plugin` also builds those
+archives and links the Rust FFI. No Vulkan driver is bundled on this path.
+`JOBS=N` bounds standalone work. `build all --jobs N` sets the full-build
+budget. NativeMetal shares it between Mesa and Rust, RT between Turnip
+and the bridge.
+
+Check `NativeAdrenoMetal.build.json`, `NativeAdrenoMetal.runtime`, the signed
+bundle and NGPUADD2 with CDHashes. Finish checks Mach-O bindings against
+guest stubs, falling back to SDK stubs when unavailable. Target and runtime
+markers must agree. Run tests separately.
+
+| Task | Command after `oneios-tool build guest` |
+| --- | --- |
+| NativeMetal workspace and A750 transport | `nativemetal test` |
+| Build RT host tools and ABI smoke binary | `metal-rt check` |
+| Run RT tests or build arm64e archive | `metal-rt test` or `metal-rt ios --out OUT.a` |
+
+`build guest all` also builds camera, compatibility shims, SAPD and Anisette
+and checks local FairPlay/CoreFP materials. [Guest options](../../docs/build/options.md#check-outputs)
+are interdependent. A fresh compatibility payload needs both daemons, even
+when `--no-fairplay` skips the material check.
+Kernel and image wiring are separate. Follow
+[release policy](../../CLAUDE.md#runtime-and-kernel-changes) before any downgrade.

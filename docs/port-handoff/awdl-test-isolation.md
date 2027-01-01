@@ -1,34 +1,20 @@
-# Native AWDL and baseband test isolation
+# AWDL and baseband test isolation
 
-The `SIOCGIFCONF` short-buffer test compares several encodings of the
-same synthetic interfaces. During a parallel run, another test could bind
-or close a mock baseband socket. The encoder then inserted or removed the
-36-byte `pdp_ip0` link record ahead of `awdl0`, moving every subsequent
-record boundary. The failures concerned the test fixture. They do not
-establish an AirDrop failure on a phone.
+Concurrent mock baseband activity could add or remove a 36-byte `pdp_ip0` record
+before `awdl0`, shifting every boundary in the `SIOCGIFCONF` short-buffer test.
+[PR #315](https://github.com/akshaynexus/OneiOS/pull/315) isolated the fixture.
+Routing and interface-list tests now supply the same probe for absent,
+unaddressed and addressed cellular links. Live calls still check the actual
+socket unless an address exists. Tests sharing a process-wide socket or client
+hold the baseband lock and clear overrides on exit.
 
-[PR #315](https://github.com/akshaynexus/OneiOS/pull/315) isolated the
-`SIOCGIFCONF` fixture. The routing tests now use the same explicit probe.
-Both live interface-list syscalls still query the real socket. Tests cover
-absent, unaddressed and addressed cellular links in both list formats.
-An assigned cellular address still skips the socket check. Baseband tests
-that change the process socket now share the existing baseband lock and
-clear the override on exit. The IP appender test also uses that lock
-while it holds a process-wide client.
-
-## Verification
-
-Run from `runtime/ikernel`.
+From the repository root, with Cargo dependencies cached, run the mixed group.
 
 ```sh
-cargo test --locked --offline --bin ikernel -- --test-threads=8 baseband::tests:: bsd_fs::tests:: bsd_if::tests::
-cargo test --locked --offline --workspace --no-fail-fast -- --test-threads=8
-cargo check --locked --offline --target aarch64-linux-android
+bash runtime/ikernel/test-host.sh --offline --bin ikernel -- --test-threads=8 baseband::tests:: bsd_fs::tests:: bsd_if::tests::
 ```
 
-On December 15, 2026, the mixed group failed 8 of 64 runs before the fix.
-All 256 runs passed afterward, with 39 tests per run. After integration
-with #315, all 64 mixed runs passed with 40 tests per run. Twelve full
-eight-thread unit runs passed with 359 tests each and four ignored.
-All six integration tests passed.
-The Android arm64 check passed. No phone boot was performed.
+[December 15, 2026 host results](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/awdl-test-isolation.md) went from 8 failures in 64 runs
+to 256 clean runs, then 64 after integration. Twelve full parallel runs, six
+integration tests and Android ARM64 compilation passed. These results cover
+the test fixture. They establish no phone AirDrop result.

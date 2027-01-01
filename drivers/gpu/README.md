@@ -1,5 +1,7 @@
-# GPU
+# Hosted graphics
 
-Not owned by the bridges agent. The kernel side is UniXNU-droidvm's virtio-gpu 3D transport and NativeAdreno's user
-client (unchanged); the host side is the 3D half of booter's `runtime/xnuhost/src/virtio_gpu.rs` with virglrenderer's
-`drm2kgsl` on `/dev/kgsl-3d0` (`docs/references.md` section 1, `docs/hardware.md` section 2).
+[Hosted XNU](../../docs/gpu-paths.md#hosted-xnu-graphics) uses the
+[virtio-gpu transport](../../runtime/xnuhost/src/virtio_gpu.rs) and
+[guest GPU archive](../../docs/gpu-kernel.md). Check the installed Metal
+bundle before diagnosing [Adreno or Xclipse](../../docs/gpu.md). Native
+iKernel uses a separate [graphics service](../../runtime/ikernel-gpuhost/PROTOCOL.md).

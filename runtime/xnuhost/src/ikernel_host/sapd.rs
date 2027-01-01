@@ -101,6 +101,8 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     if cache.canonicalize()? != cache || !cache.is_file() {
         return Err(io::Error::other("invalid guest launchd cache path"));
     }
+    let engines_dir = out.join("payload/sapd-home/fp-engines");
+    let corefp_staged = stage_android_apple_music_corefp(&engines_dir);
     let payload = mountpoint(&root)?;
     let mut session = Session(Vec::new());
     session.bind(&out.join("payload"), &payload)?;
@@ -108,7 +110,10 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let has_sapd = out.join("payload/sapd-ios").is_file();
     let has_anisette = out.join("payload/oneios-anisetted").is_file();
     let has_fairplayd = out.join("payload/oneios-fairplayd").is_file();
-    let nac_state = nac_engines_state(&out.join("payload/sapd-home/fp-engines"));
+    let nac_state = nac_engines_state(&engines_dir);
+    if corefp_staged > 0 {
+        logi!("ikernel: sapd: auto-staged {corefp_staged} Android Apple Music CoreFP/LSKD libraries from /data/app");
+    }
     if has_sapd && has_anisette {
         logi!(
             "ikernel: sapd: {}: org.oneios.sapd ({}), com.oneios.anisetted (127.0.0.1:6969), {}and compat shims mounted read-only",
@@ -128,6 +133,61 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
         );
     }
     Ok(Some(session))
+}
+
+/// Auto-discover an installed Android Apple Music app under `/data/app/` and copy its
+/// `arm64` CoreFP/LSKD/ADI/FPDI shared objects into `fp-engines` when not already staged.
+fn stage_android_apple_music_corefp(engines: &Path) -> usize {
+    const LIBS: [&str; 6] =
+        ["libCoreFP.so", "libCoreADI.so", "libFPDIFor3P.so", "libCoreLSKD.so", "libstoreapi.so", "libc++_shared.so"];
+    if LIBS.iter().all(|name| engines.join(name).is_file()) {
+        return 0;
+    }
+    let Some(lib_dir) = find_android_apple_music_lib_dir(Path::new("/data/app")) else {
+        return 0;
+    };
+    if fs::create_dir_all(engines).is_err() {
+        return 0;
+    }
+    let mut copied = 0usize;
+    for name in LIBS {
+        let src = lib_dir.join(name);
+        let dst = engines.join(name);
+        if src.is_file() && !dst.is_file() && fs::copy(&src, &dst).is_ok() {
+            copied += 1;
+        }
+    }
+    copied
+}
+
+fn find_android_apple_music_lib_dir(data_app: &Path) -> Option<PathBuf> {
+    let entries = fs::read_dir(data_app).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name_s = name.to_string_lossy();
+        if name_s.starts_with("com.apple.android.music") {
+            let cand = path.join("lib/arm64");
+            if cand.join("libCoreFP.so").is_file() {
+                return Some(cand);
+            }
+        } else if name_s.starts_with("~~") {
+            if let Ok(sub) = fs::read_dir(&path) {
+                for s in sub.flatten() {
+                    if s.file_name().to_string_lossy().starts_with("com.apple.android.music") {
+                        let cand = s.path().join("lib/arm64");
+                        if cand.join("libCoreFP.so").is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The NAC engine readiness line: the kit fetch now always stages both the x86-64 AOSKit slice and the

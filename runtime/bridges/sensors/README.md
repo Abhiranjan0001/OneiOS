@@ -1,261 +1,150 @@
-# runtime/bridges/sensors: the sensor hub (SSC) over QRTR
+# Sensor hub over QRTR
 
-The Galaxy S24 Ultra's accelerometer, gyroscope, magnetometer, barometer (`pressure`), proximity (`proximity`), and
-**front** ambient light sensor (`STK33F11 Light`) are on Qualcomm's sensor hub (SSC: the ADSP's sensors PD, its
-Sensors Execution Environment "SEE"), not on `/dev/input`. The rear light sensor (`als_rear`, STK6D2x, evdev) gives
-0 lux on the S24 (`docs/TODO.md`). This bridge reads the hub directly, with no Android framework (system_server is gone
-in a session): Linux's own QRTR sockets (`AF_QIPCRTR`), QMI service 400 (the SNS client service), protobuf messages. The
-iOS side: `kernel/patches/oneios-hosted/hid` (the motion devices `oneios-motion=`, plus SPU ALS/proximity/barometer
-wrappers) and `drivers/brightness` (SPU light `oneios-als-spu=1`, opt-in SPU proximity `oneios-prox=1`, opt-in SPU
-barometer `oneios-baro=1`). The switches: `sensors=`, `sensors-hz=`, `sensors-light=` (`docs/switches.md`,
-`docs/booter.md` "Sensors"); `sensors=auto` is the default since 2026-11-25, `sensors=off` opens no socket.
+[Hardware and iOS diagnostics](../../../docs/hardware-input.md#7i-motion-ambient-light-pressure-and-proximity) · [Brightness bridge](../brightness/README.md)
 
-With the corresponding boot argument enabled, xnuhost sends pressure in Pascals and proximity as a near flag
-plus the raw reading over the brightness channel. The hub requests these streams only when a consumer is attached.
+`sensors=auto` reads Qualcomm's Sensors Execution Environment (SEE) on the
+ADSP via Linux `AF_QIPCRTR`, QMI service 400. Each sensor gets a client
+independent of Android's HAL. Closing sockets ends requests (`DEL_CLIENT`),
+including on process death. No Binder, framework process or Android library
+is required. `sensors=off` opens no socket. In hosted XNU, `auto` falls back
+to no motion device and the rear light path if the hub is unavailable.
+`sensors=ssc` identifies a failed explicit request in the log.
 
-**Phone status (S24 Ultra Boot 13, 2026-12-06):** `accel` (`lsm6dsv`), `gyro` (`lsm6dsv`), `mag` (`ak0991x`), and front
-`ambient_light` (`STK33F11 Light`) all open and stream over QRTR service 400 (node 5, port `0x17`) in a live session.
-Barometer (`pressure`), proximity (`proximity`), `pick_rate` (prevents `ak0991x` jumping to 50 Hz when asked for 25 Hz),
-and SEE error-name decoding are host-tested here and await Boot 15 phone verification.
+## Discover sensors on an authorized phone
 
-**iOS (Boot 15e, 2026-12-06):** this bridge, the kernel's motion devices and the light path all ran (about 1120 motion
-frames a minute reached the kernel; CoreBrightness ramped on the light readings), but CoreMotion logged `No accelerometer;
-not detecting orientation!` (no rotation, no CMMotionManager): the guest's tree had no `/product product-id`, so
-MobileGestalt's `MGIsDeviceOfType` answered NO for every product and CoreMotion knew no platform. xnuhost now gives the
-iPhone18,2's id (`product-id=auto`; not booted). The cause, the fix and the proof lines: `docs/hardware.md` 7i, "iOS did
-not use the motion sensors"; `oneios-tool ioslog health`'s `sensors` line says whether iOS uses the sensors.
+1. With root beside One UI, run `oneios-tool phone qrtr --sensors`. This
+   queries the local services, sensor IDs (SUIDs) and attributes without
+   starting streams. Omit `--sensors` for just the services and an
+   accelerometer lookup. `--save FILE` saves results. The tool uses the
+   staged `sensorctl` or temporarily pushes a local binary (`--binary FILE`).
+2. Look for `qrtr: SSC: service 400`, an `accel` SUID and `ok`. A socket
+   error or missing service rules out this route in that context.
+   Discovery also checks `gyro`, `mag`, `ambient_light`, `proximity`,
+   `pressure`, `gravity`, `rotv` and `rgb`.
+3. For an authorized live stream test, run `sensorctl stream --seconds 10 --hz 50`
+   on the phone. [sensorctl](../tools/sensorctl.rs) starts the worker,
+   reports once a second and stops the streams on exit.
 
-Marks: [F] read in a file or a source named here, [I] inference, [U] unknown until the phone runs it.
+## Protocol and lifecycle
+
+- [qrtr.rs](qrtr.rs) sends `NEW_LOOKUP` to the control port and reads
+  `NEW_SERVER` through the empty terminator. [Hub::open](mod.rs) looks up
+  service 400 (default timeout 1.5 s). Temporary sockets discover SUIDs,
+  vendors, names, rates and stream types. Motion uses default SUIDs. For
+  light, select `sensors-light=N` or the first name/vendor without "rear".
+  Each selected stream gets a fresh client. Discovery starts no stream.
+- [sns.rs](sns.rs) wraps [proto2 fields](pb.rs) in QMI (7-byte header and
+  TLVs). The decoder validates the whole report even if the SUID comes last,
+  without allocating field lists per sample. Only selected SUIDs supply
+  samples and physical rates. Errors include the source and receiving client.
+  `sns::c_text` strips hub strings at the first NUL. Older S24 Ultra logs had
+  14 NULs per session and failed tracker redaction as binary.
+- `Hub::start` accepts motion and light. `start_with(Listeners)` adds
+  pressure and proximity. One worker blocks in `poll` on sockets and an
+  eventfd. Accelerometer samples trigger aggregate frames with the latest
+  gyro and compass. Light goes through `Bright::als_feed`. Check
+  `sensors: streaming:` and `sensors: 60 s` for actual rates, drops and
+  paused time. Fully quiet paused minutes can omit the line.
+- `display(false)` stops all streams. Wake replays cached environmental
+  values. `display_with_motion` changes motion demand without replaying
+  those values. Unchanged requests cause no wake. Stopping motion releases
+  ports, cached motion and pending frames. Resuming uses new ports at the
+  existing rates and batch settings. A demand change can retry failed opens.
+  A dead socket (`ENETRESET`) can lose its sensor until rediscovery next
+  session. `close` joins the thread, disables streams and releases sockets.
+
+| Message | IDs |
+|---|---|
+| QMI client request, report, jumbo | `0x20`, `0x21`, `0x22` |
+| SEE SUID and attribute requests/replies | 512/768 and 1/128 |
+| Configure stream, on-change, disable | 513, 514, 10 |
+| Sample, proximity, error | 1025, 769, 130 (including 6 `NOT_AVAILABLE` and 4 `INVALID_STATE`) |
 
 ## Continuous motion rate and guest backpressure
 
-The bridge logs the rate requested after matching the hub's advertised rates, and the
-physical sample rate reported by SSC (when present) beside observed sample counts.
-A physical rate is not the guest delivery rate. The physical-config event is shared
-with SUID discovery but is interpreted only on the streaming sensor socket. See
-[Android's CHRE SEE decoder](https://android.googlesource.com/platform/system/chre/+/d020c8b148343e39140397e5a38e1431307fadd2/platform/slpi/see/see_helper.cc)
-for the physical-rate status behavior.
+Distinguish the requested rate, advertised physical rate and guest deliveries.
+`pick_rate` prefers the first supported rate at or above target within 1.5×,
+then the highest lower rate, then the minimum. It keeps the target if rates
+are unknown. Gyro and acceleration use the effective rate, magnetometer at
+most 25 Hz as its target, pressure 1 Hz. An `ak0991x` can therefore get
+20 Hz for a 25 Hz target instead of jumping to 50 Hz. Physical configuration
+shares a discovery event ID and only counts on streaming sockets.
+See [Android's CHRE decoder](https://android.googlesource.com/platform/system/chre/+/d020c8b148343e39140397e5a38e1431307fadd2/platform/slpi/see/see_helper.cc).
 
-Bridge callers can set `Options::batch_ms` to request motion reports in batches
-of up to 1000 ms. Zero (the default) keeps the original request. Each motion
-stream retries unbatched on refusal or timeout. Samples retain their SSC
-timestamps and follow the same delivery and coalescing paths.
+`Options::batch_ms` defaults to zero and caps at 1,000 ms. Streams retry
+unbatched on refusal or timeout and preserve SSC timestamps. With host
+coalescing, the worker offers the first frame immediately after wake and
+paces later attempts, even on a full guest ring. It replaces pending frames,
+expires them after two periods and clears them on display-off. SSC timestamps
+reject stale accelerometer samples. The host clock controls cadence. This
+limits guest traffic independently of physical wakeups or on-change events.
+See [device settings and evidence](../../../docs/hardware-input.md#motion-cadence).
 
-SSC report, SUID, event and sample parsing walks protobuf fields directly. This avoids constructing
-temporary field lists even for samples that are later coalesced. The decoder still validates the whole
-report before dispatching events, including reports that put the SUID last.
+## Units and frame
 
-With coalescing selected by the host, one latest motion frame is kept for the guest.
-The explicit `motion-coalesce=1` opt-in selects this path on SM-S911B (base S23)
-and SM-S948B (S26 Ultra) only; `motion-coalesce=0` restores legacy delivery.
-The SM-S928B/U default and its independent `s24-motion-coalesce` rollback are unchanged.
-The first frame after display wake is offered without an extra cadence delay; later
-attempts are spaced by the configured `sensors-hz` period, including attempts that
-find a full ring. Superseded samples do not touch the guest. The pending frame
-expires after two periods and is cleared on display-off; SSC event timestamps are
-used to reject older accelerometer observations, not as the host's clock. ALS,
-barometer and proximity callbacks stay event-driven. This changes guest delivery
-pressure, not the hub's actual interrupt/wakeup rate: the existing SSC wake-up
-mode and wire requests are preserved until on-device batching is validated.
+The expected installation is portrait with Y pointing up the panel. Verify
+rotation in an app on other mounts. Hosted axes follow UniXNU-droidvm's
+`DroidVMMotionHid.inc` with OneiOS magnetic units.
 
-## Files
+| Signal | The hub (Android's frame) | The guest's motion device |
+|---|---|---|
+| Acceleration | m/s^2, the reaction to gravity (face up: z = +9.8) | `ABS_X/Y/Z` in 256 per g (face up Z = −256), ±16 g |
+| Angular velocity | rad/s, counter-clockwise positive | `ABS_RX/RY/RZ`: **16 per degree per second**, same sign, ±2000 deg/s |
+| Magnetic field | microtesla | `ABS_HAT0X/HAT0Y/HAT1X`: **16 per microtesla**, same sign, ±2000 uT (only with a magnetometer) |
+| Light | lux, on change | `OB_BRIGHT_ALS` millilux (SPU `IOHIDEvent` illuminance in 16.16 `IOFixed` lux) |
+| Pressure (barometer) | hPa (mbar), streaming (~1 Hz) | `OB_BRIGHT_PRESSURE` Pascals (`pascals(hpa)`), SPU `kIOHIDEventTypeAtmosphericPressure` (31) in kPa 16.16 `IOFixed` |
+| Proximity | `SNS_PROXIMITY_EVENT` (msg 769: `0=FAR, 1=NEAR`, raw) or msg 1025 distance (cm), on change | `OB_BRIGHT_PROXIMITY` (`near` + raw), SPU `kIOHIDEventTypeProximity` mask `0x42` (`LargeBodyContact \| Receiver`) |
 
-| File | What |
-|---|---|
-| `pb.rs` | a protobuf (proto2 wire) coder: varint, zigzag, fixed32/64, float, bytes, nested messages, by field number |
-| `sns.rs` | the SEE client protocol: QMI framing (7-byte header, TLVs), `SNS_CLIENT_REQ` (0x20), reports (0x21, jumbo 0x22); SUID lookup (512/768), attributes (1/128), stream config (513), on-change (514), disable (10), samples (1025), proximity events (`SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT`, 769), errors (130, `error_name`), and `pick_rate` |
-| `qrtr.rs` | Linux's QRTR datagram socket: the name server's lookup (`NEW_LOOKUP` to the control port, `NEW_SERVER` answers, an empty one at the end), `sendto`/`recvfrom`, `poll` |
-| `mod.rs` | the hub: [`Hub::open`] (service 400, SUID + attributes for accel, gyro, mag, front light, pressure, proximity), [`Hub::start`] / [`Hub::start_with`] (`Listeners` with barometer & proximity callbacks), [`display`] (pause while iOS's display is off, re-send cached light/barometer/proximity on wake), the 60 s line; guest unit conversions (`pascals`, `kpa_fixed16`, `proximity_near_from_distance`) |
-| `tests.rs` | Host tests for display demand, worker transitions, sensor decoding and guest delivery |
-| `../tools/sensorctl.rs` | `sensorctl qrtr [--sensors]` (read only, probes 9 types including `rgb`) and `sensorctl stream [--seconds N] [--hz N]` (streams motion, light, barometer, and proximity) |
+For distance events, near means below half the advertised maximum, or below
+1 cm without a usable range.
+
+## Raw motion for native adapters
+
+`Hub::start_with_raw_motion` offers each valid physical sample once to a
+nonblocking callback, without stale cross-channel values or fusion. Portrait
+axes point right, up and out. Units are signed g (face up Z ≈ −1), rad/s
+and µT. SSC ticks, host monotonic nanoseconds and unknown time have distinct
+tags. Never relabel ticks as host time without verified conversion.
+
+[MotionSource](motion_source.rs) opens only the three motion sensors and
+honors the switch and rate. One worker owns the hub per process. The adapter
+owns activation (`set_active`), delivery, fusion and fallback, independent
+of hosted display events. Dropping the source disconnects the queue and
+joins the worker.
+
+[MotionHandoff](motion_handoff.rs) starts paused and keeps at most one
+unread sample per channel. A busy drain drops the incoming reading. Both
+drops and replacements count as missed. Drain with `take_latest`, then send
+outside the lock. Pause discards pending and in-flight samples across resume.
+Disconnect is permanent. Serialize transport sends with both transitions
+and discard undelivered batches already taken from the queue.
+
+## If QRTR is unavailable
+
+An Android sensors HAL backend remains a proposal. It would require
+AIDL `android.hardware.sensors.ISensors/default` or HIDL 2.1, handles from
+`getSensorsList` (1 accelerometer, 4 gyro, 2 magnetic, 5 light), and
+`initialize(eventQueue, wakeLockQueue, callback)`. Both FMQs need shared
+memory, read/write counters and an EventFlag futex. After `batch` and
+`activate`, block on the event flag, consume timestamped events (type,
+handle, 16 floats) and acknowledge wakeups. Deactivate and release queues
+on stop. Verify that One UI sensorservice reinitializes the single-client
+HAL on return. [Design notes](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/runtime/bridges/sensors/README.md#L90-L111).
+
+## Host tests and provenance
+
+```sh
+cd runtime
+cargo test --locked -p onebridges --lib -- sensors:: brightness::tests::external_light
+cargo test -p xnuhost motion
+```
+
+Local datagram pairs and eventfd exercise subscriptions, orientation, late
+packets, calibration, cadence and raw lifecycle. The [phone stand-in](../../../tools/oneios-tool/tests/phone/qrtr.sh)
+checks the CLI. Neither validates live QRTR for the raw adapter.
 
 Ported from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) 23019ab4 `phone/sensors/`
 (MIT, Copyright (c) 2026 dipa-studio): `sns.c`, `pb.c` and `phone/wifi/qmi.c` (message build and parse: `sns.rs`,
 `pb.rs`), `sensor.c` (the lookup, attribute and stream sequence, the data types `accel`, `gyro`, `mag`, `ambient_light`:
 `mod.rs`), and the byte vectors of `test_sensd.c` (`tests.rs`). redfin's own QRTR device for XNU (`rqrtr.c`) is not
 needed: Linux has `AF_QIPCRTR`.
-
-## The route, and why
-
-| Route | Verdict |
-|---|---|
-| **QRTR from xnuhost (this bridge)** | **Chosen.** One UI's own sensors HAL reaches the hub the same way; QRTR is in One UI's kernel (the Wi-Fi firmware's WLFW and the modem services use it [F `docs/hardware.md` 3]). Each sensor is one QMI client of ours (its own socket, as redfin's sensd and the HAL); the hub serves every client, so One UI's HAL clients are not touched [I]. Our requests end when our sockets close (the kernel tells the hub `DEL_CLIENT`), so a killed xnuhost leaves nothing streaming and the way back changes nothing. No Android library, no binder, no process outside xnuhost's namespace and cgroup |
-| The Android sensors HAL (AIDL `android.hardware.sensors.ISensors/default`, or HIDL 2.x) | The fallback, **not built** (below) |
-| Samsung's `/dev/input` sensor nodes | Not there for these: only the rear light sensor is on evdev [F `docs/hardware.md` 7a] |
-
-[U] whether a root process (KernelSU's domain) may open `AF_QIPCRTR` under One UI's SELinux, whether One UI's kernel
-lists service 400 to it, and the S24's SEE data type names and light sensors (Samsung may name its own). `oneios-tool
-phone qrtr --sensors` answers all three in one command, beside One UI, read only.
-
-### If QRTR is closed on One UI: the sensors HAL (outline, not built)
-
-`sensors=auto` then logs `sensors: off: source old (sensors=auto): ...` and boots as before (no motion device, the rear
-light sensor). The way to the same samples would be the vendor's sensors HAL through our binder layer
-(`runtime/bridges/hal`, already a client of AIDL and HIDL HALs for the vibrator, thermal and Bluetooth):
-
-1. `servicemanager`'s `android.hardware.sensors.ISensors/default` (AIDL; HIDL `android.hardware.sensors@2.1::ISensors`
-   on older vendors), `getSensorsList()` for the handles of `TYPE_ACCELEROMETER` (1), `TYPE_GYROSCOPE` (4),
-   `TYPE_MAGNETIC_FIELD` (2) and `TYPE_LIGHT` (5) (Samsung lists its front light sensor there).
-2. `initialize(eventQueue, wakeLockQueue, callback)`: two FMQs (AIDL `MQDescriptor`: an ashmem or memfd region, a read
-   and a write counter, and an `EventFlag` futex word for the "events written" bit), and an `ISensorsCallback` binder
-   object of ours.
-3. `batch(handle, samplingPeriodNs, 0)` and `activate(handle, true)` per sensor; then a thread that waits on the
-   EventFlag futex (a blocking wait, no polling), reads `Event` records (type, handle, timestamp, 16 floats) from the
-   queue and acknowledges wake-up events on the wake lock queue.
-4. The HAL serves one client: system_server's sensorservice is stopped in a session, and at the return One UI's
-   sensorservice calls `initialize` again, which resets the HAL's queues to its own [I, to test]. So `activate(false)`
-   for each sensor and the queues dropped at the stop, and the return's restart of the framework is the restore.
-
-Its cost is the FMQ and `EventFlag` code (`runtime/bridges/hal` has neither yet) and the `ISensorsCallback` service;
-`sensors=hal` would be its switch. Not started until `phone qrtr` shows the QRTR route closed.
-
-## What it does
-
-`Hub::open` (xnuhost's boot, before the devices are counted; `docs/booter.md` "Sensors"):
-
-1. A lookup of service 400 at the local node's name server (1.5 s at most). None: `Err`, and `sensors=auto` takes the
-   old path.
-2. Per data type, a temporary discovery socket: a SUID lookup (`default_only` for the motion sensors; every SUID of `ambient_light`), then
-   the attributes of each (name, vendor, stream type, rates). The light used is `sensors-light=N`, else the first whose
-   name and vendor do not say "rear" (the S24's rear sensor is not on the hub [F 7a], so this is a guard). Each found
-   sensor is logged.
-3. Close the discovery socket and open a fresh client for the selected SUID. Nothing streams yet.
-
-`Hub::start` (with the bridges): the accelerometer and gyroscope at `sensors-hz` (default 50; 25 from the Xiaomi Mi A3's host
-table row since 2026-12-01, `docs/hardware.md` 7i: each frame is three HID reports backboardd takes), the magnetometer at
-min(hz, 25), the light on change; one thread blocks in `poll()` on the sockets and an eventfd. Each accelerometer sample
-makes one motion frame for the guest (with the last gyroscope and magnetometer values); each light reading goes to the
-brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 1 lux, or 2 s, then `OB_BRIGHT_ALS`).
-Samples and physical-rate reports are accepted only from the stream's selected SUID. An SSC error from a different
-SUID is reported with its source and the receiving client instead of being attributed to the selected sensor.
-
-- **Display off** stops every stream on the hub. On wake the worker resubscribes to the requested sensors and
-  immediately replays cached light, pressure and proximity readings.
-- **Close:** at xnuhost's stop every stream is disabled and the sockets closed (a SIGKILL closes them too).
-- **A failed socket** (the hub's restart, `ENETRESET`): that sensor streams no more, one error line. [I] An ADSP restart
-  during a session is rare; the next session finds it again.
-
-At the default interactive rates the hub requests 50 accelerometer, 50 gyroscope and up to 25 magnetometer samples
-per second. SSC can report a higher physical rate or batch several samples together. With the display off, the
-worker waits for its eventfd and the existing one-minute statistics deadline.
-
-### Always-on display
-
-The iKernel host uses `display_with_motion(true, demand)` while the always-on display is visible.
-The existing worker keeps light, barometer and proximity subscriptions running. It requests only
-the motion inputs needed by iOS. Orientation uses the accelerometer. A gyroscope or magnetometer
-request also keeps the accelerometer as the clock for aggregate motion frames. Magnetometer calibration
-follows the magnetometer. With no motion request the worker stops all four motion subscriptions.
-
-The worker receives changes through its eventfd. Equivalent requests cause no wake or new SSC request.
-Each stopped channel releases its QRTR port, cached readings and any pending aggregate frame. A resumed
-channel uses a fresh port and its existing rate and batch settings. If opening that port fails,
-the next demand change can retry it. Changing only motion demand does not replay cached
-environmental readings. `display(true)` restores the configured streams for interactive
-use. `display(false)` stops every stream. The native raw-motion owner controls its own activation.
-
-Before this change an S23 Ultra reported 12,748 gyroscope and 3,000 magnetometer samples in a full
-minute of 1 Hz AOD with only orientation requested. On an S24 Ultra the guest stopped DeviceMotion
-before entering 1 Hz AOD for 48 seconds. Both one-minute windows overlapping that interval still
-reported 14,223 gyroscope and 3,000 magnetometer samples.
-The change is host-tested only. On a device, check a full `sensors: 60 s` interval with only orientation
-requested during AOD. Expect accelerometer readings, zero gyroscope and magnetometer samples, and
-working ambient light changes. Check that a new motion request or wake restores the corresponding streams.
-
-### Units and frame
-
-| | The hub (Android's frame) | The guest's motion device |
-|---|---|---|
-| Acceleration | m/s^2, the reaction to gravity (face up: z = +9.8) | `ABS_X/Y/Z`: the gravity vector, **256 per g**, iOS's sign (face up: z = -256); +-16 g |
-| Angular velocity | rad/s, counter-clockwise positive | `ABS_RX/RY/RZ`: **16 per degree per second**, same sign; +-2000 deg/s |
-| Magnetic field | microtesla | `ABS_HAT0X/HAT0Y/HAT1X`: **16 per microtesla**, same sign; +-2000 uT (only with a magnetometer) |
-| Light | lux, on change | `OB_BRIGHT_ALS` millilux (SPU `IOHIDEvent` illuminance in 16.16 `IOFixed` lux) |
-| Pressure (barometer) | hPa (mbar), streaming (~1 Hz) | `OB_BRIGHT_PRESSURE` Pascals (`pascals(hpa)`), SPU `kIOHIDEventTypeAtmosphericPressure` (31) in kPa 16.16 `IOFixed` |
-| Proximity | `SNS_PROXIMITY_EVENT` (msg 769: `0=FAR, 1=NEAR`, raw) or msg 1025 distance (cm), on change | `OB_BRIGHT_PROXIMITY` (`near` + raw), SPU `kIOHIDEventTypeProximity` mask `0x42` (`LargeBodyContact \| Receiver`) |
-
-The phone's frame is iOS's panel frame (both portrait, y up the panel) [I: the S24's sensors are in Android's device
-frame; a rotated install would show as a wrong rotation in an app]. The device's units are UniXNU-droidvm's virtio motion
-device's (`DroidVMMotionHid.inc`: 256 per g, 16 per deg/s); the magnetometer's are ours.
-
-## Lines (cheap, always on)
-
-- `sensors: on: ssc (sensors=auto): service 400 version V at node N port P; accelerometer SUID "name" (vendor), streaming
-  A..B Hz, ...; motion device /arm-io/input-K at 50 Hz, the light for the brightness bridge, on change; oneios-motion=15
-  oneios-als-spu=1`, or `sensors: off: source old (sensors=auto): WHY: no motion device, the rear light sensor as
-  before`, or `sensors: off: sensors=ssc: WHY: ...`.
-- `sensors: motion: the kernel's AppleSPUHIDDevice (com.apple.driver.AppleSPU is not in KERNEL): the accelerometer is
-  the guest's motion device`, or `sensors: motion: not given to the guest: KERNEL has com.apple.driver.AppleSPU, whose
-  AppleSPUHIDDevice would clash with the kernel's (v0.1.29's panic); prelink it again. The light sensor only` (a collection
-  prelinked before 2026-11-25's roots: `docs/hardware.md` 7i, "Motion").
-- `sensors: light N: SUID "name" (vendor) ...: used`: each light sensor the hub has. The hub pads some strings (name,
-  vendor, data type) with NULs C style (`"STK33F11 Light\0"`); `sns::c_text` cuts them at the first NUL. Until 2026-12-12
-  the NULs reached `xnuhost.log` (14 per session on the S24 Ultra), and the tracker's redaction then refused the whole
-  log as binary.
-- `sensors: streaming: accelerometer, gyroscope, magnetometer, light (paused while iOS's display is off)`.
-- `sensors: paused: iOS's display is off, every stream stopped on the hub` / `sensors: resumed: ...`.
-- Every 60 s: `sensors: 60 s: accelerometer N, gyroscope N, magnetometer N samples; N motion frames to the guest, N
-  dropped (the guest had no buffers); light N readings, last N.NNN lux; paused N s` (no line for a minute that was all
-  paused and quiet).
-- `brightness: light sensor on: the sensor hub's ambient_light (SSC, on change; N light sensor(s) there) (the evdev
-  sensor is not opened)`.
-
-## sensorctl (on the phone, root, beside One UI)
-
-```sh
-sensorctl qrtr             # read only: socket(AF_QIPCRTR), the local node, every QRTR service, service 400 and one lookup
-sensorctl qrtr --sensors   # also every SUID of accel, gyro, mag, ambient_light, proximity, pressure, gravity, rotv
-sensorctl stream --seconds 10 --hz 50   # the bridge for 10 s: one line a second, then every stream stopped
-```
-
-`oneios-tool phone qrtr [--sensors] [--binary FILE] [--save FILE]` runs the first two from the Mac (the staged
-runtime's `sensorctl`, or this machine's copy pushed to `/data/local/tmp/oneios-sensorctl` and removed after). A good
-phone prints `qrtr: SSC: service 400 version 1 at node N port 0x.. answers: accel lookup gave 1 SUID(s): sensors=auto
-takes the hub` and `ok`; a closed one `qrtr: socket(AF_QIPCRTR): ...` or `qrtr: SSC: no service 400 ...` and `failed`.
-
-## Tests
-
-```sh
-cd runtime
-cargo test --locked -p onebridges --lib -- sensors:: brightness::tests::external_light
-cargo test -p xnuhost motion            # the guest's motion device: its frames, the drop when the guest is behind
-```
-
-The worker test uses local datagram pairs and the real eventfd to check subscription messages, orientation,
-the gyroscope and compass heartbeat, and uninterrupted light delivery during motion changes. Other tests cover
-discarding pending frames, calibration and late packets, native feed ownership, cadence and the SSC protocol.
-A real hub needs a phone with QRTR. The stand-in phone tests `oneios-tool phone qrtr`
-(`tools/oneios-tool/tests/phone/qrtr.sh`).
-
-### Reuse outside the hosted XNU runtime
-
-`Hub::start_with_raw_motion` is the alternative to the hosted aggregate callback. It starts
-only accel/gyro/magnetometer streams and offers each valid physical report exactly once,
-with no fixed-point encoding or reuse of a stale reading from another channel. The caller
-must provide a nonblocking callback and handle its own rate negotiation and bounded delivery
-queue. `Hub::set_active(false)` stops the streams; the raw path does not forward reports
-while paused. Hosted XNU keeps its current callback and units.
-
-Raw records report portrait axes (x right, y toward the top, z out of the screen), signed g
-(face-up at rest is approximately -1 g), radians per second, or microteslas. A record has no
-fused orientation, rotation quaternion, or gravity-subtracted acceleration. SSC tick counts
-are tagged separately from host monotonic nanoseconds and unknown time. An adapter must
-not emit a host-clock timestamp from SSC ticks unless it has verified a clock conversion.
-
-The native host adapter can use `MotionSource::open` to discover only the three raw motion
-sensors and start the existing SSC worker. It honors the configured motion switch and rate.
-One worker owns the hub in a process. The adapter controls the native feed through
-`MotionSource::set_active` and drains it through `take_latest`. Dropping the source disconnects
-the queue and stops and joins the SSC worker. Hosted display events continue to govern the
-hosted feed. These APIs leave sensor fusion and fallback to the adapter.
-
-`MotionHandoff` is the in-process bounded queue. Its callback never
-waits and retains at most one unread sample per channel. A producer that hits a busy drain
-drops that reading and counts it; replacing an unread sample also counts as missed. Drain
-the three slots, then write to the transport outside the lock. The handoff starts paused.
-On pause, unread samples are discarded and a producer already in flight cannot carry a
-sample through a pause/resume transition. Disconnect clears the queue permanently; create
-a new handoff for a new connection. The transport owns batches already taken from the
-queue and must serialize its own sends with pause/disconnect, discarding any undelivered
-batch. The lifecycle host test starts the real worker with an eventfd and a fake sensor list.
-It covers worker exclusivity, activation, discard on pause, and cleanup. Live QRTR behavior
-of the native source is unverified.

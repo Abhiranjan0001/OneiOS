@@ -1,69 +1,42 @@
-# Boot 42 WebKit shared-memory ownership
+# WebKit shared-memory ownership
 
-S24 Ultra, native iKernel, 24B156, [PR 275](https://github.com/akshaynexus/OneiOS/pull/275).
-The failure was observed on the phone. The change is host-tested and has not been booted.
+On S24 Ultra native 24B156, [Boot 42](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/docs/port-handoff/boot42-webkit.md#evidence-and-scope)
+recorded 376 `VirtualMemory` invalid arguments (4) during Safari playback
+after AirPlay activation, 299 from `SharedMemoryHandle::takeOwnershipOfMemory`
+and 77 from `setOwnershipOfMemory` in 82.675 s. Playback impact is unknown.
+[PR 275](https://github.com/akshaynexus/OneiOS/pull/275) reproduced the lost purgeable flag on the host.
 
-## Evidence and scope
+## Wire and accounting rules
 
-During Safari playback after AirPlay activation, the saved
-`out/session-logs/2026-12-14/boot42/loading/ap.log` recorded 376 WebKit
-`VirtualMemory` failures between guest times 13:45:52.692 and 13:47:15.367.
-All returned `(os/kern) invalid argument (4)`. Of these, 299 came from
-`SharedMemoryHandle::takeOwnershipOfMemory` and 77 from `setOwnershipOfMemory`.
-The log does not establish a connection between these errors and the quality
-of playback or the AirPlay session.
+1. WebCore requests `VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE` (3) with
+   `mach_vm_allocate`. [Native VM](../../runtime/ikernel/src/vm.rs) records
+   purgeable ranges until shared, overwritten, unmapped or invalidated.
+2. `createSendRight` uses `mach_make_memory_entry_64` with
+   `MAP_MEM_VM_SHARE | MAP_MEM_USE_DATA_ADDR` and read or read/write
+   protection (0x500041 or 0x500043). Only a full share preserves
+   protection and validates the generation after copying. Partial views,
+   copies, ordinary anonymous pages and lost cache provenance cannot
+   authorize whole-object charges.
+3. Both WebKit paths call `mach_memory_entry_ownership` with zero ledger
+   flags. [MIG 4902](../../runtime/ikernel/src/mig.rs) takes one port
+   descriptor and two inline integers after NDR. Verify live task or
+   identity token and entitlements for cross-task transfers, network tag
+   and special flags.
+4. [The object lock](../../runtime/ikernel/src/memobj.rs) protects the
+   guest PID, ledger tag and flags. Count the backing size once across
+   views. Linux controls residency. Physical footprint counters and
+   reclamation policy remain separate.
 
-On 24B156, WebCore's `SharedMemory::allocate` calls `mach_vm_allocate` with
-`VM_FLAGS_ANYWHERE | VM_FLAGS_PURGABLE` (3). Its `createSendRight` uses
-`mach_make_memory_entry_64` with `MAP_MEM_VM_SHARE | MAP_MEM_USE_DATA_ADDR`
-and read or read/write protection (0x500041 or 0x500043). Both ownership
-methods call `mach_memory_entry_ownership` with zero ledger flags and a task
-or process identity. The kernel receives MIG 4902, one port descriptor and
-two inline integers after the NDR record.
+## Validation
 
-The native allocator lost the purgeable flag. A later extraction from that
-anonymous range got no eligible ledger object, so the existing MIG check
-returned 4 even for a complete shared object. The host regression reproduced
-that result using the stock allocation and sharing flags before the change.
+`bash runtime/ikernel/test-host.sh ownership -- --test-threads=1` checks
+wire layout, tag, charge, contents, stale tokens, closed entries, range,
+copy and authorization failures. Original full runs passed 299 with
+three ignored in serial and parallel, plus Android target checks.
 
-## Runtime change
-
-The local mapping cache now tracks a purgeable allocation until it is shared,
-overwritten, unmapped or invalidated. A full share preserves its protection
-and validates the allocation generation after copying. Copy requests, partial
-views and ordinary anonymous pages cannot acquire a whole-object charge this
-way. If the bounded cache loses provenance the runtime refuses the transfer.
-
-The MIG handler verifies the live task or identity token and retains the
-existing entitlement checks for transfers to another task, the network tag
-and special ledger flags. A successful transfer updates the single backing
-object's guest PID, ledger tag and flags under the object lock. The existing
-object size records the charged extent once across views. The host still
-controls page residency. This change implements neither physical footprint
-counters nor a page reclamation policy.
-
-## Verification
-
-From `runtime/ikernel`, run
-
-```sh
-export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-cargo test --locked --offline ownership -- --test-threads=1
-cargo test --locked --offline
-cargo test --locked --offline -- --test-threads=1
-cargo check --locked --offline --target aarch64-linux-android
-cargo fmt --all --check
-```
-
-The combined tree passed 299 tests with 3 ignored in both full runs, plus the
-Android target and formatting checks. Tests use synthetic bytes and a real
-shared entry. They verify the wire request, receiving task's charge, retained
-tag and contents, refusal of an unauthorized transfer, stale identity, closed
-entry, partial range, overwritten range, copy and excessive write permission.
-
-Build with `oneios-tool build ikernel rust`. With iOS stopped, stage the
-updated executable in the [installed native runtime](../building.md) and
-keep the previous runtime for rollback. Repeat Safari playback on the same
-route. In a fresh `oneios-tool phone pull-log DIR`, compare the two
-`SharedMemoryHandle` failure counts over the same interval. Verify real
-playback and route stability separately. No guest data migration is needed.
+For a device comparison run `oneios-tool build ikernel rust` and
+[update only iKernel with rollback](../build/v54.md#update-a-stopped-native-v54-root).
+No data migration is needed. Compare both failure counts over equal
+playback intervals on the same route in fresh [guest logs](native-pull-log.md).
+Verify playback and route stability independently. No phone result for
+the fix was recorded.

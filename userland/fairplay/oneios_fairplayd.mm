@@ -1237,17 +1237,56 @@ void handle_status(int fd) {
   reply_json(fd, 200, "OK", d);
 }
 
+void notify_sapd_reload_scinfo(std::vector<uint8_t> fpauth) {
+  int s = socket(AF_INET, SOCK_STREAM, 0);
+  if (s >= 0) {
+    struct timeval tv{};
+    tv.tv_sec = 2;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(8099);
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (connect(s, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0) {
+      char hdr[256];
+      int hn = snprintf(hdr, sizeof(hdr),
+                        "POST /fairplay/reload-scinfo HTTP/1.1\r\n"
+                        "Host: 127.0.0.1:8099\r\n"
+                        "Content-Type: application/octet-stream\r\n"
+                        "Content-Length: %zu\r\n"
+                        "Connection: close\r\n\r\n",
+                        fpauth.size());
+      if (hn > 0) {
+        (void)send(s, hdr, static_cast<size_t>(hn), 0);
+        size_t sent = 0;
+        while (sent < fpauth.size()) {
+          ssize_t w = send(s, fpauth.data() + sent, fpauth.size() - sent, 0);
+          if (w <= 0) break;
+          sent += static_cast<size_t>(w);
+        }
+        char buf[128];
+        (void)recv(s, buf, sizeof(buf), 0);
+      }
+    }
+    close(s);
+  }
+  if (!fpauth.empty()) ipa::secure_zero(fpauth);
+}
+
 void handle_import(int fd, HttpRequest& rq) {
   bool replace = query_param(rq.query, "replace") == "1";
   std::string err;
   bool ok = false;
   const char* kind = "authorization";
   const size_t body_size = rq.body.size();
+  std::vector<uint8_t> fpauth_copy;
   if (body_size == 16) {
     kind = "credential";
     ok = import_credential_bytes(rq.body, &err);
   } else {
     ok = import_authorization_bytes(rq.body, replace, &err);
+    if (ok) fpauth_copy = rq.body;
   }
   ipa::secure_zero(rq.body);
   if (!ok) {
@@ -1255,6 +1294,9 @@ void handle_import(int fd, HttpRequest& rq) {
                                           @"error": [NSString stringWithUTF8String:err.c_str()]});
     logf("IMPORT failed kind=%s bytes=%zu", kind, body_size);
     return;
+  }
+  if (strcmp(kind, "authorization") == 0 && !fpauth_copy.empty()) {
+    std::thread(notify_sapd_reload_scinfo, std::move(fpauth_copy)).detach();
   }
   logf("IMPORT ok kind=%s bytes=%zu", kind, body_size);
   reply_json(fd, 200, "OK", @{@"ok": @YES, @"kind": [NSString stringWithUTF8String:kind]});

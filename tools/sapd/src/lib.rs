@@ -38,6 +38,7 @@
 
 pub mod android_sap;
 pub mod assets;
+pub mod corefp_helper;
 pub mod cpio;
 pub mod engines;
 pub mod fairplay_rt;

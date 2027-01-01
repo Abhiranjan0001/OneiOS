@@ -1,68 +1,79 @@
 # Port OneiOS to a new Android phone
 
-Start with a **hosted session**: iOS runs alongside Android, and you can test boot, graphics and input before changing who owns the phone's display and input. Adding a host-table row is not proof that the phone boots. Takeover and standalone Treble are separate milestones.
+Start with the [device list](../README.md#devices), [fork results](forks.md)
+and [public tracker](https://hackios.appaiproxy.com). Keep the installed engine,
+image, data and explicit settings. A request to boot never authorizes staging,
+restoring, flashing, wiping or changing engines.
 
 ## 1. Record the exact device and collect a baseline
 
-For a phone already running the automatic profile, start with the owner's
-[device test report](../CONTRIBUTING.md#report-a-device-test). Keep acceleration and
-return evidence tied to the same model, codename, firmware, image and runtime version.
-The automatic session requires iKernel and hardware Metal, including on non-Adreno GPUs.
-
-Check the [supported devices](../README.md), [forks](forks.md), and [tracker](https://hackios.appaiproxy.com) before duplicating a port. Record the retail model **and** Android codename, SoC/GPU, Android build, kernel version, amount of RAM and panel modes. Snapdragon and Exynos versions of the same retail phone are different targets. Use an authorized test phone with a known recovery path and backups. The commands below assume Android is running normally, no iOS session is open, and ADB is authorized. The hardware snapshot requires working root on the test phone; it does not obtain it.
-
-From the repository root, build the CLI from the same checkout you plan to test:
+1. Use an authorized rooted phone in Android with iOS stopped, a backup and a
+   known recovery path. Use the [checkout's CLI](building.md#build-from-one-cli).
+2. Run `adb devices -l` and export `ANDROID_SERIAL` for the intended device.
+   [Native commands](../tools/oneios-tool/commands/native.md#phone) also check
+   the model. Use a fresh, private directory under `out/` on the host.
 
 ```sh
-cargo build --release --locked --manifest-path tools/oneios-tool/Cargo.toml
-T=tools/oneios-tool/target/release/oneios-tool
-adb devices -l
 mkdir -p out/port-baseline
-"$T" phone status > out/port-baseline/status.txt
-"$T" phone hw --out out/port-baseline/hw
-"$T" phone cpu > out/port-baseline/cpu.txt
+oneios-tool phone status > out/port-baseline/status.txt
+oneios-tool phone hw --out out/port-baseline/hw
+oneios-tool phone cpu > out/port-baseline/cpu.txt
 ```
 
-If more than one device is connected, set `ANDROID_SERIAL` to the chosen ADB serial or pass `phone -s SERIAL`. Do not include the serial in public reports.
-
-| Evidence | How to use it |
+| Evidence | Check |
 | --- | --- |
-| `phone status` | Record the detected host row, the property that selected it, root and session state. Expect `automatic (untested)` for a new model with a codename, including its inferred `form-factor=`, similar `base=` / `base-by=`, `gpu-probe=`, `udmabuf=`, `ram-mib=`, `isa=`, `panels=`, `backlight=`, `wifi=`, and `touch=` tokens (also emitted as `Host profile: host-info: ...` in `oneios_switch.sh --check` and surfaced under `versions:` in `oneios-tool log summary`). Check the actual session log for hardware Metal and the first flip. |
-| `hw.txt`, `props.txt`, `version.txt`, `cpuregs.txt`, `kernel.config` (when available), `phone cpu` | Establish board, kernel, CPU topology, frequency domains and memory baseline; do not copy another SoC's affinity or performance policy. |
-| `drm.txt`, `treble.txt` | Start with panel modes, named GPU and memory-sharing nodes, and vendor HAL manifests. `drm.txt` checks the named `card0-DSI-1` connector only; blank output is not proof the panel is unsupported. Node presence is not proof of working scanout or buffer sharing. |
-| Input, audio, brightness, battery, thermal and sensors | Confirm the actual input device and axes, brightness range, audio route, sensor names and units. Start with [Treble backend diagnostics](treble.md#inspecting-a-new-treble-phone-read-only) and the [bridge READMEs](../runtime/bridges/README.md). For the staged Qualcomm sensor tool, `"$T" phone qrtr` is an optional lookup, not proof that sensor streams work. |
+| `status.txt` | Host selection, model, codename, SoC, root and session. Separate Snapdragon and Exynos. |
+| `hw.txt`, `props.txt`, `version.txt`, `cpuregs.txt`, `cpu.txt`, `kernel.config` if available | Firmware, board, CPU topology and frequency domains, kernel and memory. |
+| `drm.txt`, `treble.txt` | Panel modes, GPU, sharing nodes and HALs. The DRM file checks only `card0-DSI-1`. A missing entry is inconclusive. |
 
-`phone hw` collects named paths only and refuses to run during a guest session. If it misses a device-specific property, read the **specific** property or known path; do not recursively scan `/sys` or `/proc`. The historical [S25 probe script](../tools/probe/s25-probe.sh) is supplemental for that family, not a generic prerequisite; it can run a GPU check when staged tools are present. The [shell preflight](../scripts/port/verify-host.sh) checks known host tuples. It is not discovery, and it can reject a new phone before its profile is added. Keep the raw snapshot and logs local. Review and redact identifiers, addresses, account data and personal log content; share just the excerpts needed to reproduce the finding.
+[Hardware collection](../tools/oneios-tool/crates/oneios-phone/src/hw.rs)
+reads named paths only. Never walk `/sys` or `/proc` recursively. Check missing
+facts by exact property or path. The [S25 script](../tools/probe/s25-probe.sh)
+can run GPU checks. It is optional and specific to that family.
+
+For `automatic (untested)`, retain iKernel and hardware Metal. Inspect the
+[runtime summary](../runtime/bridges/hw/host_device.rs) for `form-factor`,
+`base`, `base-by`, `gpu-probe`, `udmabuf` and `panel`. Optional tokens include
+RAM, ISA, panels, backlight, Wi-Fi and touch. Use the [device report](../CONTRIBUTING.md#report-a-device-test).
 
 ## 2. Add the smallest device profile
 
-| Change | Where |
-| --- | --- |
-| Host match and tested defaults | [Runtime host table](../runtime/bridges/hw/host_device.rs) and its [CLI mirror](../tools/oneios-tool/crates/oneios-phone/src/host.rs). Use the same stable device slug and settings in both. Add a positive case for the measured model and negative cases for siblings, the other SoC variant, and an unrelated phone on the same platform. |
-| Device facts and testing status | `profiles/host-<device>-<soc>.toml` is a **record**, not the runtime's source of defaults. Add a `docs/<device>.md` record with measured facts, inferences and unknowns marked separately. [S25's record](s25.md) shows the format. |
-| App and package discoverability | [Manifest generator](../tools/oneios-tool/crates/oneios-phone/src/devices.rs) and the generated [devices.json](../devices.json). Check the offered iOS build IDs and tested/experimental state. Do not copy another model's build list or claim that a guest version works from a host test. If the app needs changes beyond the manifest, handle that in OneOS and link the companion PR. |
-| Preflight and fixtures | Update the [shell gate](../scripts/port/verify-host.sh) and its [stand-in tests](../scripts/port/test-verify-host.sh) if adding the tuple to its supported cases. The runtime/CLI match and shell preflight are separate checks. |
-
-Read the [matcher](../runtime/bridges/hw/host_device.rs) before adding selectors. Model detection uses prefixes and can also match by codename. Only incomplete identities reach the SoC, platform or device tree fallbacks. Enforce any required combination of fields explicitly in the runtime and CLI. Cover positive and negative matches with regression tests. Check explicit session settings when debugging unexpected selections.
-
-Keep the initial row hosted-only (`takeover: false`). Start with existing options and measured values, not performance settings borrowed from a different phone. A panel fallback is a physical mode (`WIDTHxHEIGHT@HZ`), not an FPS result. `corner-radius` takes guest **points**, not physical pixels: for a same-size 3× guest, a measured 101 px corresponds to about 34 points. Keep the original pixel value in the hardware record. Do not change defaults for another device to make yours boot.
-
-Regenerate the manifest rather than hand-editing it:
-
-```sh
-cargo run --release --locked --manifest-path tools/oneios-tool/Cargo.toml -- devices --json > devices.json
-```
+1. Match the stable name and settings in the [runtime table](../runtime/bridges/hw/host_device.rs)
+   and [CLI mirror](../tools/oneios-tool/crates/oneios-phone/src/host.rs).
+   Model prefixes or codenames can match independently. Enforce required combinations
+   explicitly. Only incomplete identities fall through to SoC, platform or device tree.
+2. Test the exact device, sibling models, alternate SoCs and unrelated phones on
+   the same platform. Update the optional [shell gate](../scripts/port/verify-host.sh)
+   and fixtures for supported tuples. The gate rejects unknown devices.
+3. Record measurements, inferences and gaps in `profiles/host-<device>-<soc>.toml`
+   and a [device page](s25.md). TOML records do not set runtime defaults.
+   Mark untested takeover `false`. A panel fallback specifies a physical mode.
+   `corner-radius` uses guest points (101 px at 3× rounds to 34 points).
+4. Check the [manifest generator](../tools/oneios-tool/crates/oneios-phone/src/devices.rs)
+   for build choices and status. Rebuild the CLI from this checkout and run
+   `oneios-tool devices --json > out/devices.json`. Review the output before
+   replacing [devices.json](../devices.json). Review app changes separately.
 
 ## 3. Bring up one layer at a time
 
-1. **Hosted baseline.** Use an image for the exact guest build you are testing and its matching runtime/kernel; follow [Building OneiOS](building.md). Use a supported software/2D path first (`gpu=2d` where that guest build supports it). Prove guest boot, first frame, visible Home Screen, touch and a clean return before adding higher refresh, exclusive input or acceleration. Do not infer that a black screen is a GPU bug until the boot markers show how far the guest got.
-2. **Existing backends before new drivers.** Review the [hardware](hardware.md) and [Treble](treble.md) docs. Use an existing Samsung or Treble backend for each subsystem when it works; if hardware differs, change the relevant bridge under `runtime/bridges/` and add a stand-in fixture. Validate both failure and fallback. Check input coordinates in portrait and landscape independently of panel dimensions. Identify the case/battery/SoC sensors and keep their measurements separate; preserve thermal and recovery safeguards.
-3. **Acceleration and display.** Follow the [GPU pipeline guide](gpu.md). Separate guest rendering, host GPU submission and sync, and the final display present. `gpu=auto` can fall back to 2D; `/dev/kgsl-3d0` or a render node does not prove 3D. Record the actual backend, buffer path and successful present/frame counters, not just a 120 Hz panel mode. Compare a fixed workload at the same resolution, refresh, brightness and starting temperature. Keep device-specific changes scoped and separately reviewable.
-4. **Takeover is a separate change.** Only consider it after hosted is stable. Test display ownership, input and the recovery chord, USB/ADB through switch and return, brightness/thermal restoration, and home/lock/wake behavior on real hardware. Do not advertise takeover, always-on display, or double-tap wake from a capability probe alone.
+1. On a prepared, supported hosted setup, establish first frame, Home Screen,
+   touch and return before tuning refresh or acceleration. Use 2D only where
+   supported and already selected or explicitly requested. For native profiles
+   follow [native validation](building.md#native-phone-validation).
+2. Reuse [Samsung and Treble bridges](hardware.md). Check input axes in both
+   orientations, audio, brightness and case, cell and SoC readings separately.
+   Test failure and fallback with fixtures. `phone qrtr` can check service discovery
+   when installed. A lookup alone cannot confirm sensor streams.
+3. Identify [render, synchronization and presentation](gpu.md) separately.
+   Compare actual presents at equal resolution, refresh, brightness, workload
+   and initial temperature. `gpu=auto` can fall back to 2D.
+4. Validate takeover separately. Check display ownership, input, lock and wake,
+   USB/ADB and restoration of brightness and thermal policy. Preserve the
+   [return safeguards](../CLAUDE.md#protect-the-return-to-one-ui) and all other device defaults.
 
 ## 4. Test and submit evidence
 
-These focused host tests cover the profile, the mirrored tables and the generated manifest. Run the relevant bridge tests for any new behavior, and [the wider suite](building.md) before claiming broad compatibility.
+From the repository root, run the relevant profile and bridge checks.
 
 ```sh
 cargo test --locked --manifest-path tools/oneios-tool/Cargo.toml -p oneios-phone
@@ -72,16 +83,17 @@ sh scripts/port/test-verify-host.sh
 git diff --check
 ```
 
-For a first boot on the prepared test phone, keep `session-mode=hosted` and record the existing config locally before editing it. Use [the documented staging flow](building.md), then check the staged image with `"$T" phone image-check`. Start the guest with the app or `"$T" phone switch` on a compatible staged setup; watch from a second terminal:
+For an authorized [boot and return](build/phone.md#boot-an-installed-system), follow
+`oneios-tool phone log --follow --markers --save out/port-baseline/session.log`.
+Check `phone log --display --gpu` and `phone log --hid`. Identify the first
+failed stage from switch through launchd, backboardd, SpringBoard and display.
+Check the panel and input directly. After return confirm responsive Android
+and a fresh `inplace` result with `oneios-tool phone log --file outcome`.
+For [guest logs](../tools/oneios-tool/commands/phone.md#export-one-boot), use
+`oneios-tool phone pull-log DIR` on hosted XNU. Add `--native` for live iKernel
+takeover or `--native --stopped` after exit, before the next switch.
 
-```sh
-"$T" phone log --follow --markers --save out/port-baseline/session.log
-# After reproducing the issue or finishing the test, from another terminal:
-"$T" phone return
-"$T" phone log --list
-"$T" phone log --file outcome
-```
-
-The outcome log may not exist until the run ends. Record the first failing stage (switch, guest kernel, launchd, backboardd, SpringBoard, display or return). A first-frame marker is not a usable Home Screen; visually check the panel and input. If reporting a return, wait for Android to come back and confirm it was restored in place rather than rebooted. Use `phone log --display --gpu` for frame/backend evidence, `phone log --hid` for touch and keys, and `phone pull-log OUT_DIR` if the guest's own log is needed. Report which commands ran, which hardware features worked, what failed, and what you did not test.
-
-Open a focused PR to `main` with the model/codename/SoC, exact Android firmware and iOS build, changed files, host results, and short redacted phone excerpts. If you only have stand-in results, label the profile **experimental / host-tested only**. Update the tracker after a phone result, not on the basis of a profile-only PR; see the [tracker workflow](../skills/iosonand/SKILL.md).
+Submit a focused PR to `main` with the exact builds, evidence, failures and
+untested areas. Label profiles with only host results experimental. Keep raw
+captures local. Redact serials, addresses, accounts and personal data.
+Follow the [tracker policy](agent-workflows.md#public-device-tracker) for phone results.

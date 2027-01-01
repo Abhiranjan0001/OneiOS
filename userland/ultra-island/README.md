@@ -1,73 +1,55 @@
 # Ultra Dynamic Island for iKernel
 
-The SpringBoard dylib aligns the idle Island with the Samsung Ultra front camera. The constructor requires
-the SpringBoard bundle identifier and a supported `ONEIOS_ULTRA_MODEL` (`SM-S928*`, `SM-S938*` or
-`SM-S948*`). The 480 × 1040 pt portrait profile models a 23 pt lens at y=6.7 pt. The 440 pt and
-360 pt tiers scale the lens. S26 Ultra uses the same family profile pending a phone measurement.
+[SpringBoard](UltraIslandTweak.m) checks its bundle ID and `ONEIOS_ULTRA_MODEL`
+(`SM-S928*`, `SM-S938*`, `SM-S948*`). [Geometry](ultra_island_geometry.c) uses a 23 pt
+lens at y=6.7 on 480 × 1040 pt screens and scales it for 440 and 360 pt tiers.
+S26 Ultra uses the family profile pending measurement.
 
 ## SpringBoard layout
 
-On [S24 Ultra boot 39](../../docs/port-handoff/island-boot39.md), both 24B156 aperture windows existed
-before the main-queue hook installed. All 32 settings reloads found zero views. Startup now checks the
-connected scenes for `SBSystemApertureWindow` and the capture shim's `SBSystemApertureViewController`
-child. A window visibility notification handles later windows. Settings changes repeat discovery only
-if there are no tracked controllers.
+On [S24 Ultra 24B156 boot 39](../../docs/port-handoff/island-boot39.md), both aperture
+windows predated the hook. All 32 reloads found zero views. Startup now checks connected
+scenes for `SBSystemApertureWindow` and the capture shim's `SBSystemApertureViewController`
+child. Visibility events catch later windows. Reloads repeat discovery only without
+tracked controllers. Boot 40 found two attached views.
 
-The controller owns `_magiciansCurtainView` and `_highLevelMagiciansCurtainView`. They can live in
-different windows. The primary container can be absent or replaced. Type-checked lookups in
-`ultra_island_targets.h` resolve each independently. The tweak applies the settings after host layout
-and after `_handleCurtainUpdatesFromPreferences:`, which also runs during SpringBoard preference
-updates that do not resize the window. It tracks stock frame, bounds and center assignments.
-A former primary returns to stock when it becomes a secondary.
-
-SpringBoard owns each view's alpha. Off uses a transparent mask on each idle cover and primary so
-SpringBoard can read back the opacity it requested. Repeated updates reuse the mask. Leaving Off,
-showing a privacy indicator or expanding an activity removes only the tweak's own mask. A preexisting
-UIKit or Core Animation mask takes precedence. In that case the view may remain visible and the tweak
-withholds the Off acknowledgement. The tweak leaves windows, indicator portals and gestures alone.
-
-The stack's element descriptions determine whether an activity is visible. The indicator container
-description takes priority and keeps stock presentation even with `hideActive`. Before the first stack
-update, a current or outgoing element keeps stock presentation. A dismissed element still retained
-by SpringBoard cannot keep the Island expanded after an idle update.
+- [Resolve both curtains](ultra_island_targets.h) independently. `_magiciansCurtainView`
+  and `_highLevelMagiciansCurtainView` can occupy different windows. Track stock frame,
+  bounds and center. Restore a displaced primary when it becomes secondary. Reapply
+  after layout and `_handleCurtainUpdatesFromPreferences:` even without a resize.
+- Leave alpha, windows, indicator portals and gestures to SpringBoard. Off reuses a
+  transparent mask on idle covers and the primary. Remove only that mask on exit, privacy
+  indication or expansion. An external mask wins, which can leave the view visible and
+  withhold acknowledgement.
+- An indicator overrides `hideActive`. Before the first stack description, keep stock
+  geometry for current or outgoing elements. After idle, ignore retained dismissed elements.
 
 ## Home Screen grid
 
-V54 guest preparation can use this library for Home Screen layout alone on
-SM-S928. `ONEIOS_HOME_GRID_ONLY=1` leaves the Island hooks and preference
-listener inactive. `ONEIOS_HOME_GRID=1` enables the grid correction on a
-480 × 1040 point portrait screen. The helper checks the layout methods and
-their type encodings before use. Only centered, four-column root pages with
-six or seven rows, a 440 or 480 point page and a 98–103 point column pitch qualify. The target is
-114 points between centers, with the space taken equally from the edges.
-Icon sizes and vertical positions stay as supplied by SpringBoard. The
-Dock, folders, App Library and other panel sizes keep their own metrics.
-The tweak never rewrites the saved icon arrangement.
+V54 can load the dylib on SM-S928 with `ONEIOS_HOME_GRID_ONLY=1` (no Island hooks or
+listener). `ONEIOS_HOME_GRID=1` adjusts only centered 4×6 or 4×7 root pages on
+480 × 1040 pt displays. Check method encodings, 440 or 480 pt page width (±2), side
+difference ≤1 pt, 98–103 pt pitch and room on both edges. Reduce each side inset by
+`1.5 × (114 − pitch)` to reach 114 pt center spacing. Icon size, vertical
+positions, Dock, folders, App Library and saved arrangements stay unchanged.
 
-On SM-S928B, 24C69, the 440 point page was centered inside a 480 point
-screen. Using only screen width for the page check left 165 pixels before
-the first 204 pixel icon. The next boot logged `480x1040 grid 4x6 pitch
-100.67 -> 114.00 side inset 35.00 -> 15.00`. During the first layout
-the list can have zero width and no window. The helper waits for usable
-metrics and uses the primary screen when the list is detached.
+On SM-S928B 24C69 a 440 pt page left 165 px before the first 204 px icon. After
+waiting for nonzero metrics and using the primary screen for detached lists, `oneios-home:`
+showed 4×6 pitch 100.67 → 114.00 and inset 35.00 → 15.00.
 
-To disable automatic layout at the next switch, run
-`oneios-tool phone conf set ikernel-home-grid=0`. Restore automatic selection
-with `oneios-tool phone conf unset ikernel-home-grid`. The automatic update
-leaves a manually installed library in place.
+For an authorized settings change, record `oneios-tool phone conf show` first.
+`oneios-tool phone conf set ikernel-home-grid=0` disables automatic layout next switch.
+Restore the prior value or use `oneios-tool phone conf unset ikernel-home-grid` if absent.
+Automatic updates preserve manual installations.
 
 ## Preferences
 
-Both OneiOS.app implementations atomically replace
-`/private/var/mobile/Library/Preferences/com.oneios.island.plist`, send a nonblocking datagram to
-`.oneios-island.sock` in the same directory and post `org.oneios.island.changed`. The datagram carries
-only a wakeup. SpringBoard coalesces duplicate notifications by file metadata and applies the plist on
-its main queue. The UIKit companion distinguishes sending settings from SpringBoard acknowledging the
-matching `updatedAtMs` through `org.oneios.island.applied` after applying them to attached views.
-
-The preview updates immediately during a drag. The app shares intermediate values at most once per
-125 ms and saves the final value on release. Changing mode returns the preview to idle. Standard
-preserves the user's compact settings. Reset to S24 Ultra Default restores the compact preset.
+Both companions atomically replace `/private/var/mobile/Library/Preferences/com.oneios.island.plist`,
+send a nonblocking wakeup to sibling `.oneios-island.sock` and post `org.oneios.island.changed`.
+SpringBoard coalesces by file metadata and applies on the main queue. UIKit checks
+`org.oneios.island.applied` against `updatedAtMs` for attached views. Its preview updates
+immediately, saves at most once per 125 ms during drags and commits on release. Mode
+changes reset the preview to idle. Standard keeps compact settings. Reset restores the preset.
 
 | Key | Default | Effect |
 |---|---|---|
@@ -82,7 +64,7 @@ Run these commands from the checkout root on Linux with Clang, the GNU Objective
 headers, and Swift 6. If Clang already finds the Objective-C headers, omit `-idirafter`.
 
 ```sh
-D=out/boot41-island
+D=out/island-tests
 U=userland/ultra-island
 M=userland/OneiOSApp/OneiOS/Models
 mkdir -p "$D"
@@ -97,25 +79,13 @@ swiftc -swift-version 6 "$M/TelemetryModel.swift" "$M/IslandSettings.swift" \
 "$D/test-settings"
 ```
 
-The [handoff](../../docs/port-handoff/island-boot39.md) records the local compiler include path,
-guest build, signed artifacts and phone checks. Boot 40 found two attached views on S24 Ultra.
-The Off mask fix is **host-tested, not booted**.
-
 ## Idle container and the frame-rate assertion loop
 
-On the 24B156 S24 Ultra in Punch Dot, the compact sensor covers can
-already draw the idle shape. When a compact cover is attached and the
-stack reports idle, the tweak leaves the primary's bounds and center
-at their SpringBoard values and masks its empty contents. Otherwise
-the existing activity, privacy, Standard and detached-cover policies
-apply. An external mask always wins.
+With an idle stack and attached compact cover in Punch Dot, keep the primary's stock
+bounds and center and mask its empty content. This stops repeated aperture validation
+and frame-rate assertions. Otherwise use the usual activity, indicator and mask rules.
 
-On 2026-12-15 the installed mask build still had SpringBoard repeatedly
-validating aperture preferences and acquiring and cancelling unrestricted
-frame-rate assertions. Changing only the tweak reduced post-drag
-SpringBoard CPU from 175.9% to 1.9%. The native log recorded a
-106.5 × 31.2 pt compact cover at y=6.7, scale 0.85 and offset −4.3.
-It showed two acquisition/cancellation pairs for the inactive content
-update. The mode was Punch Dot throughout. The host fixture covers
-fallbacks. Live Activity expansion, privacy indicators, Off, Standard
-and visual placement still need separate device checks.
+On S24 Ultra 24B156 (2026-12-15), changing only the tweak cut post-drag SpringBoard CPU
+from 175.9% to 1.9%. The 106.5 × 31.2 pt cover used y=6.7, scale 0.85 and offset −4.3.
+The inactive update logged two acquire/cancel pairs. [Host fixtures and boot evidence](https://github.com/akshaynexus/OneiOS/blob/4e0c38219f1709bcfb8823f015e35b182bde7372/userland/ultra-island/README.md#idle-container-and-the-frame-rate-assertion-loop)
+leave Off masks, Standard, Live Activities, indicators and visual placement unverified on device.

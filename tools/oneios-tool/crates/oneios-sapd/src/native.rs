@@ -1,9 +1,11 @@
 //! Prepare the two read-only mounts used by one native iPhone session.
 //! The image set, the live launchd cache and its original backup are inputs only.
 use super::{
-    fairplay_fetch, kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256,
-    AOSKIT_ZLIB_REL, APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_ADDON_PATH,
-    FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_ADDON_PATH, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
+    fairplay_fetch, kit, nac_fetch, ACTIVATION_ADDON_PATH, ACTIVATION_DYLIB, ADID_REL, ANDROID_COREADI_REL,
+    ANDROID_COREFP_REL, ANDROID_CORELSKD_REL, ANDROID_FPDI_REL, ANDROID_LIBCXX_REL, ANDROID_STOREAPI_REL, AOSKIT_REL,
+    AOSKIT_SHA256, AOSKIT_ZLIB_REL, APPLEID_ADDON_PATH, APPLEID_DYLIB, APPLE_ACCOUNT_REL, FAIRPLAYD_REL,
+    FAIRPLAY_ADDON_PATH, FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_ADDON_PATH, LOCATION_DYLIB, LSKDD_REL,
+    MESCAL_DYLIB, MUSICBRIDGE_ADDON_PATH, MUSICBRIDGE_DYLIB, SAPD_ASSETS_DIR, SAPD_DAEMON,
 };
 use anyhow::{ensure, Context, Result};
 use oneios_common::{json, sha256_hex};
@@ -45,17 +47,31 @@ const FAIRPLAYD_JOB: &str = "/System/Library/LaunchDaemons/com.oneios.fairplayd.
 // Each is staged when present in the source and cleaned from the scratch payload when absent; none is required, so
 // older sets still prepare.
 // `(payload rel under /private/var/oneios/native-sapd, addon-entry name)`.
-const OPTIONAL_COMPAT: [(&str, &str); 6] = [
+const OPTIONAL_COMPAT: [(&str, &str); 7] = [
     (APPLEID_DYLIB, APPLEID_ADDON_PATH),
     (ACTIVATION_DYLIB, ACTIVATION_ADDON_PATH),
     (LOCATION_DYLIB, LOCATION_ADDON_PATH),
     (FAIRPLAY_DYLIB, FAIRPLAY_ADDON_PATH),
+    (MUSICBRIDGE_DYLIB, MUSICBRIDGE_ADDON_PATH),
     (ANISETTE_DAEMON, ANISETTE_ADDON_PATH),
     (FAIRPLAYD_DAEMON, FAIRPLAYD_ADDON_PATH),
 ];
 
-const OPTIONAL_NAC_ASSETS: [&str; 5] =
-    [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL];
+const OPTIONAL_NAC_ASSETS: [&str; 13] = [
+    AOSKIT_REL,
+    AOSKIT_ZLIB_REL,
+    APPLE_ACCOUNT_REL,
+    FAIRPLAYD_REL,
+    FAIRPLAY_KEXT_REL,
+    ADID_REL,
+    LSKDD_REL,
+    ANDROID_COREFP_REL,
+    ANDROID_STOREAPI_REL,
+    ANDROID_CORELSKD_REL,
+    ANDROID_COREADI_REL,
+    ANDROID_FPDI_REL,
+    ANDROID_LIBCXX_REL,
+];
 
 fn optional_compat_rel(name: &str) -> Option<&'static str> {
     OPTIONAL_COMPAT.into_iter().find_map(|(rel, addon_rel)| {
@@ -79,6 +95,22 @@ fn verify_nac_asset(rel: &str, data: &[u8]) -> Result<()> {
         let _ = fairplay_fetch::verify_fairplayd(data)?;
     } else if rel == FAIRPLAY_KEXT_REL {
         let _ = fairplay_fetch::verify_exported_fairplay_kext(data)?;
+    } else if rel == ADID_REL {
+        let _ = fairplay_fetch::verify_adid(data)?;
+    } else if rel == LSKDD_REL {
+        let _ = fairplay_fetch::verify_lskdd(data)?;
+    } else if matches!(
+        rel,
+        ANDROID_COREFP_REL
+            | ANDROID_STOREAPI_REL
+            | ANDROID_CORELSKD_REL
+            | ANDROID_COREADI_REL
+            | ANDROID_FPDI_REL
+            | ANDROID_LIBCXX_REL
+    ) {
+        if data.len() < 64 || &data[..4] != b"\x7fELF" || data[4] != 2 || data[5] != 1 {
+            anyhow::bail!("native sapd: {rel} is not an ELF64 little-endian binary");
+        }
     }
     Ok(())
 }
@@ -774,7 +806,7 @@ mod tests {
                 ],
             );
             assert_eq!(run().unwrap(), format!("ready ({source})"));
-            for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB] {
+            for rel in [APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB, FAIRPLAY_DYLIB, MUSICBRIDGE_DYLIB] {
                 assert_eq!(fs::read(scratch.join(rel)).unwrap(), new, "{source}: {rel}");
             }
             assert_eq!(fs::read(scratch.join(MESCAL_DYLIB)).unwrap(), *old);
